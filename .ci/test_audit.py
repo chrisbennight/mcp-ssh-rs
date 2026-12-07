@@ -33,7 +33,9 @@ class AuditReportTests(unittest.TestCase):
         broken = []
         for path, value in [(("database", "advisory-count"), 0),
                             (("lockfile", "dependency-count"), 1),
-                            (("vulnerabilities", "list"), None)]:
+                            (("vulnerabilities", "list"), None),
+                            (("vulnerabilities", "list"), []),
+                            (("vulnerabilities", "count"), None)]:
             report = copy.deepcopy(REPORT)
             report[path[0]][path[1]] = value
             broken.append(report)

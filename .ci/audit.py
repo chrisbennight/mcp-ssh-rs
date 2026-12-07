@@ -29,8 +29,10 @@ def validate_report(report, lockfile):
         )
     if report.get("settings", {}).get("ignore"):
         raise ValueError("cargo audit was configured to hide advisories; report every finding")
-    if not isinstance(report.get("vulnerabilities", {}).get("list"), list):
-        raise ValueError("cargo audit report has no vulnerability list")
+    vulnerabilities = report.get("vulnerabilities", {})
+    listed = vulnerabilities.get("list")
+    if not isinstance(listed, list) or vulnerabilities.get("count") != len(listed):
+        raise ValueError("cargo audit report does not list every vulnerability it counted")
 
 
 def findings(report):
