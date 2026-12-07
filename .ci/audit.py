@@ -13,6 +13,10 @@ import subprocess
 import sys
 import tomllib
 
+# Warning kinds that cargo-audit reports by default; a configuration that
+# drops them would hide findings from the person deciding on them.
+REPORTED_WARNINGS = {"unmaintained", "unsound"}
+
 
 def validate_report(report, lockfile):
     """Refuse a report that is not a complete audit of this lockfile."""
@@ -27,8 +31,13 @@ def validate_report(report, lockfile):
         raise ValueError(
             f"cargo audit checked {audited} packages, but Cargo.lock lists {expected}"
         )
-    if report.get("settings", {}).get("ignore"):
+    settings = report.get("settings")
+    if (not isinstance(settings, dict) or settings.get("ignore") != []
+            or not REPORTED_WARNINGS <= set(settings.get("informational_warnings") or [])):
         raise ValueError("cargo audit was configured to hide advisories; report every finding")
+    warnings = report.get("warnings")
+    if not isinstance(warnings, dict) or not all(isinstance(entries, list) for entries in warnings.values()):
+        raise ValueError("cargo audit report has no warning lists")
     vulnerabilities = report.get("vulnerabilities", {})
     listed = vulnerabilities.get("list")
     if not isinstance(listed, list) or vulnerabilities.get("count") != len(listed):
@@ -39,7 +48,7 @@ def findings(report):
     """Return one row per vulnerability or warning in the report."""
     rows = []
     entries = [("vulnerability", entry) for entry in report["vulnerabilities"]["list"]]
-    for kind, warnings in sorted(report.get("warnings", {}).items()):
+    for kind, warnings in sorted(report["warnings"].items()):
         entries.extend((kind, entry) for entry in warnings)
     for kind, entry in entries:
         package = entry.get("package") or {}

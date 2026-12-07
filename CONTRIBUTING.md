@@ -50,16 +50,16 @@ cargo doc --workspace --no-deps --locked
 ```
 
 CI also checks `Cargo.lock` against the public RustSec advisory database on
-every pull request and push. To reproduce it locally, install the `cargo-audit`
-version pinned in [CI](.github/workflows/ci.yml), then run
-`python3 .ci/audit.py` with Python 3.11 or newer. The audit reports
-vulnerabilities and warnings such as yanked releases in the job log and job
-summary; findings do not fail the check. People decide on each finding in the
-pull request or an issue, and the repository keeps no waivers. The check fails
-only when the audit did not complete against the current lockfile or was
-configured to hide advisories. It does not
-require GitHub's Dependabot alerts to be enabled, monitor an unchanged branch,
-or prove that dependencies have no vulnerabilities.
+every pull request and on every push to `main` or a version tag. To reproduce it
+locally, install the `cargo-audit` version pinned in
+[CI](.github/workflows/ci.yml), then run `python3 .ci/audit.py` with Python 3.11
+or newer. The audit reports vulnerabilities and warnings such as yanked releases
+in the job log and job summary; findings do not fail the check. People decide on
+each finding in the pull request or an issue, and the repository keeps no
+waivers. The check fails only when the audit did not complete against the
+current lockfile or was configured to hide advisories. It does not require
+GitHub's Dependabot alerts to be enabled, monitor an unchanged branch, or prove
+that dependencies have no vulnerabilities.
 
 The regular suite exercises transfers above the former in-memory ceiling with
 small, isolated files. To exercise the default maximum through the HTTP byte

@@ -7,7 +7,7 @@ LOCKFILE = {"package": [{"name": "rsa", "version": "0.10.0-rc.18"}, {"name": "wn
 REPORT = {
     "database": {"advisory-count": 900},
     "lockfile": {"dependency-count": 2},
-    "settings": {"ignore": []},
+    "settings": {"ignore": [], "informational_warnings": ["unmaintained", "unsound", "notice"]},
     "vulnerabilities": {"found": True, "count": 1, "list": [{
         "advisory": {"id": "RUSTSEC-2000-0001", "title": "Timing | side channel"},
         "versions": {"patched": []},
@@ -39,6 +39,10 @@ class AuditReportTests(unittest.TestCase):
             report = copy.deepcopy(REPORT)
             report[path[0]][path[1]] = value
             broken.append(report)
+        for key in ["settings", "warnings"]:
+            report = copy.deepcopy(REPORT)
+            del report[key]
+            broken.append(report)
         for report in [None, {}, *broken]:
             with self.subTest(report=report), self.assertRaises(ValueError):
                 validate_report(report, LOCKFILE)
@@ -46,8 +50,11 @@ class AuditReportTests(unittest.TestCase):
     def test_hidden_advisories_fail(self):
         report = copy.deepcopy(REPORT)
         report["settings"]["ignore"] = ["RUSTSEC-2000-0001"]
-        with self.assertRaises(ValueError):
-            validate_report(report, LOCKFILE)
+        quiet = copy.deepcopy(REPORT)
+        quiet["settings"]["informational_warnings"] = ["notice"]
+        for hidden in [report, quiet]:
+            with self.subTest(settings=hidden["settings"]), self.assertRaises(ValueError):
+                validate_report(hidden, LOCKFILE)
 
 
 if __name__ == "__main__":
