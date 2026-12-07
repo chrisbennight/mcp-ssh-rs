@@ -61,7 +61,9 @@ class AuditReportTests(unittest.TestCase):
         report["settings"]["ignore"] = ["RUSTSEC-2000-0001"]
         quiet = copy.deepcopy(REPORT)
         quiet["settings"]["informational_warnings"] = ["notice"]
-        for hidden in [report, quiet]:
+        no_notices = copy.deepcopy(REPORT)
+        no_notices["settings"]["informational_warnings"] = ["unmaintained", "unsound"]
+        for hidden in [report, quiet, no_notices]:
             with self.subTest(settings=hidden["settings"]), self.assertRaises(ValueError):
                 validate_report(hidden, LOCKFILE)
 

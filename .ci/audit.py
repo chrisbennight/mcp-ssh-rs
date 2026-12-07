@@ -15,7 +15,7 @@ import tomllib
 
 # Warning kinds that cargo-audit reports by default; a configuration that
 # drops them would hide findings from the person deciding on them.
-REPORTED_WARNINGS = {"unmaintained", "unsound"}
+REPORTED_WARNINGS = {"unmaintained", "unsound", "notice"}
 
 
 def validate_report(report, lockfile):
