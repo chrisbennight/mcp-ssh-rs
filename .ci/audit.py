@@ -73,7 +73,7 @@ def findings(report):
             "id": advisory.get("id", "-"),
             "package": f"{package.get('name', '?')} {package.get('version', '?')}",
             "title": advisory.get("title", "Yanked release" if kind == "yanked" else "-"),
-            "patched": ", ".join((entry.get("versions") or {}).get("patched") or []) or "none",
+            "patched": " or ".join((entry.get("versions") or {}).get("patched") or []) or "none",
         })
     return rows
 

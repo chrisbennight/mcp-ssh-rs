@@ -19,7 +19,7 @@ REPORT = {
                  "informational_warnings": ["unmaintained", "unsound", "notice"]},
     "vulnerabilities": {"found": True, "count": 1, "list": [{
         "advisory": {"id": "RUSTSEC-2000-0001", "title": "Timing | side channel"},
-        "versions": {"patched": []},
+        "versions": {"patched": [">=1.0.1, <2.0.0", ">=2.0.3"]},
         "package": {"name": "rsa", "version": "0.10.0-rc.18"},
     }]},
     "warnings": {"yanked": [{"kind": "yanked", "advisory": None, "versions": None,
@@ -36,6 +36,7 @@ class AuditReportTests(unittest.TestCase):
         self.assertIn("RUSTSEC-2000-0001", summary)
         self.assertIn("Timing \\| side channel", summary)
         self.assertIn("wnaf 0.14.0", summary)
+        self.assertIn(">=1.0.1, <2.0.0 or >=2.0.3", summary)
         self.assertIn("No advisories", render([]))
 
     def test_an_audit_that_did_not_cover_this_lockfile_fails(self):
