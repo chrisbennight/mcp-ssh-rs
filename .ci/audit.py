@@ -51,6 +51,12 @@ def validate_report(report, lockfile):
     if (not isinstance(listed, list) or vulnerabilities.get("count") != len(listed)
             or vulnerabilities.get("found") is not bool(listed)):
         raise ValueError("cargo audit report does not list every vulnerability it counted")
+    locked = {(package.get("name"), package.get("version")) for package in lockfile.get("package", [])}
+    entries = listed + [entry for group in warnings.values() for entry in group]
+    for entry in entries:
+        package = (entry or {}).get("package") or {}
+        if (package.get("name"), package.get("version")) not in locked:
+            raise ValueError("cargo audit reported a package that is not in Cargo.lock")
 
 
 def findings(report):

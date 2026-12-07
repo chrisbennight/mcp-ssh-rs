@@ -53,6 +53,9 @@ class AuditReportTests(unittest.TestCase):
             report = copy.deepcopy(REPORT)
             del report[key]
             broken.append(report)
+        stranger = copy.deepcopy(REPORT)
+        stranger["warnings"]["yanked"][0]["package"]["version"] = "0.14.1"
+        broken.append(stranger)
         for report in [None, {}, *broken]:
             with self.subTest(report=report), self.assertRaises(ValueError):
                 validate_report(report, LOCKFILE)
@@ -74,9 +77,11 @@ class AuditEntryPointTests(unittest.TestCase):
     def test_findings_reach_the_job_summary_without_failing_the_job(self):
         lockfile = pathlib.Path(audit.__file__).resolve().parent.parent / "Cargo.lock"
         with lockfile.open("rb") as source:
-            packages = len(tomllib.load(source)["package"])
+            packages = tomllib.load(source)["package"]
         report = copy.deepcopy(REPORT)
-        report["lockfile"]["dependency-count"] = packages
+        report["lockfile"]["dependency-count"] = len(packages)
+        report["vulnerabilities"]["list"][0]["package"] = dict(packages[0])
+        report["warnings"]["yanked"][0]["package"] = dict(packages[1])
         # cargo audit exits 1 when it finds vulnerabilities.
         scan = subprocess.CompletedProcess([], 1, stdout=json.dumps(report), stderr="")
         with tempfile.TemporaryDirectory() as directory:
