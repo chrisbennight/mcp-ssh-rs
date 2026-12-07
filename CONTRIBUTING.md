@@ -114,12 +114,13 @@ before running it; the check refuses to reuse `.quickstart/`.
 and pushes to `main` or version tags (`v*`), using GitHub-hosted runners and public dependencies.
 A release tag must equal `v` followed by the workspace package version.
 
-Checks select their actual changed inputs. Rust tests do not build an image;
+The `audit` job runs on every event, because new advisories appear without code
+changes. The other checks select their actual changed inputs. Rust tests do not build an image;
 Markdown skips Rust and image steps. Runtime or packaging changes select the
 image checks. The TLS and Quickstart scripts select their respective native
 checks. Manual runs and version tags select all checks; unavailable Git history
 fails selection. Existing check names remain required even when their costly
-steps are skipped. Image work waits for source and dependency checks.
+steps are skipped. Image work waits for the source checks and the advisory audit.
 The Dockerfile's optional crate mirror is not required by CI.
 
 On a push with image inputs, `verify-image` selects the checks and `publish`
