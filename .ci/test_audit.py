@@ -1,21 +1,51 @@
+import copy
 import unittest
 
-from audit import check_assessment
+from audit import findings, render, validate_report
+
+LOCKFILE = {"package": [{"name": "rsa", "version": "0.10.0-rc.18"}, {"name": "wnaf", "version": "0.14.0"}]}
+REPORT = {
+    "database": {"advisory-count": 900},
+    "lockfile": {"dependency-count": 2},
+    "settings": {"ignore": []},
+    "vulnerabilities": {"found": True, "count": 1, "list": [{
+        "advisory": {"id": "RUSTSEC-2000-0001", "title": "Timing | side channel"},
+        "versions": {"patched": []},
+        "package": {"name": "rsa", "version": "0.10.0-rc.18"},
+    }]},
+    "warnings": {"yanked": [{"kind": "yanked", "advisory": None, "versions": None,
+                             "package": {"name": "wnaf", "version": "0.14.0"}}]},
+}
 
 
-class AssessmentTests(unittest.TestCase):
-    def test_only_the_assessed_rsa_version_and_advisory_are_accepted(self):
-        configuration = {"advisories": {"ignore": ["RUSTSEC-2023-0071"]}}
-        assessed = {"name": "rsa", "version": "0.10.0-rc.18"}
-        check_assessment({"package": [assessed]}, configuration)
-        for packages in [[], [{"name": "rsa", "version": "0.9.10"}],
-                         [assessed, {"name": "rsa", "version": "0.10.0-rc.19"}]]:
-            with self.subTest(packages=packages), self.assertRaises(ValueError):
-                check_assessment({"package": packages}, configuration)
+class AuditReportTests(unittest.TestCase):
+    def test_findings_are_reported_without_failing(self):
+        validate_report(REPORT, LOCKFILE)
+        rows = findings(REPORT)
+        self.assertEqual([row["kind"] for row in rows], ["vulnerability", "yanked"])
+        summary = render(rows)
+        self.assertIn("RUSTSEC-2000-0001", summary)
+        self.assertIn("Timing \\| side channel", summary)
+        self.assertIn("wnaf 0.14.0", summary)
+        self.assertIn("No advisories", render([]))
+
+    def test_an_audit_that_did_not_cover_this_lockfile_fails(self):
+        broken = []
+        for path, value in [(("database", "advisory-count"), 0),
+                            (("lockfile", "dependency-count"), 1),
+                            (("vulnerabilities", "list"), None)]:
+            report = copy.deepcopy(REPORT)
+            report[path[0]][path[1]] = value
+            broken.append(report)
+        for report in [None, {}, *broken]:
+            with self.subTest(report=report), self.assertRaises(ValueError):
+                validate_report(report, LOCKFILE)
+
+    def test_hidden_advisories_fail(self):
+        report = copy.deepcopy(REPORT)
+        report["settings"]["ignore"] = ["RUSTSEC-2000-0001"]
         with self.assertRaises(ValueError):
-            check_assessment({"package": [assessed]}, {
-                "advisories": {"ignore": ["RUSTSEC-2023-0071", "RUSTSEC-2099-0001"]}
-            })
+            validate_report(report, LOCKFILE)
 
 
 if __name__ == "__main__":

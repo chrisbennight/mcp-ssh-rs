@@ -14,7 +14,7 @@ Inspect an export of tracked files rather than copying a working directory.
 Exclude generated credentials, local configuration, private deployment data,
 and unrelated artifacts. Run a secret scanner with redacted output and review
 its findings. Preserve required third-party notices and verify the dependency
-licenses and advisory assessment for the selected lockfile.
+licenses and review the advisory audit findings for the selected lockfile.
 
 Update the single initial release entry in [the changelog](../CHANGELOG.md)
 when tagging the first public release. Keep development chronology in Git

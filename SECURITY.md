@@ -15,6 +15,6 @@ disposable targets. Remove credential values and unrelated operational data.
 Do not test systems you do not own or have permission to assess.
 
 The [design](docs/design.md) describes the intended security boundaries.
-[Dependency security](docs/dependency-security.md) records the current advisory
-assessment and RSA compatibility. A passing dependency scan is not a security
-assessment of a deployment.
+CI reports RustSec advisory findings for `Cargo.lock`. People decide on each
+finding in the pull request or an issue; the repository keeps no waivers. A
+passing dependency scan is not a security assessment of a deployment.

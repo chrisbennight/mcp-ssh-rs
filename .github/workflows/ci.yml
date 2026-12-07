@@ -25,19 +25,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Select changed components
-        id: scope
-        env:
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
-          GITHUB_REF: ${{ github.ref }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: bash .ci/changed-components.sh
+      # Runs on every event because new advisories appear without code changes.
+      # Findings are reported in the log and job summary, not as a failure.
       - name: Install cargo-audit
-        if: steps.scope.outputs.audit == 'true'
         run: cargo install cargo-audit --version "$CARGO_AUDIT_VERSION" --locked
-      - name: Check the lockfile against RustSec advisories
-        if: steps.scope.outputs.audit == 'true'
+      - name: Report RustSec advisories for the lockfile
         run: python3 .ci/audit.py
 
   test:

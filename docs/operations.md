@@ -162,7 +162,7 @@ Inject the role's unencrypted OpenSSH private key as
 `MCP_SSH_CREDENTIAL_EXAMPLE_READ`. References are uppercased and non-alphanumeric
 characters become underscores after the `MCP_SSH_CREDENTIAL_` prefix. References
 that collide after this conversion are refused at startup. See
-[RSA compatibility](dependency-security.md#rsa-compatibility) if using RSA.
+[RSA credentials](#rsa-credentials) if using RSA.
 
 Create target accounts and their permissions separately. Give each role only
 the target permissions it needs, and verify a privileged operation fails under
@@ -175,6 +175,15 @@ rejects missing or unrecognized classes. Discovery returns that configured class
 Include `host`, `role`, and `access_class` when opening, executing, polling,
 inspecting, cancelling, or closing a session. The arguments must match the configured account and the
 session; they let an upstream gateway make an account-access decision.
+
+### RSA credentials
+
+RSA credentials must be unencrypted OpenSSH keys accepted by AWS-LC
+(2048–8192 bits), and the target must support `rsa-sha2-256` or `rsa-sha2-512`.
+The public key can still have the `ssh-rsa` format label. Legacy SHA-1
+authentication signatures are refused; use a SHA-2-capable server or an
+Ed25519/ECDSA credential instead. OpenSSH describes the distinction in its
+[8.8 release notes](https://www.openssh.com/txt/release-8.8).
 
 ## Local review and configuration changes
 

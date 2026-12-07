@@ -20,7 +20,7 @@ before configuring any existing SSH host.
 | Collect records or enable optional integrations | [Logs and integrations](operations.md#logs-and-optional-integrations) | An operator-managed destination |
 | Configure outbound certificate trust | [Outbound connections](outbound-connections.md) | Your deployment's certificate authorities |
 | Understand the scope and architecture | [Design](design.md) | Start with its non-goals and preconditions |
-| Assess dependencies or RSA compatibility | [Dependency security](dependency-security.md) | The version you plan to deploy |
+| Use an RSA credential | [RSA credentials](operations.md#rsa-credentials) | An unencrypted OpenSSH RSA key and a SHA-2-capable server |
 
 For setup failures, start with [quickstart troubleshooting](quickstart.md#common-failures).
 For questions or reproducible defects, see [Get help](../SUPPORT.md).
