@@ -40,7 +40,8 @@ def validate_report(report, lockfile):
         raise ValueError("cargo audit report has no warning lists")
     vulnerabilities = report.get("vulnerabilities", {})
     listed = vulnerabilities.get("list")
-    if not isinstance(listed, list) or vulnerabilities.get("count") != len(listed):
+    if (not isinstance(listed, list) or vulnerabilities.get("count") != len(listed)
+            or vulnerabilities.get("found") is not bool(listed)):
         raise ValueError("cargo audit report does not list every vulnerability it counted")
 
 

@@ -1,6 +1,14 @@
 import copy
+import json
+import os
+import pathlib
+import subprocess
+import tempfile
+import tomllib
 import unittest
+from unittest import mock
 
+import audit
 from audit import findings, render, validate_report
 
 LOCKFILE = {"package": [{"name": "rsa", "version": "0.10.0-rc.18"}, {"name": "wnaf", "version": "0.14.0"}]}
@@ -35,7 +43,8 @@ class AuditReportTests(unittest.TestCase):
                             (("lockfile", "dependency-count"), 1),
                             (("vulnerabilities", "list"), None),
                             (("vulnerabilities", "list"), []),
-                            (("vulnerabilities", "count"), None)]:
+                            (("vulnerabilities", "count"), None),
+                            (("vulnerabilities", "found"), False)]:
             report = copy.deepcopy(REPORT)
             report[path[0]][path[1]] = value
             broken.append(report)
@@ -55,6 +64,28 @@ class AuditReportTests(unittest.TestCase):
         for hidden in [report, quiet]:
             with self.subTest(settings=hidden["settings"]), self.assertRaises(ValueError):
                 validate_report(hidden, LOCKFILE)
+
+
+class AuditEntryPointTests(unittest.TestCase):
+    def test_findings_reach_the_job_summary_without_failing_the_job(self):
+        lockfile = pathlib.Path(audit.__file__).resolve().parent.parent / "Cargo.lock"
+        with lockfile.open("rb") as source:
+            packages = len(tomllib.load(source)["package"])
+        report = copy.deepcopy(REPORT)
+        report["lockfile"]["dependency-count"] = packages
+        # cargo audit exits 1 when it finds vulnerabilities.
+        scan = subprocess.CompletedProcess([], 1, stdout=json.dumps(report), stderr="")
+        with tempfile.TemporaryDirectory() as directory:
+            summary = pathlib.Path(directory) / "summary.md"
+            with mock.patch.object(audit.subprocess, "run", return_value=scan), \
+                    mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
+                    mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                self.assertEqual(audit.main(), 0)
+            self.assertIn("RUSTSEC-2000-0001", summary.read_text())
+        incomplete = subprocess.CompletedProcess([], 1, stdout="", stderr="error")
+        with mock.patch.object(audit.subprocess, "run", return_value=incomplete), \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertEqual(audit.main(), 1)
 
 
 if __name__ == "__main__":
