@@ -57,9 +57,10 @@ or newer. The audit reports vulnerabilities and warnings such as yanked releases
 in the job log and job summary; findings do not fail the check. People decide on
 each finding in the pull request or an issue, and the repository keeps no
 waivers. The check fails only when the audit did not complete against the
-current lockfile or was configured to hide advisories. It does not require
-GitHub's Dependabot alerts to be enabled, monitor an unchanged branch, or prove
-that dependencies have no vulnerabilities.
+current lockfile or ran with settings other than cargo-audit's defaults, which
+could hide advisories. It does not require GitHub's Dependabot alerts to be
+enabled, monitor an unchanged branch, or prove that dependencies have no
+vulnerabilities.
 
 The regular suite exercises transfers above the former in-memory ceiling with
 small, isolated files. To exercise the default maximum through the HTTP byte

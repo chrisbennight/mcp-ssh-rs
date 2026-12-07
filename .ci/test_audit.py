@@ -15,7 +15,8 @@ LOCKFILE = {"package": [{"name": "rsa", "version": "0.10.0-rc.18"}, {"name": "wn
 REPORT = {
     "database": {"advisory-count": 900},
     "lockfile": {"dependency-count": 2},
-    "settings": {"ignore": [], "informational_warnings": ["unmaintained", "unsound", "notice"]},
+    "settings": {"target_arch": [], "target_os": [], "severity": None, "ignore": [],
+                 "informational_warnings": ["unmaintained", "unsound", "notice"]},
     "vulnerabilities": {"found": True, "count": 1, "list": [{
         "advisory": {"id": "RUSTSEC-2000-0001", "title": "Timing | side channel"},
         "versions": {"patched": []},
@@ -56,16 +57,17 @@ class AuditReportTests(unittest.TestCase):
             with self.subTest(report=report), self.assertRaises(ValueError):
                 validate_report(report, LOCKFILE)
 
-    def test_hidden_advisories_fail(self):
-        report = copy.deepcopy(REPORT)
-        report["settings"]["ignore"] = ["RUSTSEC-2000-0001"]
-        quiet = copy.deepcopy(REPORT)
-        quiet["settings"]["informational_warnings"] = ["notice"]
-        no_notices = copy.deepcopy(REPORT)
-        no_notices["settings"]["informational_warnings"] = ["unmaintained", "unsound"]
-        for hidden in [report, quiet, no_notices]:
-            with self.subTest(settings=hidden["settings"]), self.assertRaises(ValueError):
-                validate_report(hidden, LOCKFILE)
+    def test_settings_that_could_hide_advisories_fail(self):
+        for key, value in [("ignore", ["RUSTSEC-2000-0001"]),
+                           ("informational_warnings", ["unmaintained", "unsound"]),
+                           ("severity", "high"),
+                           ("target_arch", ["x86_64"]),
+                           ("target_os", ["linux"]),
+                           ("new_filter", True)]:
+            report = copy.deepcopy(REPORT)
+            report["settings"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate_report(report, LOCKFILE)
 
 
 class AuditEntryPointTests(unittest.TestCase):

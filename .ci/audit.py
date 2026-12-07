@@ -13,9 +13,16 @@ import subprocess
 import sys
 import tomllib
 
-# Warning kinds that cargo-audit reports by default; a configuration that
-# drops them would hide findings from the person deciding on them.
-REPORTED_WARNINGS = {"unmaintained", "unsound", "notice"}
+# cargo-audit's default settings report every advisory for every platform.
+# Any other configuration (ignored IDs, a minimum severity, platform filters,
+# or fewer warning kinds) could hide findings from the person deciding on them.
+DEFAULT_SETTINGS = {
+    "target_arch": [],
+    "target_os": [],
+    "severity": None,
+    "ignore": [],
+    "informational_warnings": ["notice", "unmaintained", "unsound"],
+}
 
 
 def validate_report(report, lockfile):
@@ -32,9 +39,10 @@ def validate_report(report, lockfile):
             f"cargo audit checked {audited} packages, but Cargo.lock lists {expected}"
         )
     settings = report.get("settings")
-    if (not isinstance(settings, dict) or settings.get("ignore") != []
-            or not REPORTED_WARNINGS <= set(settings.get("informational_warnings") or [])):
-        raise ValueError("cargo audit was configured to hide advisories; report every finding")
+    if isinstance(settings, dict) and isinstance(settings.get("informational_warnings"), list):
+        settings = settings | {"informational_warnings": sorted(settings["informational_warnings"])}
+    if settings != DEFAULT_SETTINGS:
+        raise ValueError("cargo audit settings differ from its defaults and could hide advisories")
     warnings = report.get("warnings")
     if not isinstance(warnings, dict) or not all(isinstance(entries, list) for entries in warnings.values()):
         raise ValueError("cargo audit report has no warning lists")
