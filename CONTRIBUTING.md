@@ -49,15 +49,18 @@ cargo test --workspace --all-features --locked
 cargo doc --workspace --no-deps --locked
 ```
 
-CI also checks `Cargo.lock` against the public RustSec advisory database. To
-reproduce it locally, install the `cargo-audit` version pinned in
+CI also checks `Cargo.lock` against the public RustSec advisory database on
+every pull request and on every push to `main` or a version tag. To reproduce it
+locally, install the `cargo-audit` version pinned in
 [CI](.github/workflows/ci.yml), then run `python3 .ci/audit.py` with Python 3.11
-or newer. This fails on yanked dependencies and known vulnerabilities except
-the version-bounded [RSA assessment](docs/dependency-security.md).
-It does not require GitHub's
-Dependabot alerts to be enabled. It runs when the dependency graph or advisory checker changes, and on manual
-validation or version tags; it does not continuously
-monitor an unchanged branch or prove that dependencies have no vulnerabilities.
+or newer. The audit reports vulnerabilities and warnings such as yanked releases
+in the job log and job summary; findings do not fail the check. People decide on
+each finding in the pull request or an issue, and the repository keeps no
+waivers. The check fails only when the audit did not complete against the
+current lockfile or ran with settings other than cargo-audit's defaults, which
+could hide advisories. It does not require GitHub's Dependabot alerts to be
+enabled, monitor an unchanged branch, or prove that dependencies have no
+vulnerabilities.
 
 The regular suite exercises transfers above the former in-memory ceiling with
 small, isolated files. To exercise the default maximum through the HTTP byte
@@ -112,16 +115,17 @@ before running it; the check refuses to reuse `.quickstart/`.
 and pushes to `main` or version tags (`v*`), using GitHub-hosted runners and public dependencies.
 A release tag must equal `v` followed by the workspace package version.
 
-Checks select their actual changed inputs. Rust tests do not build an image;
+The `audit` job runs on every event, because new advisories appear without code
+changes. The other checks select their actual changed inputs. Rust tests do not build an image;
 Markdown skips Rust and image steps. Runtime or packaging changes select the
 image checks. The TLS and Quickstart scripts select their respective native
 checks. Manual runs and version tags select all checks; unavailable Git history
 fails selection. Existing check names remain required even when their costly
-steps are skipped. Image work waits for source and dependency checks.
+steps are skipped. Image work waits for the source checks and the advisory audit.
 The Dockerfile's optional crate mirror is not required by CI.
 
 On a push with image inputs, `verify-image` selects the checks and `publish`
-builds one candidate after source and advisory checks pass. It runs the selected
+builds one candidate after the source checks and the advisory audit complete. It runs the selected
 health, TLS and Quickstart checks against that same candidate before pushing `ghcr.io/chrisbennight/mcp-ssh-rs:sha-<full-commit-sha>`.
 Only that job receives package-write permission. It uses the workflow's
 `GITHUB_TOKEN`; no Infisical credentials or deployment webhook are needed.
