@@ -111,6 +111,11 @@ def main():
     try:
         report = json.loads(result.stdout)
         validate_report(report, lockfile)
+        # cargo audit exits 1 when it finds vulnerabilities and 0 when it finds
+        # none; any other status means the scan itself went wrong.
+        expected = 1 if report["vulnerabilities"]["list"] else 0
+        if result.returncode != expected:
+            raise ValueError(f"cargo audit exited {result.returncode}, expected {expected}")
     except ValueError as error:
         print(f"Advisory audit did not complete (exit {result.returncode}): {error}", file=sys.stderr)
         return 1

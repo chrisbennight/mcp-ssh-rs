@@ -92,10 +92,13 @@ class AuditEntryPointTests(unittest.TestCase):
                     mock.patch("sys.stdout"), mock.patch("sys.stderr"):
                 self.assertEqual(audit.main(), 0)
             self.assertIn("RUSTSEC-2000-0001", summary.read_text())
-        incomplete = subprocess.CompletedProcess([], 1, stdout="", stderr="error")
-        with mock.patch.object(audit.subprocess, "run", return_value=incomplete), \
-                mock.patch("sys.stdout"), mock.patch("sys.stderr"):
-            self.assertEqual(audit.main(), 1)
+        for incomplete in [subprocess.CompletedProcess([], 1, stdout="", stderr="error"),
+                           subprocess.CompletedProcess([], 101, stdout=json.dumps(report), stderr="panic"),
+                           subprocess.CompletedProcess([], 0, stdout=json.dumps(report), stderr="")]:
+            with self.subTest(returncode=incomplete.returncode), \
+                    mock.patch.object(audit.subprocess, "run", return_value=incomplete), \
+                    mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                self.assertEqual(audit.main(), 1)
 
 
 if __name__ == "__main__":
