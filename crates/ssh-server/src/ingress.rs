@@ -81,8 +81,9 @@ const AUTHENTIK_EARLY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const AUTHENTIK_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const AUTHENTIK_RETRY_MAXIMUM: Duration = Duration::from_secs(60);
 
-/// Oldest held Authentik key set still trusted when refreshes keep failing.
-const AUTHENTIK_MAXIMUM_KEY_AGE: Duration = Duration::from_secs(3600);
+/// Oldest held Authentik key set still trusted when refreshes keep failing:
+/// two refresh intervals, so a key withdrawn during an outage stops soon.
+const AUTHENTIK_MAXIMUM_KEY_AGE: Duration = Duration::from_secs(600);
 
 /// Smallest RSA modulus accepted for an Authentik signature, in bits.
 const MINIMUM_RSA_MODULUS_BITS: usize = 2048;
@@ -633,17 +634,18 @@ impl AuthentikVerifier {
         tokio::spawn(async move {
             let mut retry = AUTHENTIK_RETRY_INITIAL;
             loop {
-                let wait = if verifier.refresh_once().await {
+                if verifier.refresh_once().await {
                     retry = AUTHENTIK_RETRY_INITIAL;
-                    KEY_CACHE_TTL
+                    tokio::select! {
+                        () = tokio::time::sleep(KEY_CACHE_TTL) => {}
+                        () = verifier.early_refresh.notified() => {}
+                    }
                 } else {
+                    // While reads fail, only the backoff decides the next try;
+                    // unknown key IDs cannot shorten it.
                     let wait = retry;
                     retry = retry.saturating_mul(2).min(AUTHENTIK_RETRY_MAXIMUM);
-                    wait
-                };
-                tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
-                    () = verifier.early_refresh.notified() => {}
+                    tokio::time::sleep(wait).await;
                 }
             }
         })
@@ -677,7 +679,7 @@ impl AuthentikVerifier {
                 tracing::error!(
                     %why,
                     url = %self.fetcher.settings.jwks_url,
-                    "could not read Authentik's signing keys; Authentik tokens will be refused until they can be read"
+                    "could not read Authentik's signing keys; keys read in the last ten minutes stay in use, and Authentik tokens are refused after that until a read succeeds"
                 );
                 false
             }
@@ -2059,15 +2061,16 @@ mod tests {
         assert_eq!(count(), 1, "the key set is read once at startup");
         let ingress = authentik_ingress_with(Arc::clone(&verifier)).await;
 
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some("rotated-in".to_owned());
-        let unknown = jsonwebtoken::encode(
-            &header,
-            &authentik_claims(now()),
-            &EncodingKey::from_rsa_der(&AUTHENTIK_KEY.0),
-        )
-        .unwrap();
-        for _ in 0..5 {
+        // Distinct unknown key IDs, so a per-key limit could not pass.
+        for index in 0..5 {
+            let mut header = Header::new(Algorithm::RS256);
+            header.kid = Some(format!("rotated-in-{index}"));
+            let unknown = jsonwebtoken::encode(
+                &header,
+                &authentik_claims(now()),
+                &EncodingKey::from_rsa_der(&AUTHENTIK_KEY.0),
+            )
+            .unwrap();
             assert_eq!(
                 call(
                     &ingress,

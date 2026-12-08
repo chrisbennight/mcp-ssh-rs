@@ -100,12 +100,13 @@ the principal, in the same namespace as gateway principals, so choose an
 Authentik subject mode that matches the gateway's or cannot collide with it.
 Requests never fetch Authentik's keys. A background task reads the key set at
 startup and then every five minutes, with the same bounded client as the
-gateway's key set. If a read fails, the service keeps running: the shared
-bearer path is unaffected, Authentik tokens are refused until a read succeeds,
-and the task retries after one second, doubling to at most one minute. A token
-whose `kid` is not held is refused like any other bad token and asks the task
-to refresh early, at most once every 30 seconds. A key set more than an hour
-old is no longer trusted. A token signed with a key added in Authentik since
+gateway's key set. If a read fails, the service keeps running and the shared
+bearer path is unaffected. Keys from the last successful read stay in use for
+at most ten minutes after that read; after that, Authentik tokens are refused
+until a read succeeds. The task retries after one second, doubling to at most
+one minute, and unknown key IDs cannot shorten that wait. A token whose `kid`
+is not held is refused like any other bad token and asks the task to refresh
+early, at most once every 30 seconds. A token signed with a key added in Authentik since
 the last read is refused until the next read; Authentik's rotation overlap
 covers that window. Use an HTTPS
 key set URL: anyone who can alter a plain-HTTP key fetch can admit any principal.
