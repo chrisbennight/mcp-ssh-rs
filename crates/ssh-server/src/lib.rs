@@ -241,7 +241,7 @@ pub async fn serve(
                         crate::ingress::AuthentikVerifier::new(authentik)
                             .context("configuring Authentik tokens")?,
                     );
-                    verifier.warm().await;
+                    verifier.spawn_refresh();
                     Some(verifier)
                 }
                 None => None,
