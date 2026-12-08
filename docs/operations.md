@@ -87,8 +87,8 @@ Gateway mode can also admit an access token that Authentik issued for this
 service, presented as the MCP bearer, for example by a gateway that exchanged
 the caller's own token. Set all four of `MCP_SSH_AUTHENTIK_ISSUER`,
 `MCP_SSH_AUTHENTIK_JWKS_URL`, `MCP_SSH_AUTHENTIK_AUDIENCE` and
-`MCP_SSH_AUTHENTIK_ACTOR`, or none; a partial set, or any of them in standalone
-mode, stops startup. The shared gateway bearer is always checked first and
+`MCP_SSH_AUTHENTIK_ACTOR`, or none; a partial set, a variable that is set but
+blank, or any of them in standalone mode, stops startup. The shared gateway bearer is always checked first and
 keeps the path above unchanged. Any other bearer must be an RS256 token signed
 by a 2048-bit or larger RSA key from that key set; the key must declare
 `alg: RS256`, and any declared `use` must be `sig`. The token needs exactly the
@@ -99,7 +99,9 @@ A request that also carries `x-mcp-identity` is refused. The token's `sub` is
 the principal, in the same namespace as gateway principals, so choose an
 Authentik subject mode that matches the gateway's or cannot collide with it.
 Authentik's keys are cached and refreshed the same way as the gateway's, and
-read once at startup so an unreachable key set is logged early. Use an HTTPS
+read once at startup so an unreachable key set is logged early. A token whose
+key would have to wait for a key-set fetch already in progress is refused at
+once, so unverified callers never hold a request open while Authentik answers. Use an HTTPS
 key set URL: anyone who can alter a plain-HTTP key fetch can admit any principal.
 
 The authenticated MCP control route accepts request bodies up to 256 KiB,

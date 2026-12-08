@@ -578,6 +578,18 @@ fn authentik<F>(lookup: &F) -> Result<Option<AuthentikSettings>, SettingsError>
 where
     F: Fn(&'static str) -> Result<String, VarError>,
 {
+    // Set but blank is refused rather than read as unset, in every mode, so a
+    // half-written deployment cannot silently leave the path off.
+    for var in [
+        Settings::AUTHENTIK_ISSUER_VAR,
+        Settings::AUTHENTIK_JWKS_VAR,
+        Settings::AUTHENTIK_AUDIENCE_VAR,
+        Settings::AUTHENTIK_ACTOR_VAR,
+    ] {
+        if matches!(lookup(var), Ok(value) if value.trim().is_empty()) {
+            return Err(SettingsError::Unusable { var });
+        }
+    }
     let issuer = optional(lookup, Settings::AUTHENTIK_ISSUER_VAR)?;
     let jwks_url = optional(lookup, Settings::AUTHENTIK_JWKS_VAR)?;
     let audience = optional(lookup, Settings::AUTHENTIK_AUDIENCE_VAR)?;
@@ -1152,6 +1164,27 @@ mod tests {
             Settings::from_lookup(read(&unusable)).unwrap_err(),
             SettingsError::Invalid { var, .. } if var == Settings::AUTHENTIK_JWKS_VAR
         ));
+    }
+
+    #[test]
+    fn blank_authentik_settings_are_refused_in_every_mode() {
+        for var in [
+            Settings::AUTHENTIK_ISSUER_VAR,
+            Settings::AUTHENTIK_JWKS_VAR,
+            Settings::AUTHENTIK_AUDIENCE_VAR,
+            Settings::AUTHENTIK_ACTOR_VAR,
+        ] {
+            for mut vars in [with_authentik(), complete(), standalone()] {
+                vars.insert(var, "  ".to_owned());
+                assert!(
+                    matches!(
+                        Settings::from_lookup(read(&vars)).unwrap_err(),
+                        SettingsError::Unusable { var: named } if named == var
+                    ),
+                    "blank {var} accepted"
+                );
+            }
+        }
     }
 
     #[test]
