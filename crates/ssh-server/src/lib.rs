@@ -235,8 +235,19 @@ pub async fn serve(
             let bearers = settings
                 .bearers
                 .context("HTTP authentication requires a bearer")?;
+            let authentik = match settings.authentik {
+                Some(authentik) => {
+                    let verifier = Arc::new(
+                        crate::ingress::AuthentikVerifier::new(authentik)
+                            .context("configuring Authentik tokens")?,
+                    );
+                    verifier.warm().await;
+                    Some(verifier)
+                }
+                None => None,
+            };
             (
-                Some(Ingress::new(Arc::new(bearers), verifier)),
+                Some(Ingress::gateway(Arc::new(bearers), verifier, authentik)),
                 settings.proxy_bearers.map(|b| {
                     Proxy::new(Arc::new(b)).with_operator_header(settings.operator_header.clone())
                 }),
