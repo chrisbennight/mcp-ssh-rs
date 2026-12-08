@@ -74,8 +74,8 @@ const CLOCK_SKEW: u64 = 30;
 /// How long fetched keys are reused before being fetched again.
 const KEY_CACHE_TTL: Duration = Duration::from_secs(300);
 
-/// Smallest RSA modulus accepted for an Authentik signature, in bytes (2048 bits).
-const MINIMUM_RSA_MODULUS_BYTES: usize = 256;
+/// Smallest RSA modulus accepted for an Authentik signature, in bits.
+const MINIMUM_RSA_MODULUS_BITS: usize = 2048;
 
 /// How long to wait before fetching again after a key was not found.
 ///
@@ -597,7 +597,8 @@ impl AuthentikVerifier {
                 let usable = fetched
                     .keys
                     .iter()
-                    .filter(|jwk| check_rsa_jwk(jwk).is_ok())
+                    // A key without an identifier can never be selected.
+                    .filter(|jwk| jwk.common.key_id.is_some() && check_rsa_jwk(jwk).is_ok())
                     .count();
                 let mut cache = self.keys.keys.write().await;
                 cache.set = Some(fetched);
@@ -693,10 +694,23 @@ fn check_rsa_jwk(jwk: &Jwk) -> Result<(), IdentityError> {
     let modulus = URL_SAFE_NO_PAD
         .decode(&parameters.n)
         .map_err(|_| IdentityError::Unverifiable)?;
-    if modulus.iter().skip_while(|byte| **byte == 0).count() < MINIMUM_RSA_MODULUS_BYTES {
+    if modulus_bits(&modulus) < MINIMUM_RSA_MODULUS_BITS {
         return Err(IdentityError::Unverifiable);
     }
     Ok(())
+}
+
+/// Length of a big-endian unsigned integer in bits, ignoring leading zeros.
+fn modulus_bits(modulus: &[u8]) -> usize {
+    let Some(start) = modulus.iter().position(|byte| *byte != 0) else {
+        return 0;
+    };
+    let Some((first, rest)) = modulus.get(start..).and_then(<[u8]>::split_first) else {
+        return 0;
+    };
+    rest.len()
+        .saturating_mul(8)
+        .saturating_add(8_usize.saturating_sub(first.leading_zeros() as usize))
 }
 
 fn unix_now() -> Result<u64, IdentityError> {
@@ -1966,6 +1980,14 @@ mod tests {
         assert!(check_rsa_jwk(&keys(rsa_jwks(&modulus, "enc", "RS256"))).is_err());
         assert!(check_rsa_jwk(&keys(rsa_jwks(&modulus, "sig", "RS512"))).is_err());
         assert!(check_rsa_jwk(&keys(rsa_jwks(&[0xff_u8; 128], "sig", "RS256"))).is_err());
+        let mut padded = vec![0_u8];
+        padded.extend_from_slice(&modulus);
+        assert!(check_rsa_jwk(&keys(rsa_jwks(&padded, "sig", "RS256"))).is_ok());
+        let mut bits_2047 = modulus;
+        if let Some(first) = bits_2047.first_mut() {
+            *first = 0x7f;
+        }
+        assert!(check_rsa_jwk(&keys(rsa_jwks(&bits_2047, "sig", "RS256"))).is_err());
         assert!(check_rsa_jwk(&keys(jwks_body(KEY_ID))).is_err());
     }
 
