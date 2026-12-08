@@ -99,10 +99,9 @@ A request that also carries `x-mcp-identity` is refused. The token's `sub` is
 the principal, in the same namespace as gateway principals, so choose an
 Authentik subject mode that matches the gateway's or cannot collide with it.
 Authentik's keys are cached and refreshed the same way as the gateway's, and
-read once at startup so an unreachable key set is logged early. Only the
-request that starts a key-set fetch waits for it, for at most the five-second
-fetch timeout; any other token whose key would need that fetch is refused at
-once rather than queued. Use an HTTPS
+read once at startup so an unreachable key set is logged early. A request whose
+key needs a key-set fetch waits for it, for at most the five-second fetch
+timeout. Use an HTTPS
 key set URL: anyone who can alter a plain-HTTP key fetch can admit any principal.
 
 The authenticated MCP control route accepts request bodies up to 256 KiB,

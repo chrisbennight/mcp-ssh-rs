@@ -71,9 +71,6 @@ const MAXIMUM_JWKS_BYTES: usize = 64 * 1024;
 /// Tolerance for clock disagreement between the gateway and this service.
 const CLOCK_SKEW: u64 = 30;
 
-/// How long one key-set fetch may take.
-const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// How long fetched keys are reused before being fetched again.
 const KEY_CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -258,7 +255,7 @@ impl IdentityVerifier {
             // environment would send key fetches somewhere else entirely.
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(KEY_FETCH_TIMEOUT)
+            .timeout(Duration::from_secs(5))
             .build()
             .map_err(|_| IngressError::HttpClient)?;
         Ok(Self {
@@ -642,7 +639,7 @@ impl AuthentikVerifier {
             return Err(IdentityError::Unverifiable);
         }
         let key_id = header.kid.ok_or(IdentityError::Unverifiable)?;
-        let jwk = self.key(&key_id).await?;
+        let jwk = self.keys.key(&key_id).await?;
         check_rsa_jwk(&jwk)?;
         let key = DecodingKey::from_jwk(&jwk).map_err(|_| IdentityError::Unverifiable)?;
 
@@ -657,51 +654,6 @@ impl AuthentikVerifier {
             .claims;
         check_authentik_claims(&claims, &self.actor, unix_now()?)?;
         PrincipalId::parse(&claims.sub).map_err(|_| IdentityError::Unverifiable)
-    }
-}
-
-impl AuthentikVerifier {
-    /// The key a token names, like `IdentityVerifier::key`, except that a
-    /// caller never queues behind a fetch already in progress: it is refused
-    /// at once, so a caller that has proven nothing cannot hold a request
-    /// open while Authentik answers. The cooldown is recorded before the
-    /// fetch, so a cancelled fetch still counts against the next one.
-    async fn key(&self, key_id: &str) -> Result<Jwk, IdentityError> {
-        let keys = &self.keys;
-        if let Some(answer) = keys.cached(key_id).await {
-            return answer;
-        }
-        let Ok(_refreshing) = keys.refreshing.try_lock() else {
-            return Err(IdentityError::KeysUnavailable);
-        };
-        if let Some(answer) = keys.cached(key_id).await {
-            return answer;
-        }
-        keys.keys.write().await.unavailable_until = Instant::now()
-            .checked_add(KEY_FETCH_TIMEOUT)
-            .and_then(|at| at.checked_add(UNKNOWN_KEY_COOLDOWN));
-        let fetched = match keys.fetch_keys().await {
-            Ok(fetched) => fetched,
-            Err(why) => {
-                keys.keys.write().await.unavailable_until =
-                    Instant::now().checked_add(UNKNOWN_KEY_COOLDOWN);
-                return Err(why);
-            }
-        };
-        let mut cache = keys.keys.write().await;
-        cache.unavailable_until = None;
-        cache.set = Some(fetched);
-        cache.fetched_at = Some(Instant::now());
-        let found = cache
-            .set
-            .as_ref()
-            .and_then(|set| set.find(key_id))
-            .cloned()
-            .ok_or(IdentityError::UnknownKey);
-        if found.is_err() {
-            cache.unknown_key_until = Instant::now().checked_add(UNKNOWN_KEY_COOLDOWN);
-        }
-        found
     }
 }
 
@@ -2006,43 +1958,6 @@ mod tests {
                 .status,
             StatusCode::UNAUTHORIZED
         );
-    }
-
-    #[tokio::test]
-    async fn authentik_lookups_never_queue_behind_a_fetch_in_progress() {
-        // The key set answers only when released, so the first lookup is
-        // known to be mid-fetch while the second one runs.
-        let body = AUTHENTIK_KEY.1.clone();
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let (on_start, on_release) = (Arc::clone(&started), Arc::clone(&release));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let app = Router::new().route(
-            "/jwks",
-            get(move || {
-                let body = body.clone();
-                let (on_start, on_release) = (Arc::clone(&on_start), Arc::clone(&on_release));
-                async move {
-                    on_start.notify_one();
-                    on_release.notified().await;
-                    body
-                }
-            }),
-        );
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let verifier = authentik_verifier(Url::parse(&format!("http://{address}/jwks")).unwrap());
-        let fetching = Arc::clone(&verifier);
-        let first = tokio::spawn(async move { fetching.key(AUTHENTIK_KEY_ID).await });
-        started.notified().await;
-        assert!(matches!(
-            verifier.key(AUTHENTIK_KEY_ID).await,
-            Err(IdentityError::KeysUnavailable)
-        ));
-        release.notify_one();
-        assert!(first.await.unwrap().is_ok());
     }
 
     #[tokio::test]
