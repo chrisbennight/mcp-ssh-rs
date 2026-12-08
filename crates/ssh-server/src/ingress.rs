@@ -2010,15 +2010,22 @@ mod tests {
 
     #[tokio::test]
     async fn authentik_lookups_never_queue_behind_a_fetch_in_progress() {
+        // The key set answers only when released, so the first lookup is
+        // known to be mid-fetch while the second one runs.
         let body = AUTHENTIK_KEY.1.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (on_start, on_release) = (Arc::clone(&started), Arc::clone(&release));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app = Router::new().route(
             "/jwks",
             get(move || {
                 let body = body.clone();
+                let (on_start, on_release) = (Arc::clone(&on_start), Arc::clone(&on_release));
                 async move {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    on_start.notify_one();
+                    on_release.notified().await;
                     body
                 }
             }),
@@ -2029,13 +2036,12 @@ mod tests {
         let verifier = authentik_verifier(Url::parse(&format!("http://{address}/jwks")).unwrap());
         let fetching = Arc::clone(&verifier);
         let first = tokio::spawn(async move { fetching.key(AUTHENTIK_KEY_ID).await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let refused_at = Instant::now();
+        started.notified().await;
         assert!(matches!(
             verifier.key(AUTHENTIK_KEY_ID).await,
             Err(IdentityError::KeysUnavailable)
         ));
-        assert!(refused_at.elapsed() < Duration::from_millis(200));
+        release.notify_one();
         assert!(first.await.unwrap().is_ok());
     }
 
