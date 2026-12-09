@@ -17,7 +17,7 @@ use ssh_core::run::Limits;
 use ssh_core::session::Lifetime;
 use url::Url;
 
-use crate::ingress::{IdentitySettings, IngressError, SharedBearer};
+use crate::ingress::{AuthentikSettings, IdentitySettings, IngressError, SharedBearer};
 
 #[derive(Clone, Debug)]
 pub enum Authentication {
@@ -79,6 +79,9 @@ pub struct Settings {
     pub audit_labels: Option<crate::audit_history::Labels>,
     /// Explicit identity source for the MCP and human surfaces.
     pub identity: Authentication,
+    /// Gateway mode only: Authentik tokens also admitted as the MCP bearer.
+    /// Absent keeps the shared-credential path as the only way in.
+    pub authentik: Option<AuthentikSettings>,
     /// Where to post a note when a command is waiting on a human.
     ///
     /// Absent means nobody is told. That is a supported configuration: the
@@ -122,6 +125,7 @@ impl std::fmt::Debug for Settings {
             .field("metrics_configured", &self.metrics_bearers.is_some())
             .field("audit_query_configured", &self.audit_query.is_some())
             .field("identity", &self.identity)
+            .field("authentik", &self.authentik)
             .field("notify_configured", &self.notify.is_some())
             .field("dashboard", &self.dashboard)
             .field("trusted_hosts", &self.trusted_hosts)
@@ -156,6 +160,10 @@ impl Settings {
     pub const DASHBOARD_VAR: &'static str = "MCP_SSH_DASHBOARD_URL";
     pub const JWKS_VAR: &'static str = "MCP_SSH_IDENTITY_JWKS_URL";
     pub const ISSUER_VAR: &'static str = "MCP_SSH_IDENTITY_ISSUER";
+    pub const AUTHENTIK_ISSUER_VAR: &'static str = "MCP_SSH_AUTHENTIK_ISSUER";
+    pub const AUTHENTIK_JWKS_VAR: &'static str = "MCP_SSH_AUTHENTIK_JWKS_URL";
+    pub const AUTHENTIK_AUDIENCE_VAR: &'static str = "MCP_SSH_AUTHENTIK_AUDIENCE";
+    pub const AUTHENTIK_ACTOR_VAR: &'static str = "MCP_SSH_AUTHENTIK_ACTOR";
     pub const TRUSTED_HOSTS_VAR: &'static str = "MCP_SSH_TRUSTED_HOSTS";
     pub const OPERATOR_HEADER_VAR: &'static str = "MCP_SSH_OPERATOR_HEADER";
     pub const FILE_ROOT_VAR: &'static str = "MCP_SSH_FILE_ROOT";
@@ -202,6 +210,10 @@ impl Settings {
                 Self::PREVIOUS_PROXY_BEARER_VAR,
                 Self::JWKS_VAR,
                 Self::ISSUER_VAR,
+                Self::AUTHENTIK_ISSUER_VAR,
+                Self::AUTHENTIK_JWKS_VAR,
+                Self::AUTHENTIK_AUDIENCE_VAR,
+                Self::AUTHENTIK_ACTOR_VAR,
             ]
         };
         for &var in incompatible {
@@ -430,6 +442,7 @@ impl Settings {
                 }
             }
         };
+        let authentik = authentik(&lookup)?;
         let audit_query = optional_base_url(&lookup, Self::AUDIT_QUERY_VAR)?;
         let audit_labels = optional(&lookup, Self::AUDIT_LABELS_VAR)?
             .map(|raw| {
@@ -534,6 +547,7 @@ impl Settings {
             proxy_bearers,
             evaluator,
             identity,
+            authentik,
             review,
             dashboard,
             audit_query,
@@ -553,6 +567,71 @@ impl Settings {
         bounds.run.checksum_bytes = self.checksum_bytes;
         bounds
     }
+}
+
+/// The Authentik token settings: all four, or none.
+///
+/// A partial set is refused rather than read as "off", so a typo in one name
+/// cannot leave the path silently disabled or half configured. Outside
+/// gateway mode these names are already refused as incompatible.
+fn authentik<F>(lookup: &F) -> Result<Option<AuthentikSettings>, SettingsError>
+where
+    F: Fn(&'static str) -> Result<String, VarError>,
+{
+    // Set but blank is refused rather than read as unset, in every mode, so a
+    // half-written deployment cannot silently leave the path off.
+    for var in [
+        Settings::AUTHENTIK_ISSUER_VAR,
+        Settings::AUTHENTIK_JWKS_VAR,
+        Settings::AUTHENTIK_AUDIENCE_VAR,
+        Settings::AUTHENTIK_ACTOR_VAR,
+    ] {
+        if matches!(lookup(var), Ok(value) if value.trim().is_empty()) {
+            return Err(SettingsError::Unusable { var });
+        }
+    }
+    let issuer = optional(lookup, Settings::AUTHENTIK_ISSUER_VAR)?;
+    let jwks_url = optional(lookup, Settings::AUTHENTIK_JWKS_VAR)?;
+    let audience = optional(lookup, Settings::AUTHENTIK_AUDIENCE_VAR)?;
+    let actor = optional(lookup, Settings::AUTHENTIK_ACTOR_VAR)?;
+    let (issuer, jwks_url, audience, actor) = match (issuer, jwks_url, audience, actor) {
+        (None, None, None, None) => return Ok(None),
+        (Some(issuer), Some(jwks_url), Some(audience), Some(actor)) => {
+            (issuer, jwks_url, audience, actor)
+        }
+        (issuer, jwks_url, audience, _) => {
+            let var = if issuer.is_none() {
+                Settings::AUTHENTIK_ISSUER_VAR
+            } else if jwks_url.is_none() {
+                Settings::AUTHENTIK_JWKS_VAR
+            } else if audience.is_none() {
+                Settings::AUTHENTIK_AUDIENCE_VAR
+            } else {
+                Settings::AUTHENTIK_ACTOR_VAR
+            };
+            return Err(SettingsError::Missing { var });
+        }
+    };
+    let settings = AuthentikSettings {
+        jwks_url: Url::parse(&jwks_url).map_err(|_| SettingsError::Unusable {
+            var: Settings::AUTHENTIK_JWKS_VAR,
+        })?,
+        issuer,
+        audience,
+        actor,
+    };
+    settings
+        .validate()
+        .map_err(|source| SettingsError::Invalid {
+            var: match source {
+                IngressError::IssuerBlank => Settings::AUTHENTIK_ISSUER_VAR,
+                IngressError::AudienceBlank => Settings::AUTHENTIK_AUDIENCE_VAR,
+                IngressError::ActorBlank => Settings::AUTHENTIK_ACTOR_VAR,
+                _ => Settings::AUTHENTIK_JWKS_VAR,
+            },
+            source,
+        })?;
+    Ok(Some(settings))
 }
 
 fn positive<F>(lookup: &F, var: &'static str, default: u64) -> Result<u64, SettingsError>
@@ -1024,6 +1103,108 @@ mod tests {
         assert!(
             matches!(settings.identity, Authentication::Gateway(identity) if identity.issuer == "https://gateway.example")
         );
+    }
+
+    fn with_authentik() -> HashMap<&'static str, String> {
+        let mut vars = complete();
+        vars.extend([
+            (
+                Settings::AUTHENTIK_ISSUER_VAR,
+                "https://auth.example/application/o/tyk-upstream-ssh/".to_owned(),
+            ),
+            (
+                Settings::AUTHENTIK_JWKS_VAR,
+                "https://auth.example/application/o/tyk-upstream-ssh/jwks/".to_owned(),
+            ),
+            (
+                Settings::AUTHENTIK_AUDIENCE_VAR,
+                "http://mcp-ssh:8080/mcp".to_owned(),
+            ),
+            (Settings::AUTHENTIK_ACTOR_VAR, "tyk-exchange".to_owned()),
+        ]);
+        vars
+    }
+
+    #[test]
+    fn authentik_tokens_are_off_unless_all_four_settings_are_given() {
+        let vars = complete();
+        assert!(
+            Settings::from_lookup(read(&vars))
+                .unwrap()
+                .authentik
+                .is_none()
+        );
+
+        let vars = with_authentik();
+        let authentik = Settings::from_lookup(read(&vars))
+            .unwrap()
+            .authentik
+            .unwrap();
+        assert_eq!(authentik.audience, "http://mcp-ssh:8080/mcp");
+        assert_eq!(authentik.actor, "tyk-exchange");
+
+        for var in [
+            Settings::AUTHENTIK_ISSUER_VAR,
+            Settings::AUTHENTIK_JWKS_VAR,
+            Settings::AUTHENTIK_AUDIENCE_VAR,
+            Settings::AUTHENTIK_ACTOR_VAR,
+        ] {
+            let mut partial = with_authentik();
+            partial.remove(var);
+            let err = Settings::from_lookup(read(&partial)).unwrap_err();
+            assert!(
+                matches!(err, SettingsError::Missing { var: named } if named == var),
+                "{var} missing produced {err:?}"
+            );
+        }
+
+        let mut unusable = with_authentik();
+        unusable.insert(Settings::AUTHENTIK_JWKS_VAR, "file:///jwks".to_owned());
+        assert!(matches!(
+            Settings::from_lookup(read(&unusable)).unwrap_err(),
+            SettingsError::Invalid { var, .. } if var == Settings::AUTHENTIK_JWKS_VAR
+        ));
+    }
+
+    #[test]
+    fn blank_authentik_settings_are_refused_in_every_mode() {
+        for var in [
+            Settings::AUTHENTIK_ISSUER_VAR,
+            Settings::AUTHENTIK_JWKS_VAR,
+            Settings::AUTHENTIK_AUDIENCE_VAR,
+            Settings::AUTHENTIK_ACTOR_VAR,
+        ] {
+            for mut vars in [with_authentik(), complete(), standalone()] {
+                vars.insert(var, "  ".to_owned());
+                assert!(
+                    matches!(
+                        Settings::from_lookup(read(&vars)).unwrap_err(),
+                        SettingsError::Unusable { var: named } if named == var
+                    ),
+                    "blank {var} accepted"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn authentik_settings_are_refused_outside_gateway_mode() {
+        for var in [
+            Settings::AUTHENTIK_ISSUER_VAR,
+            Settings::AUTHENTIK_JWKS_VAR,
+            Settings::AUTHENTIK_AUDIENCE_VAR,
+            Settings::AUTHENTIK_ACTOR_VAR,
+        ] {
+            let mut vars = standalone();
+            vars.insert(var, "https://auth.example/".to_owned());
+            assert!(
+                matches!(
+                    Settings::from_lookup(read(&vars)).unwrap_err(),
+                    SettingsError::Unusable { var: named } if named == var
+                ),
+                "{var} accepted in standalone mode"
+            );
+        }
     }
 
     /// The service authenticates its only caller and decides what that caller

@@ -83,6 +83,44 @@ Optional `MCP_SSH_GATEWAY_BEARER_PREVIOUS` and
 standalone settings cannot be mixed. A failed gateway never enables standalone
 authentication.
 
+Gateway mode can also admit an access token that Authentik issued for this
+service, presented as the MCP bearer, for example by a gateway that exchanged
+the caller's own token. Set all four of `MCP_SSH_AUTHENTIK_ISSUER`,
+`MCP_SSH_AUTHENTIK_JWKS_URL`, `MCP_SSH_AUTHENTIK_AUDIENCE` and
+`MCP_SSH_AUTHENTIK_ACTOR`, or none; a partial set, a variable that is set but
+blank, or any of them in standalone mode, stops startup. The shared gateway bearer is always checked first and
+keeps the path above unchanged. Any other bearer must be an RS256 token signed
+by a 2048-bit or larger RSA key from that key set; the key must declare
+`alg: RS256`, and any declared `use` must be `sig`. The token needs exactly the
+configured issuer, the configured audience among its `aud` values, a current
+`exp` (and `nbf` when present), each with a 30-second clock allowance, an `iat` no more than 30 seconds in the future
+and before `exp` when present, and an outermost `act.sub` equal to the configured actor.
+A request that also carries `x-mcp-identity` is refused. The token's `sub` is
+the principal, in the same namespace as gateway principals, so choose an
+Authentik subject mode that matches the gateway's or cannot collide with it.
+Requests never fetch Authentik's keys. A background task reads the key set at
+startup and then every five minutes, with the same bounded client as the
+gateway's key set. If a read fails, the service keeps running and the shared
+bearer path is unaffected. Keys from the last successful read stay in use for
+at most ten minutes after that read; after that, Authentik tokens are refused
+until a read succeeds. A read that succeeds replaces the held keys with the
+usable keys it lists, so a key Authentik withdraws stops working at once; if it
+lists none, Authentik tokens are refused and the read is retried like a failed
+one. The task retries after one second, doubling to at most
+one minute, and unknown key IDs cannot shorten that wait. A token whose `kid`
+is not held is refused like any other bad token and asks the task to refresh
+early. Early reads happen at least 30 seconds after the last read, and none are
+asked for before the first read succeeds. A token signed with a key added in Authentik since
+the last read is refused until a later read lists that key, so publish a new
+key in Authentik at least ten minutes before it starts signing. Use an HTTPS
+key set URL: anyone who can alter a plain-HTTP key fetch can admit any principal.
+Such a token admits its subject to every MCP tool (the operator and evaluator
+routes keep their own authentication), and opening a session
+checks the requested account only against the host registry, so any account
+policy the gateway applies holds only while these tokens reach no one but that
+gateway. Issue them only to a gateway that enforces that policy, and never to a
+client that can call this service directly.
+
 The authenticated MCP control route accepts request bodies up to 256 KiB,
 allows ten seconds to read a body, and admits at most 64 requests concurrently.
 At most 32 of those requests may be `ssh_poll` calls, leaving capacity for other

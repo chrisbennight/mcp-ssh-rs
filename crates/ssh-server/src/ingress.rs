@@ -17,6 +17,13 @@
 //! The two are deliberately not the same check. A leaked bearer alone lets an
 //! attacker reach the service; it does not let them name a principal, because
 //! they cannot sign for one.
+//!
+//! Optionally, a gateway-mode service also accepts an access token Authentik
+//! issued for it, presented as the bearer by a gateway that exchanged the
+//! caller's own token. That token is both facts at once: Authentik signed it,
+//! for this service, naming the caller and the exchanging client. It is only
+//! considered when the bearer matches none of the shared credentials, so the
+//! path above is unchanged.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,6 +32,8 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::jwk::{
     AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
 };
@@ -64,6 +73,21 @@ const CLOCK_SKEW: u64 = 30;
 
 /// How long fetched keys are reused before being fetched again.
 const KEY_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Least time between early Authentik key refreshes asked for by unknown key IDs.
+const AUTHENTIK_EARLY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// First and largest wait before retrying a failed Authentik key fetch.
+const AUTHENTIK_RETRY_INITIAL: Duration = Duration::from_secs(1);
+const AUTHENTIK_RETRY_MAXIMUM: Duration = Duration::from_secs(60);
+
+/// Oldest held Authentik key set still trusted when refreshes keep failing,
+/// in milliseconds of the service clock: two refresh intervals, so a key
+/// withdrawn during an outage stops soon.
+const AUTHENTIK_MAXIMUM_KEY_AGE_MILLIS: ssh_core::clock::Millis = 600_000;
+
+/// Smallest RSA modulus accepted for an Authentik signature, in bits.
+const MINIMUM_RSA_MODULUS_BITS: usize = 2048;
 
 /// How long to wait before fetching again after a key was not found.
 ///
@@ -397,6 +421,12 @@ impl IdentityVerifier {
     }
 
     async fn fetch_keys(&self) -> Result<JwkSet, IdentityError> {
+        let body = self.fetch_body().await?;
+        serde_json::from_slice(&body).map_err(|_| IdentityError::KeysUnavailable)
+    }
+
+    /// The key set document, read within the size limit but not yet parsed.
+    async fn fetch_body(&self) -> Result<Vec<u8>, IdentityError> {
         let mut response = self
             .client
             .get(self.settings.jwks_url.clone())
@@ -424,8 +454,36 @@ impl IdentityVerifier {
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body).map_err(|_| IdentityError::KeysUnavailable)
+        Ok(body)
     }
+}
+
+/// The usable keys in a key set document. One entry this service cannot read
+/// is skipped rather than failing the whole read, so it cannot keep keys that
+/// the same document has withdrawn. A key without an identifier can never be
+/// selected, and one that cannot build a verifier could never check a
+/// signature.
+fn usable_authentik_keys(body: &[u8]) -> Result<JwkSet, IdentityError> {
+    // Only a JSON object with a `keys` array is a key set document; any other
+    // shape is a failed read, which keeps the keys already held.
+    let document: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| IdentityError::KeysUnavailable)?;
+    let serde_json::Value::Object(mut document) = document else {
+        return Err(IdentityError::KeysUnavailable);
+    };
+    let Some(serde_json::Value::Array(entries)) = document.remove("keys") else {
+        return Err(IdentityError::KeysUnavailable);
+    };
+    let keys = entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<Jwk>(entry).ok())
+        .filter(|jwk| {
+            jwk.common.key_id.is_some()
+                && check_rsa_jwk(jwk).is_ok()
+                && DecodingKey::from_jwk(jwk).is_ok()
+        })
+        .collect();
+    Ok(JwkSet { keys })
 }
 
 impl KeyCache {
@@ -504,6 +562,337 @@ fn check_jwk(jwk: &Jwk) -> Result<(), IdentityError> {
     Ok(())
 }
 
+/// Where Authentik publishes its keys, and which token it must have issued.
+#[derive(Clone, Debug)]
+pub struct AuthentikSettings {
+    pub jwks_url: Url,
+    pub issuer: String,
+    /// What `aud` must contain: this service's address as the gateway names it.
+    pub audience: String,
+    /// The only client allowed to have exchanged the token, as the outermost
+    /// `act.sub`.
+    pub actor: String,
+}
+
+impl AuthentikSettings {
+    /// Refuses settings this image cannot use before a verifier is built.
+    pub fn validate(&self) -> Result<(), IngressError> {
+        self.keys().validate()?;
+        if self.audience.trim().is_empty() {
+            return Err(IngressError::AudienceBlank);
+        }
+        if self.actor.trim().is_empty() {
+            return Err(IngressError::ActorBlank);
+        }
+        Ok(())
+    }
+
+    fn keys(&self) -> IdentitySettings {
+        IdentitySettings {
+            jwks_url: self.jwks_url.clone(),
+            issuer: self.issuer.clone(),
+        }
+    }
+}
+
+/// Verifies Authentik access tokens presented as the bearer.
+///
+/// Keys come through the same bounded, cached, single-flight fetcher as the
+/// gateway's, but from Authentik's own key set, and only RS256 over RSA keys
+/// verifies here. The two key sets are never mixed: a gateway key cannot sign
+/// an Authentik token, and an Authentik key cannot sign a gateway assertion.
+///
+/// Requests never fetch keys. One background task, started with
+/// [`AuthentikVerifier::spawn_refresh`], reads the key set at startup and on a
+/// fixed interval; a request only reads the keys already held, so it never
+/// waits on Authentik and cannot make anything else wait.
+pub struct AuthentikVerifier {
+    /// Used only for its bounded, proxy-free, redirect-free key fetch.
+    fetcher: IdentityVerifier,
+    held: RwLock<Option<HeldKeys>>,
+    early_refresh: tokio::sync::Notify,
+    /// Normally [`AUTHENTIK_EARLY_REFRESH_INTERVAL`]; shortened only in tests.
+    early_refresh_interval: Duration,
+    last_early_refresh: std::sync::Mutex<Option<Instant>>,
+    /// The service's boot-time clock, which counts time spent suspended, so
+    /// held keys age across a suspend just as sessions do.
+    /// Replaced only in tests, which move time by hand.
+    clock: Arc<dyn ssh_core::clock::Clock>,
+    audience: String,
+    actor: String,
+}
+
+/// The background key refresh; it stops when this is dropped, so it never
+/// outlives the service that started it.
+pub struct RefreshTask(tokio::task::JoinHandle<()>);
+
+impl Drop for RefreshTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The last key set read successfully, and when.
+struct HeldKeys {
+    set: JwkSet,
+    fetched_at: ssh_core::clock::Millis,
+}
+
+/// The claims an Authentik token is admitted on.
+#[derive(Debug, Deserialize)]
+struct AuthentikClaims {
+    sub: String,
+    /// Seconds may be fractional; the signature check has already required
+    /// a current `exp`.
+    exp: f64,
+    /// Absent is allowed; present must be a number, so `null` is refused.
+    /// Seconds may be fractional.
+    #[serde(default, deserialize_with = "present_number")]
+    iat: Option<f64>,
+    #[serde(deserialize_with = "actor_object")]
+    act: Actor,
+}
+
+/// Reads `act` only from a JSON object. A derived reader would also accept an
+/// array holding the name, which has no `act.sub` member at all.
+fn actor_object<'de, D>(deserializer: D) -> Result<Actor, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut object = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+    match object.remove("sub") {
+        Some(serde_json::Value::String(sub)) => Ok(Actor { sub }),
+        _ => Err(serde::de::Error::custom("act.sub must be a string")),
+    }
+}
+
+fn present_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    f64::deserialize(deserializer).map(Some)
+}
+
+/// The outermost actor. Any `act` nested inside it is an earlier hop and is
+/// ignored: only the client that performed this exchange is checked.
+#[derive(Debug)]
+struct Actor {
+    sub: String,
+}
+
+impl AuthentikVerifier {
+    pub fn new(settings: AuthentikSettings) -> Result<Self, IngressError> {
+        settings.validate()?;
+        Ok(Self {
+            fetcher: IdentityVerifier::new(settings.keys())?,
+            held: RwLock::new(None),
+            early_refresh: tokio::sync::Notify::new(),
+            early_refresh_interval: AUTHENTIK_EARLY_REFRESH_INTERVAL,
+            last_early_refresh: std::sync::Mutex::new(None),
+            clock: Arc::new(
+                ssh_core::clock::SystemClock::new().map_err(|_| IngressError::ClockUnavailable)?,
+            ),
+            audience: settings.audience,
+            actor: settings.actor,
+        })
+    }
+
+    /// Start the only task that reads Authentik's key set: once now, then on
+    /// the key cache interval, early when an unknown key ID asks for it, and
+    /// with doubling waits after a failure. A failure is logged and never
+    /// stops the service; the shared-credential path keeps working.
+    pub fn spawn_refresh(self: &Arc<Self>) -> RefreshTask {
+        let verifier = Arc::clone(self);
+        RefreshTask(tokio::spawn(async move {
+            let mut retry = AUTHENTIK_RETRY_INITIAL;
+            loop {
+                if verifier.refresh_once().await {
+                    retry = AUTHENTIK_RETRY_INITIAL;
+                    let read_at = Instant::now();
+                    tokio::select! {
+                        () = tokio::time::sleep(KEY_CACHE_TTL) => {}
+                        () = verifier.early_refresh.notified() => {
+                            // Early reads stay at least the interval apart from
+                            // the last read, however old the signal is.
+                            let wait = verifier
+                                .early_refresh_interval
+                                .saturating_sub(read_at.elapsed());
+                            tokio::time::sleep(wait).await;
+                        }
+                    }
+                } else {
+                    // While reads fail, only the backoff decides the next try;
+                    // unknown key IDs cannot shorten it.
+                    let wait = retry;
+                    retry = retry.saturating_mul(2).min(AUTHENTIK_RETRY_MAXIMUM);
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }))
+    }
+
+    /// Read the key set once and hold exactly its usable keys; report whether
+    /// it had any.
+    async fn refresh_once(&self) -> bool {
+        let read = match self.fetcher.fetch_body().await {
+            Ok(body) => usable_authentik_keys(&body),
+            Err(why) => Err(why),
+        };
+        match read {
+            Ok(fetched) => {
+                // A successful read is authoritative: the held keys become the
+                // usable keys it published, even none, so a key Authentik
+                // withdraws stops working at once.
+                let usable = fetched.keys.len();
+                *self.held.write().await = Some(HeldKeys {
+                    set: fetched,
+                    fetched_at: self.clock.now(),
+                });
+                if usable == 0 {
+                    // Retried with the failure backoff, like an unreadable set.
+                    tracing::error!(
+                        url = %self.fetcher.settings.jwks_url,
+                        "Authentik published no key this service can verify with; Authentik tokens are refused until a read finds one"
+                    );
+                    return false;
+                }
+                tracing::info!(keys = usable, "read Authentik's signing keys");
+                true
+            }
+            Err(why) => {
+                tracing::error!(
+                    %why,
+                    url = %self.fetcher.settings.jwks_url,
+                    "could not read Authentik's signing keys; keys read in the last ten minutes stay in use, and Authentik tokens are refused after that until a read succeeds"
+                );
+                false
+            }
+        }
+    }
+
+    /// The held key a token names, without any network access. A key set
+    /// older than the maximum age is no longer trusted. An unknown key ID asks
+    /// the background task for an early refresh, at most once per interval.
+    async fn held_key(&self, key_id: &str) -> Result<Jwk, IdentityError> {
+        let found = {
+            let held = self.held.read().await;
+            // Before the first successful read the task is already reading;
+            // an early refresh would only add load.
+            let Some(held) = held.as_ref() else {
+                return Err(IdentityError::UnknownKey);
+            };
+            (self.clock.now().saturating_sub(held.fetched_at) <= AUTHENTIK_MAXIMUM_KEY_AGE_MILLIS)
+                .then(|| held.set.find(key_id).cloned())
+                .flatten()
+        };
+        if let Some(jwk) = found {
+            return Ok(jwk);
+        }
+        let mut last = self
+            .last_early_refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_none_or(|at| at.elapsed() >= self.early_refresh_interval) {
+            *last = Some(Instant::now());
+            self.early_refresh.notify_one();
+        }
+        Err(IdentityError::UnknownKey)
+    }
+
+    /// Reads a token and returns the principal it names.
+    pub async fn verify(&self, token: &str) -> Result<PrincipalId, IdentityError> {
+        let header = decode_header(token).map_err(|_| IdentityError::Unverifiable)?;
+        if header.alg != Algorithm::RS256 {
+            return Err(IdentityError::Unverifiable);
+        }
+        let key_id = header.kid.ok_or(IdentityError::Unverifiable)?;
+        let jwk = self.held_key(&key_id).await?;
+        check_rsa_jwk(&jwk)?;
+        let key = DecodingKey::from_jwk(&jwk).map_err(|_| IdentityError::Unverifiable)?;
+
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&[self.fetcher.settings.issuer.as_str()]);
+        validation.set_audience(&[self.audience.as_str()]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.validate_nbf = true;
+        validation.leeway = CLOCK_SKEW;
+        let claims = decode::<AuthentikClaims>(token, &key, &validation)
+            .map_err(|_| IdentityError::Unverifiable)?
+            .claims;
+        check_authentik_claims(&claims, &self.actor, unix_now()?)?;
+        PrincipalId::parse(&claims.sub).map_err(|_| IdentityError::Unverifiable)
+    }
+}
+
+fn check_authentik_claims(
+    claims: &AuthentikClaims,
+    actor: &str,
+    now: u64,
+) -> Result<(), IdentityError> {
+    if claims.act.sub != actor {
+        return Err(IdentityError::Unverifiable);
+    }
+    // `iat` is optional here, since `exp` alone bounds the token; when it is
+    // present it gets the same sanity checks as a gateway assertion.
+    if let Some(issued_at) = claims.iat {
+        // Times in seconds since 1970 stay far below 2^53, so they convert
+        // to `f64` exactly. `now` is whole seconds, so the issue time is
+        // compared with it at the same precision.
+        #[allow(clippy::cast_precision_loss)]
+        let latest = now.saturating_add(CLOCK_SKEW) as f64;
+        if !issued_at.is_finite() || issued_at.floor() > latest || claims.exp <= issued_at {
+            return Err(IdentityError::Unverifiable);
+        }
+    }
+    Ok(())
+}
+
+/// Only an RSA key published for RS256 signatures, of at least 2048 bits.
+fn check_rsa_jwk(jwk: &Jwk) -> Result<(), IdentityError> {
+    if jwk.common.key_algorithm != Some(KeyAlgorithm::RS256) {
+        return Err(IdentityError::Unverifiable);
+    }
+    if jwk
+        .common
+        .public_key_use
+        .as_ref()
+        .is_some_and(|declared| *declared != PublicKeyUse::Signature)
+    {
+        return Err(IdentityError::Unverifiable);
+    }
+    if jwk
+        .common
+        .key_operations
+        .as_ref()
+        .is_some_and(|operations| !operations.contains(&KeyOperations::Verify))
+    {
+        return Err(IdentityError::Unverifiable);
+    }
+    let AlgorithmParameters::RSA(parameters) = &jwk.algorithm else {
+        return Err(IdentityError::Unverifiable);
+    };
+    let modulus = URL_SAFE_NO_PAD
+        .decode(&parameters.n)
+        .map_err(|_| IdentityError::Unverifiable)?;
+    if modulus_bits(&modulus) < MINIMUM_RSA_MODULUS_BITS {
+        return Err(IdentityError::Unverifiable);
+    }
+    Ok(())
+}
+
+/// Length of a big-endian unsigned integer in bits, ignoring leading zeros.
+fn modulus_bits(modulus: &[u8]) -> usize {
+    let Some(start) = modulus.iter().position(|byte| *byte != 0) else {
+        return 0;
+    };
+    let Some((first, rest)) = modulus.get(start..).and_then(<[u8]>::split_first) else {
+        return 0;
+    };
+    rest.len()
+        .saturating_mul(8)
+        .saturating_add(8_usize.saturating_sub(first.leading_zeros() as usize))
+}
+
 fn unix_now() -> Result<u64, IdentityError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -530,6 +919,12 @@ pub enum IngressError {
     JwksUrlUnusable,
     #[error("the identity key fetcher could not be built")]
     HttpClient,
+    #[error("the Authentik audience must not be blank")]
+    AudienceBlank,
+    #[error("the Authentik actor must not be blank")]
+    ActorBlank,
+    #[error("the boot clock could not be read, so held Authentik keys cannot age")]
+    ClockUnavailable,
 }
 
 /// A request did not carry an identity this service could verify.
@@ -537,9 +932,9 @@ pub enum IngressError {
 pub enum IdentityError {
     #[error("the identity assertion did not verify")]
     Unverifiable,
-    #[error("the identity assertion names a key the gateway does not publish")]
+    #[error("the identity assertion names a key its issuer does not publish")]
     UnknownKey,
-    #[error("the gateway's keys could not be read")]
+    #[error("the issuer's signing keys could not be read")]
     KeysUnavailable,
 }
 
@@ -552,16 +947,34 @@ pub struct Ingress {
 
 #[derive(Clone)]
 enum IdentitySource {
-    Gateway(Arc<IdentityVerifier>),
+    /// Only gateway mode can hold an Authentik verifier; standalone's
+    /// principal is fixed by configuration.
+    Gateway {
+        verifier: Arc<IdentityVerifier>,
+        authentik: Option<Arc<AuthentikVerifier>>,
+    },
     Standalone(PrincipalId),
 }
 
 impl Ingress {
     #[must_use]
     pub const fn new(bearers: Arc<SharedBearer>, verifier: Arc<IdentityVerifier>) -> Self {
+        Self::gateway(bearers, verifier, None)
+    }
+
+    /// Gateway mode that also admits Authentik tokens as the bearer, when given.
+    #[must_use]
+    pub const fn gateway(
+        bearers: Arc<SharedBearer>,
+        verifier: Arc<IdentityVerifier>,
+        authentik: Option<Arc<AuthentikVerifier>>,
+    ) -> Self {
         Self {
             bearers,
-            identity: IdentitySource::Gateway(verifier),
+            identity: IdentitySource::Gateway {
+                verifier,
+                authentik,
+            },
         }
     }
 
@@ -601,8 +1014,34 @@ pub async fn require_mcp(
         return unauthorized();
     };
     if !ingress.bearers.accepts(presented.as_bytes()) {
-        tracing::warn!("refused a request presenting a bearer that is not configured");
-        return unauthorized();
+        let IdentitySource::Gateway {
+            authentik: Some(authentik),
+            ..
+        } = &ingress.identity
+        else {
+            tracing::warn!("refused a request presenting a bearer that is not configured");
+            return unauthorized();
+        };
+        // One identity per request: a token naming its caller beside a
+        // gateway assertion naming another leaves no single answer. This is
+        // also what a gateway with a stale shared bearer looks like.
+        if request.headers().contains_key(IDENTITY_HEADER) {
+            tracing::warn!(
+                "refused a request whose bearer is not configured and which also carries an identity assertion"
+            );
+            return unauthorized();
+        }
+        let principal = match authentik.verify(presented).await {
+            Ok(principal) => principal,
+            Err(why) => {
+                tracing::warn!(%why, "refused a request whose bearer is neither configured nor a valid token from Authentik's key set");
+                return unauthorized();
+            }
+        };
+        request
+            .extensions_mut()
+            .insert(AuthenticatedPrincipal::new(principal));
+        return next.run(request).await;
     }
     let principal = match &ingress.identity {
         IdentitySource::Standalone(principal) => {
@@ -611,7 +1050,7 @@ pub async fn require_mcp(
             }
             principal.clone()
         }
-        IdentitySource::Gateway(verifier) => {
+        IdentitySource::Gateway { verifier, .. } => {
             let Some(assertion) = single_header(request.headers(), IDENTITY_HEADER) else {
                 tracing::warn!("refused a request with no single identity assertion");
                 return unauthorized();
@@ -1346,6 +1785,704 @@ mod tests {
             IdentityVerifier::new(settings("http://mcp-gateway:8080/.well-known/jwks.json"))
                 .is_ok()
         );
+    }
+
+    // --- Authentik tokens -------------------------------------------------
+
+    const AUTHENTIK_ISSUER: &str = "https://auth.example/application/o/tyk-upstream-ssh/";
+    const AUTHENTIK_AUDIENCE: &str = "http://mcp-ssh:8080/mcp";
+    const AUTHENTIK_ACTOR: &str = "tyk-exchange";
+    const AUTHENTIK_KEY_ID: &str = "authentik-1";
+
+    /// Generated per test run rather than committed: no key material in the
+    /// repository, even a throwaway one.
+    static AUTHENTIK_KEY: std::sync::LazyLock<(Vec<u8>, String)> = std::sync::LazyLock::new(|| {
+        use ::rsa::pkcs1::EncodeRsaPrivateKey as _;
+        use russh::keys::ssh_key::private::RsaKeypair;
+        let keypair = RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
+        let private = ::rsa::RsaPrivateKey::try_from(&keypair).unwrap();
+        let der = private.to_pkcs1_der().unwrap().as_bytes().to_vec();
+        let jwks = rsa_jwks(
+            keypair.public().n().as_positive_bytes().unwrap(),
+            "sig",
+            "RS256",
+        );
+        (der, jwks)
+    });
+
+    fn rsa_jwks(modulus: &[u8], declared_use: &str, algorithm: &str) -> String {
+        serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "use": declared_use,
+                "alg": algorithm,
+                "kid": AUTHENTIK_KEY_ID,
+                "n": URL_SAFE_NO_PAD.encode(modulus),
+                "e": "AQAB",
+            }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_fractional_issue_time_is_checked_like_any_other() {
+        let claims = |iat: f64| AuthentikClaims {
+            sub: "someone".into(),
+            exp: 1_240.5,
+            iat: Some(iat),
+            act: Actor {
+                sub: AUTHENTIK_ACTOR.into(),
+            },
+        };
+        assert!(check_authentik_claims(&claims(999.5), AUTHENTIK_ACTOR, 1_000).is_ok());
+        // Compared at the whole-second precision of the clock, so within the
+        // 30-second allowance.
+        assert!(check_authentik_claims(&claims(1_030.5), AUTHENTIK_ACTOR, 1_000).is_ok());
+        // Later than the 30-second clock allowance.
+        assert!(check_authentik_claims(&claims(1_031.5), AUTHENTIK_ACTOR, 1_000).is_err());
+        assert!(check_authentik_claims(&claims(f64::NAN), AUTHENTIK_ACTOR, 1_000).is_err());
+    }
+
+    fn authentik_claims(now: u64) -> serde_json::Value {
+        serde_json::json!({
+            "iss": AUTHENTIK_ISSUER,
+            "sub": "agent-clawde",
+            "aud": AUTHENTIK_AUDIENCE,
+            "iat": now,
+            "exp": now.saturating_add(240),
+            "act": { "sub": AUTHENTIK_ACTOR },
+        })
+    }
+
+    /// Sets a claim by path, creating only the last key.
+    fn put(claims: &mut serde_json::Value, path: &[&str], value: serde_json::Value) {
+        let (last, parents) = path.split_last().unwrap();
+        let mut node = claims;
+        for key in parents {
+            node = node.get_mut(*key).unwrap();
+        }
+        node.as_object_mut()
+            .unwrap()
+            .insert((*last).to_owned(), value);
+    }
+
+    fn authentik_token(claims: &serde_json::Value) -> String {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(AUTHENTIK_KEY_ID.to_owned());
+        jsonwebtoken::encode(
+            &header,
+            claims,
+            &EncodingKey::from_rsa_der(&AUTHENTIK_KEY.0),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn each_key_set_read_replaces_the_held_keys_with_its_usable_keys() {
+        let published = Arc::new(std::sync::Mutex::new(AUTHENTIK_KEY.1.clone()));
+        let serving = Arc::clone(&published);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/.well-known/jwks.json",
+            get(move || {
+                let body = serving.lock().unwrap().clone();
+                async move { body }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let verifier = authentik_verifier(
+            Url::parse(&format!("http://{address}/.well-known/jwks.json")).unwrap(),
+        );
+        let publish = |body: String| *published.lock().unwrap() = body;
+        // The same key ID with an exponent that cannot be decoded.
+        let mut bad_exponent: serde_json::Value = serde_json::from_str(&AUTHENTIK_KEY.1).unwrap();
+        put(
+            bad_exponent
+                .get_mut("keys")
+                .and_then(|keys| keys.get_mut(0))
+                .unwrap(),
+            &["e"],
+            serde_json::json!("!"),
+        );
+
+        assert!(verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_ok());
+        publish(bad_exponent.to_string());
+        assert!(!verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_err());
+        publish(AUTHENTIK_KEY.1.clone());
+        assert!(verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_ok());
+        // An entry this service cannot read beside a usable key: the usable key
+        // is held, and the unreadable entry does not fail the whole read.
+        let mut with_unreadable: serde_json::Value =
+            serde_json::from_str(&AUTHENTIK_KEY.1).unwrap();
+        with_unreadable
+            .get_mut("keys")
+            .and_then(serde_json::Value::as_array_mut)
+            .unwrap()
+            .insert(0, serde_json::json!({ "kty": 5 }));
+        publish(with_unreadable.to_string());
+        assert!(verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_ok());
+        // Every key withdrawn.
+        publish(r#"{"keys":[]}"#.to_owned());
+        assert!(!verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_err());
+        // A top-level array is not a key set document, so the keys held from
+        // the read before it stay in use.
+        publish(AUTHENTIK_KEY.1.clone());
+        assert!(verifier.refresh_once().await);
+        publish("[[]]".to_owned());
+        assert!(!verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn held_keys_stop_working_ten_minutes_into_a_key_set_outage() {
+        let published = Arc::new(std::sync::Mutex::new(AUTHENTIK_KEY.1.clone()));
+        let serving = Arc::clone(&published);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/.well-known/jwks.json",
+            get(move || {
+                let body = serving.lock().unwrap().clone();
+                async move { body }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let clock = Arc::new(ssh_core::clock::TestClock::at(1_000));
+        let mut verifier = authentik_verifier(
+            Url::parse(&format!("http://{address}/.well-known/jwks.json")).unwrap(),
+        );
+        Arc::get_mut(&mut verifier).unwrap().clock =
+            Arc::clone(&clock) as Arc<dyn ssh_core::clock::Clock>;
+
+        assert!(verifier.refresh_once().await);
+        // From here every read fails.
+        *published.lock().unwrap() = "not a key set".to_owned();
+        assert!(!verifier.refresh_once().await);
+        clock.advance(AUTHENTIK_MAXIMUM_KEY_AGE_MILLIS);
+        assert!(
+            verifier.held_key(AUTHENTIK_KEY_ID).await.is_ok(),
+            "keys read exactly ten minutes ago are still trusted"
+        );
+        clock.advance(1);
+        assert!(!verifier.refresh_once().await);
+        assert!(
+            verifier.held_key(AUTHENTIK_KEY_ID).await.is_err(),
+            "keys read more than ten minutes ago are not trusted"
+        );
+    }
+
+    fn authentik_verifier(jwks: Url) -> Arc<AuthentikVerifier> {
+        Arc::new(
+            AuthentikVerifier::new(AuthentikSettings {
+                jwks_url: jwks,
+                issuer: AUTHENTIK_ISSUER.to_owned(),
+                audience: AUTHENTIK_AUDIENCE.to_owned(),
+                actor: AUTHENTIK_ACTOR.to_owned(),
+            })
+            .unwrap(),
+        )
+    }
+
+    /// A gateway ingress whose Authentik verifier has read its keys once,
+    /// directly rather than through the background task.
+    async fn authentik_ingress(authentik_keys: Url) -> Ingress {
+        let verifier = authentik_verifier(authentik_keys);
+        verifier.refresh_once().await;
+        authentik_ingress_with(verifier).await
+    }
+
+    async fn authentik_ingress_with(verifier: Arc<AuthentikVerifier>) -> Ingress {
+        Ingress::gateway(
+            Arc::new(SharedBearer::new(BEARER.to_owned(), None).unwrap()),
+            Arc::new(
+                IdentityVerifier::new(IdentitySettings {
+                    jwks_url: serve_keys(jwks_body(KEY_ID)).await,
+                    issuer: ISSUER.to_owned(),
+                })
+                .unwrap(),
+            ),
+            Some(verifier),
+        )
+    }
+
+    /// A gateway-mode ingress that also admits Authentik tokens, and a count
+    /// of how often Authentik's key set was read.
+    async fn ingress_with_authentik() -> (Ingress, Arc<std::sync::atomic::AtomicUsize>) {
+        let (authentik_keys, fetches) = serve_counted_keys(AUTHENTIK_KEY.1.clone()).await;
+        (authentik_ingress(authentik_keys).await, fetches)
+    }
+
+    #[tokio::test]
+    async fn an_authentik_token_is_served_as_its_subject_beside_the_unchanged_gateway_path() {
+        let (ingress, fetches) = ingress_with_authentik().await;
+        let now = now();
+
+        let answer = call(
+            &ingress,
+            vec![
+                ("authorization", format!("Bearer {BEARER}")),
+                (
+                    IDENTITY_HEADER,
+                    token("agent-gateway", ISSUER, AUDIENCE, now, now + 60),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(answer.body, "agent-gateway");
+        assert_eq!(
+            call(
+                &ingress,
+                vec![("authorization", format!("Bearer {BEARER}"))]
+            )
+            .await
+            .status,
+            StatusCode::UNAUTHORIZED,
+            "the shared bearer still needs a gateway assertion"
+        );
+
+        let answer = call(
+            &ingress,
+            vec![(
+                "authorization",
+                format!("Bearer {}", authentik_token(&authentik_claims(now))),
+            )],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(answer.body, "agent-clawde");
+
+        // `aud` may be a list, and an earlier hop nested inside `act` is ignored.
+        let mut claims = authentik_claims(now);
+        put(
+            &mut claims,
+            &["aud"],
+            serde_json::json!(["another-client", AUTHENTIK_AUDIENCE]),
+        );
+        put(
+            &mut claims,
+            &["act", "act"],
+            serde_json::json!({ "sub": "an-earlier-hop" }),
+        );
+        let answer = call(
+            &ingress,
+            vec![(
+                "authorization",
+                format!("Bearer {}", authentik_token(&claims)),
+            )],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(answer.body, "agent-clawde");
+
+        assert_eq!(
+            fetches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "requests never fetch Authentik's keys"
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_short_of_an_authentik_token_bound_to_this_service_is_admitted() {
+        let (ingress, _) = ingress_with_authentik().await;
+        let now = now();
+        let changed = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut claims = authentik_claims(now);
+            change(&mut claims);
+            authentik_token(&claims)
+        };
+        let good = authentik_token(&authentik_claims(now));
+        let (head, body) = {
+            let mut parts = good.splitn(3, '.');
+            (
+                parts.next().unwrap().to_owned(),
+                parts.next().unwrap().to_owned(),
+            )
+        };
+        let mut eddsa_header = Header::new(Algorithm::EdDSA);
+        eddsa_header.kid = Some(AUTHENTIK_KEY_ID.to_owned());
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "an issuer without its trailing slash",
+                changed(&|c| {
+                    put(
+                        c,
+                        &["iss"],
+                        serde_json::json!(AUTHENTIK_ISSUER.trim_end_matches('/')),
+                    )
+                }),
+            ),
+            (
+                "a token for another service",
+                changed(&|c| put(c, &["aud"], serde_json::json!("http://mcp-other:8080/mcp"))),
+            ),
+            (
+                "an expired token",
+                changed(&|c| {
+                    put(c, &["iat"], serde_json::json!(now - 600));
+                    put(c, &["exp"], serde_json::json!(now - 300));
+                }),
+            ),
+            (
+                "a token with no expiry",
+                changed(&|c| {
+                    c.as_object_mut().unwrap().remove("exp");
+                }),
+            ),
+            (
+                "a token not yet valid",
+                changed(&|c| put(c, &["nbf"], serde_json::json!(now + 600))),
+            ),
+            (
+                "a token issued in the future",
+                changed(&|c| {
+                    put(c, &["iat"], serde_json::json!(now + 120));
+                    put(c, &["exp"], serde_json::json!(now + 240));
+                }),
+            ),
+            (
+                "a token that expires before it was issued",
+                changed(&|c| {
+                    put(c, &["iat"], serde_json::json!(now + 10));
+                    put(c, &["exp"], serde_json::json!(now + 5));
+                }),
+            ),
+            (
+                "a token whose issue time is null",
+                changed(&|c| put(c, &["iat"], serde_json::Value::Null)),
+            ),
+            (
+                "a token with no actor",
+                changed(&|c| {
+                    c.as_object_mut().unwrap().remove("act");
+                }),
+            ),
+            (
+                "a token exchanged by another client",
+                changed(&|c| put(c, &["act", "sub"], serde_json::json!("tyk"))),
+            ),
+            (
+                "the expected actor as an array instead of an object",
+                changed(&|c| put(c, &["act"], serde_json::json!([AUTHENTIK_ACTOR]))),
+            ),
+            (
+                "the expected actor only as an earlier hop",
+                changed(&|c| {
+                    put(
+                        c,
+                        &["act"],
+                        serde_json::json!({ "sub": "tyk", "act": { "sub": AUTHENTIK_ACTOR } }),
+                    );
+                }),
+            ),
+            (
+                "a token with no subject",
+                changed(&|c| {
+                    c.as_object_mut().unwrap().remove("sub");
+                }),
+            ),
+            (
+                "an EdDSA token naming the Authentik binding",
+                jsonwebtoken::encode(
+                    &eddsa_header,
+                    &authentik_claims(now),
+                    &EncodingKey::from_ed_der(&SIGNING_KEY_PKCS8),
+                )
+                .unwrap(),
+            ),
+            (
+                "a gateway assertion as the bearer",
+                token("agent-clawde", ISSUER, AUDIENCE, now, now + 60),
+            ),
+            ("an unsigned token", format!("{head}.{body}.")),
+            (
+                "an HS256 token",
+                jsonwebtoken::encode(
+                    &{
+                        let mut header = Header::new(Algorithm::HS256);
+                        header.kid = Some(AUTHENTIK_KEY_ID.to_owned());
+                        header
+                    },
+                    &authentik_claims(now),
+                    &EncodingKey::from_secret(b"guessable"),
+                )
+                .unwrap(),
+            ),
+        ];
+        let mut answers: Vec<(&str, Answer)> = Vec::new();
+        for (what, presented) in cases {
+            let answer = call(
+                &ingress,
+                vec![("authorization", format!("Bearer {presented}"))],
+            )
+            .await;
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "admitted {what}");
+            answers.push((what, answer));
+        }
+        let both = call(
+            &ingress,
+            vec![
+                ("authorization", format!("Bearer {good}")),
+                (
+                    IDENTITY_HEADER,
+                    token("agent-gateway", ISSUER, AUDIENCE, now, now + 60),
+                ),
+            ],
+        )
+        .await;
+        answers.push(("an Authentik token beside a gateway assertion", both));
+        let mut answers = answers.iter();
+        let (first_case, first) = answers.next().unwrap();
+        for (what, answer) in answers {
+            assert_eq!(answer, first, "{what} is distinguishable from {first_case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn authentik_tokens_are_refused_when_their_key_is_not_a_signing_key() {
+        // The same key, published for encryption, must not verify a token.
+        let (_, jwks) = &*AUTHENTIK_KEY;
+        let mut published: serde_json::Value = serde_json::from_str(jwks).unwrap();
+        let entry = published
+            .get_mut("keys")
+            .and_then(|keys| keys.get_mut(0))
+            .unwrap();
+        put(entry, &["use"], serde_json::json!("enc"));
+        let (keys, _) = serve_counted_keys(published.to_string()).await;
+        let ingress = authentik_ingress(keys).await;
+        let token = authentik_token(&authentik_claims(now()));
+        assert_eq!(
+            call(&ingress, vec![("authorization", format!("Bearer {token}"))])
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_authentik_key_is_refused_and_asks_for_one_early_refresh() {
+        let (keys, fetches) = serve_counted_keys(AUTHENTIK_KEY.1.clone()).await;
+        let mut verifier = authentik_verifier(keys);
+        // Short, so the early refresh can be observed without a long wait.
+        Arc::get_mut(&mut verifier).unwrap().early_refresh_interval = Duration::from_millis(300);
+        // The startup read happens after this instant, so the early read,
+        // spaced from it, comes at least one interval after this instant.
+        let spawned = Instant::now();
+        let task = verifier.spawn_refresh();
+        let count = || fetches.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..100 {
+            if count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ingress = authentik_ingress_with(Arc::clone(&verifier)).await;
+        // The fixture counts a read before answering it, so wait until the
+        // startup keys are actually held: a known key is then admitted.
+        let mut held = false;
+        for _ in 0..100 {
+            let answer = call(
+                &ingress,
+                vec![(
+                    "authorization",
+                    format!("Bearer {}", authentik_token(&authentik_claims(now()))),
+                )],
+            )
+            .await;
+            if answer.status == StatusCode::OK {
+                held = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(held, "the startup keys are held");
+        assert_eq!(count(), 1, "the key set is read once at startup");
+
+        // Distinct unknown key IDs, so a per-key limit could not pass. Signed
+        // first, so the requests are sent as close together as possible.
+        let unknown_tokens: Vec<String> = (0..5)
+            .map(|index| {
+                let mut header = Header::new(Algorithm::RS256);
+                header.kid = Some(format!("rotated-in-{index}"));
+                jsonwebtoken::encode(
+                    &header,
+                    &authentik_claims(now()),
+                    &EncodingKey::from_rsa_der(&AUTHENTIK_KEY.0),
+                )
+                .unwrap()
+            })
+            .collect();
+        let sending = Instant::now();
+        for unknown in &unknown_tokens {
+            assert_eq!(
+                call(
+                    &ingress,
+                    vec![("authorization", format!("Bearer {unknown}"))]
+                )
+                .await
+                .status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // Measured before waiting for the early read, so only the time spent
+        // sending can widen the bound.
+        let allowed = sending
+            .elapsed()
+            .as_millis()
+            .checked_div(300)
+            .unwrap()
+            .saturating_add(1);
+        for _ in 0..100 {
+            if count() > 1 {
+                assert!(spawned.elapsed() >= Duration::from_millis(300));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The limiter allows one early read per interval, so a slow scheduler
+        // that spreads the requests over more intervals may allow more. The
+        // bound is taken from the time actually spent, not assumed.
+        // Longer than every allowed read plus one more interval, so a queued
+        // extra refresh would have happened before the count is checked.
+        tokio::time::sleep(
+            Duration::from_millis(300)
+                .saturating_mul(u32::try_from(allowed.saturating_add(2)).unwrap()),
+        )
+        .await;
+        let early_reads = count().saturating_sub(1);
+        assert!(
+            (1..=usize::try_from(allowed).unwrap()).contains(&early_reads),
+            "unknown key IDs caused {early_reads} early reads; at most {allowed} allowed"
+        );
+        let reads_before_admitted = count();
+
+        let answer = call(
+            &ingress,
+            vec![(
+                "authorization",
+                format!("Bearer {}", authentik_token(&authentik_claims(now()))),
+            )],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(
+            count(),
+            reads_before_admitted,
+            "an admitted token fetches nothing"
+        );
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn unreadable_authentik_keys_leave_the_gateway_path_working() {
+        // Nothing listens on the discard port, so every key read fails.
+        let verifier = authentik_verifier(Url::parse("http://127.0.0.1:9/jwks").unwrap());
+        assert!(!verifier.refresh_once().await);
+        let ingress = authentik_ingress_with(verifier).await;
+        let now = now();
+        let answer = call(
+            &ingress,
+            vec![
+                ("authorization", format!("Bearer {BEARER}")),
+                (
+                    IDENTITY_HEADER,
+                    token(
+                        "agent-gateway",
+                        ISSUER,
+                        AUDIENCE,
+                        now,
+                        now.saturating_add(60),
+                    ),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(answer.body, "agent-gateway");
+        assert_eq!(
+            call(
+                &ingress,
+                vec![(
+                    "authorization",
+                    format!("Bearer {}", authentik_token(&authentik_claims(now))),
+                )],
+            )
+            .await
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn authentik_tokens_are_refused_unless_the_gateway_path_enables_them() {
+        let token = authentik_token(&authentik_claims(now()));
+        let gateway_only = ingress_over(serve_keys(jwks_body(KEY_ID)).await).await;
+        let standalone = Ingress::standalone(
+            Arc::new(SharedBearer::new(BEARER.to_owned(), None).unwrap()),
+            PrincipalId::parse("personal-client").unwrap(),
+        );
+        for ingress in [gateway_only, standalone] {
+            assert_eq!(
+                call(&ingress, vec![("authorization", format!("Bearer {token}"))])
+                    .await
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_large_rsa_signature_key_verifies_authentik_tokens() {
+        let keys = |body: String| -> Jwk {
+            serde_json::from_str::<JwkSet>(&body)
+                .unwrap()
+                .keys
+                .remove(0)
+        };
+        assert!(check_rsa_jwk(&keys(AUTHENTIK_KEY.1.clone())).is_ok());
+        let modulus = [0xff_u8; 256];
+        assert!(check_rsa_jwk(&keys(rsa_jwks(&modulus, "sig", "RS256"))).is_ok());
+        assert!(check_rsa_jwk(&keys(rsa_jwks(&modulus, "enc", "RS256"))).is_err());
+        assert!(check_rsa_jwk(&keys(rsa_jwks(&modulus, "sig", "RS512"))).is_err());
+        assert!(check_rsa_jwk(&keys(rsa_jwks(&[0xff_u8; 128], "sig", "RS256"))).is_err());
+        let mut padded = vec![0_u8];
+        padded.extend_from_slice(&modulus);
+        assert!(check_rsa_jwk(&keys(rsa_jwks(&padded, "sig", "RS256"))).is_ok());
+        let mut bits_2047 = modulus;
+        if let Some(first) = bits_2047.first_mut() {
+            *first = 0x7f;
+        }
+        assert!(check_rsa_jwk(&keys(rsa_jwks(&bits_2047, "sig", "RS256"))).is_err());
+        assert!(check_rsa_jwk(&keys(jwks_body(KEY_ID))).is_err());
+    }
+
+    #[test]
+    fn unusable_authentik_settings_are_refused_at_startup() {
+        let settings = |audience: &str, actor: &str| AuthentikSettings {
+            jwks_url: Url::parse("https://auth.example/application/o/x/jwks/").unwrap(),
+            issuer: AUTHENTIK_ISSUER.to_owned(),
+            audience: audience.to_owned(),
+            actor: actor.to_owned(),
+        };
+        assert!(AuthentikVerifier::new(settings(AUTHENTIK_AUDIENCE, AUTHENTIK_ACTOR)).is_ok());
+        assert!(matches!(
+            AuthentikVerifier::new(settings(" ", AUTHENTIK_ACTOR)),
+            Err(IngressError::AudienceBlank)
+        ));
+        assert!(matches!(
+            AuthentikVerifier::new(settings(AUTHENTIK_AUDIENCE, "")),
+            Err(IngressError::ActorBlank)
+        ));
     }
 
     /// The bearer is a credential, and the most likely way one escapes is a

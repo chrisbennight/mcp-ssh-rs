@@ -43,4 +43,6 @@ url = { workspace = true }
 # Only to make a real private key in tests. Committing one, even a throwaway,
 # puts key material in the repository and in every scanner's findings.
 russh = { workspace = true }
+# Only to turn a key generated per test run into the form a JWT signer reads.
+rsa = { workspace = true }
 tower = { version = "0.5", features = ["util"] }

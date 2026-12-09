@@ -1,6 +1,6 @@
 # Outbound connections
 
-Gateway signing-key discovery, approval notifications, and Loki history reads
+Gateway and Authentik signing-key discovery, approval notifications, and Loki history reads
 accept HTTP and HTTPS. Use HTTPS when a connection crosses an untrusted network.
 Plain HTTP remains available for a protected internal hop or local testing.
 This does not add TLS termination to the service's incoming HTTP listener.
@@ -8,6 +8,7 @@ This does not add TLS termination to the service's incoming HTTP listener.
 | Setting | Endpoint |
 | --- | --- |
 | `MCP_SSH_IDENTITY_JWKS_URL` | The gateway's JSON Web Key Set. Requires a host; credentials, query strings, and fragments are rejected. |
+| `MCP_SSH_AUTHENTIK_JWKS_URL` | Optional: Authentik's JSON Web Key Set for admitted Authentik tokens. Same URL rules as the gateway's key set. |
 | `MCP_SSH_NOTIFY_URL` | An optional webhook that accepts the service's notification JSON. |
 | `MCP_SSH_AUDIT_QUERY_URL` | An optional Loki base URL, such as `https://logs.example/`. Paths, credentials, query strings, and fragments are rejected. |
 

@@ -227,6 +227,8 @@ pub async fn serve(
             crate::shipped::ToAuditOutput::to(audit).context("starting the audit writer")?,
         )),
     ));
+    // Held until `serve` returns, so the Authentik key refresh stops with it.
+    let mut _authentik_refresh = None;
     let (ingress, proxy, launch_principal) = match settings.identity {
         Authentication::Gateway(identity) => {
             let verifier =
@@ -235,8 +237,19 @@ pub async fn serve(
             let bearers = settings
                 .bearers
                 .context("HTTP authentication requires a bearer")?;
+            let authentik = match settings.authentik {
+                Some(authentik) => {
+                    let verifier = Arc::new(
+                        crate::ingress::AuthentikVerifier::new(authentik)
+                            .context("configuring Authentik tokens")?,
+                    );
+                    _authentik_refresh = Some(verifier.spawn_refresh());
+                    Some(verifier)
+                }
+                None => None,
+            };
             (
-                Some(Ingress::new(Arc::new(bearers), verifier)),
+                Some(Ingress::gateway(Arc::new(bearers), verifier, authentik)),
                 settings.proxy_bearers.map(|b| {
                     Proxy::new(Arc::new(b)).with_operator_header(settings.operator_header.clone())
                 }),

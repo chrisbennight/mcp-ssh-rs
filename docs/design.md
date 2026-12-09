@@ -36,6 +36,18 @@ request through the selected authentication mode; missing credentials never
 fall back to launch authority. HTTPS termination and certificate management
 belong to the operator's TLS proxy.
 
+Gateway mode may also accept, when configured, an access token from one
+identity provider that a trusted exchanging client obtained for this service.
+That token is an alternative to the gateway's shared credential and signed
+principal, never an addition to them, and the exchanging client is the upstream
+authorization point for it. Such a token admits its subject to every MCP
+tool, though not to the operator or evaluator routes, so that authorization
+holds only while these tokens are issued to the exchanging client alone and stay
+with it: any client that obtains one and can call this service directly acts as
+its subject without the exchanging client's decision. Its subject joins the gateway's principal namespace,
+so the operator must configure the provider so that the same subject never
+names two different people across the two sources.
+
 Stdio reserves stdout for MCP and requires a file audit sink. Diagnostic logs
 and required audit records use separately configured destinations. Conflicting
 or unavailable required outputs prevent startup. Optional operator and evaluator
