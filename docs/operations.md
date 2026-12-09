@@ -103,7 +103,10 @@ startup and then every five minutes, with the same bounded client as the
 gateway's key set. If a read fails, the service keeps running and the shared
 bearer path is unaffected. Keys from the last successful read stay in use for
 at most ten minutes after that read; after that, Authentik tokens are refused
-until a read succeeds. The task retries after one second, doubling to at most
+until a read succeeds. A read that succeeds replaces the held keys with the
+usable keys it lists, so a key Authentik withdraws stops working at once; if it
+lists none, Authentik tokens are refused and the read is retried like a failed
+one. The task retries after one second, doubling to at most
 one minute, and unknown key IDs cannot shorten that wait. A token whose `kid`
 is not held is refused like any other bad token and asks the task to refresh
 early. Early reads happen at least 30 seconds after the last read, and none are

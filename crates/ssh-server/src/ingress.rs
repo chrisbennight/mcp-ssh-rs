@@ -686,28 +686,35 @@ impl AuthentikVerifier {
         }))
     }
 
-    /// Read the key set once and hold it; report whether the read succeeded.
+    /// Read the key set once and hold exactly its usable keys; report whether
+    /// it had any.
     async fn refresh_once(&self) -> bool {
         match self.fetcher.fetch_keys().await {
             Ok(mut fetched) => {
-                // Only keys that could verify a token are held, so a response
-                // carrying none of them never replaces a working key set. A
-                // key without an identifier can never be selected.
-                fetched
-                    .keys
-                    .retain(|jwk| jwk.common.key_id.is_some() && check_rsa_jwk(jwk).is_ok());
-                if fetched.keys.is_empty() {
-                    tracing::error!(
-                        url = %self.fetcher.settings.jwks_url,
-                        "Authentik published no key this service can verify with; keys read in the last ten minutes stay in use, and Authentik tokens are refused after that until a read succeeds"
-                    );
-                    return false;
-                }
-                tracing::info!(keys = fetched.keys.len(), "read Authentik's signing keys");
+                // A successful read is authoritative: the held keys become the
+                // usable keys it published, even none, so a key Authentik
+                // withdraws stops working at once. A key without an identifier
+                // can never be selected, and one that cannot build a verifier
+                // could never check a signature.
+                fetched.keys.retain(|jwk| {
+                    jwk.common.key_id.is_some()
+                        && check_rsa_jwk(jwk).is_ok()
+                        && DecodingKey::from_jwk(jwk).is_ok()
+                });
+                let usable = fetched.keys.len();
                 *self.held.write().await = Some(HeldKeys {
                     set: fetched,
                     fetched_at: Instant::now(),
                 });
+                if usable == 0 {
+                    // Retried with the failure backoff, like an unreadable set.
+                    tracing::error!(
+                        url = %self.fetcher.settings.jwks_url,
+                        "Authentik published no key this service can verify with; Authentik tokens are refused until a read finds one"
+                    );
+                    return false;
+                }
+                tracing::info!(keys = usable, "read Authentik's signing keys");
                 true
             }
             Err(why) => {
@@ -1802,6 +1809,51 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn each_key_set_read_replaces_the_held_keys_with_its_usable_keys() {
+        let published = Arc::new(std::sync::Mutex::new(AUTHENTIK_KEY.1.clone()));
+        let serving = Arc::clone(&published);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/.well-known/jwks.json",
+            get(move || {
+                let body = serving.lock().unwrap().clone();
+                async move { body }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let verifier = authentik_verifier(
+            Url::parse(&format!("http://{address}/.well-known/jwks.json")).unwrap(),
+        );
+        let publish = |body: String| *published.lock().unwrap() = body;
+        // The same key ID with an exponent that cannot be decoded.
+        let mut bad_exponent: serde_json::Value = serde_json::from_str(&AUTHENTIK_KEY.1).unwrap();
+        put(
+            bad_exponent
+                .get_mut("keys")
+                .and_then(|keys| keys.get_mut(0))
+                .unwrap(),
+            &["e"],
+            serde_json::json!("!"),
+        );
+
+        assert!(verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_ok());
+        publish(bad_exponent.to_string());
+        assert!(!verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_err());
+        publish(AUTHENTIK_KEY.1.clone());
+        assert!(verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_ok());
+        // Every key withdrawn.
+        publish(r#"{"keys":[]}"#.to_owned());
+        assert!(!verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_err());
+    }
+
     fn authentik_verifier(jwks: Url) -> Arc<AuthentikVerifier> {
         Arc::new(
             AuthentikVerifier::new(AuthentikSettings {
@@ -2096,6 +2148,9 @@ mod tests {
         let mut verifier = authentik_verifier(keys);
         // Short, so the early refresh can be observed without a long wait.
         Arc::get_mut(&mut verifier).unwrap().early_refresh_interval = Duration::from_millis(300);
+        // The startup read happens after this instant, so the early read,
+        // spaced from it, comes at least one interval after this instant.
+        let spawned = Instant::now();
         let task = verifier.spawn_refresh();
         let count = || fetches.load(std::sync::atomic::Ordering::SeqCst);
         for _ in 0..100 {
@@ -2104,8 +2159,6 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // Seen at most one polling step after the startup read.
-        let startup_read_seen = Instant::now();
         let ingress = authentik_ingress_with(Arc::clone(&verifier)).await;
         // The fixture counts a read before answering it, so wait until the
         // startup keys are actually held: a known key is then admitted.
@@ -2150,9 +2203,7 @@ mod tests {
         }
         for _ in 0..100 {
             if count() > 1 {
-                // The early read waits 300 ms after the startup read, which
-                // was seen at most one 20 ms polling step late.
-                assert!(startup_read_seen.elapsed() >= Duration::from_millis(250));
+                assert!(spawned.elapsed() >= Duration::from_millis(300));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
