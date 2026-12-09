@@ -642,7 +642,9 @@ struct HeldKeys {
 #[derive(Debug, Deserialize)]
 struct AuthentikClaims {
     sub: String,
-    exp: u64,
+    /// Seconds may be fractional; the signature check has already required
+    /// a current `exp`.
+    exp: f64,
     /// Absent is allowed; present must be a number, so `null` is refused.
     /// Seconds may be fractional.
     #[serde(default, deserialize_with = "present_number")]
@@ -834,10 +836,11 @@ fn check_authentik_claims(
     // present it gets the same sanity checks as a gateway assertion.
     if let Some(issued_at) = claims.iat {
         // Times in seconds since 1970 stay far below 2^53, so they convert
-        // to `f64` exactly.
+        // to `f64` exactly. `now` is whole seconds, so the issue time is
+        // compared with it at the same precision.
         #[allow(clippy::cast_precision_loss)]
-        let (expires, latest) = (claims.exp as f64, now.saturating_add(CLOCK_SKEW) as f64);
-        if !issued_at.is_finite() || issued_at > latest || expires <= issued_at {
+        let latest = now.saturating_add(CLOCK_SKEW) as f64;
+        if !issued_at.is_finite() || issued_at.floor() > latest || claims.exp <= issued_at {
             return Err(IdentityError::Unverifiable);
         }
     }
@@ -1825,15 +1828,18 @@ mod tests {
     fn a_fractional_issue_time_is_checked_like_any_other() {
         let claims = |iat: f64| AuthentikClaims {
             sub: "someone".into(),
-            exp: 1_240,
+            exp: 1_240.5,
             iat: Some(iat),
             act: Actor {
                 sub: AUTHENTIK_ACTOR.into(),
             },
         };
         assert!(check_authentik_claims(&claims(999.5), AUTHENTIK_ACTOR, 1_000).is_ok());
+        // Compared at the whole-second precision of the clock, so within the
+        // 30-second allowance.
+        assert!(check_authentik_claims(&claims(1_030.5), AUTHENTIK_ACTOR, 1_000).is_ok());
         // Later than the 30-second clock allowance.
-        assert!(check_authentik_claims(&claims(1_030.5), AUTHENTIK_ACTOR, 1_000).is_err());
+        assert!(check_authentik_claims(&claims(1_031.5), AUTHENTIK_ACTOR, 1_000).is_err());
         assert!(check_authentik_claims(&claims(f64::NAN), AUTHENTIK_ACTOR, 1_000).is_err());
     }
 
@@ -2328,6 +2334,14 @@ mod tests {
                 StatusCode::UNAUTHORIZED
             );
         }
+        // Measured before waiting for the early read, so only the time spent
+        // sending can widen the bound.
+        let allowed = sending
+            .elapsed()
+            .as_millis()
+            .checked_div(300)
+            .unwrap()
+            .saturating_add(1);
         for _ in 0..100 {
             if count() > 1 {
                 assert!(spawned.elapsed() >= Duration::from_millis(300));
@@ -2338,12 +2352,6 @@ mod tests {
         // The limiter allows one early read per interval, so a slow scheduler
         // that spreads the requests over more intervals may allow more. The
         // bound is taken from the time actually spent, not assumed.
-        let allowed = sending
-            .elapsed()
-            .as_millis()
-            .checked_div(300)
-            .unwrap()
-            .saturating_add(1);
         // Longer than every allowed read plus one more interval, so a queued
         // extra refresh would have happened before the count is checked.
         tokio::time::sleep(
