@@ -93,7 +93,7 @@ keeps the path above unchanged. Any other bearer must be an RS256 token signed
 by a 2048-bit or larger RSA key from that key set; the key must declare
 `alg: RS256`, and any declared `use` must be `sig`. The token needs exactly the
 configured issuer, the configured audience among its `aud` values, a current
-`exp` (and `nbf` when present), an `iat` no more than 30 seconds in the future
+`exp` (and `nbf` when present), each with a 30-second clock allowance, an `iat` no more than 30 seconds in the future
 and before `exp` when present, and an outermost `act.sub` equal to the configured actor.
 A request that also carries `x-mcp-identity` is refused. The token's `sub` is
 the principal, in the same namespace as gateway principals, so choose an

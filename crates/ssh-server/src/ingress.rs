@@ -583,6 +583,16 @@ pub struct AuthentikVerifier {
     actor: String,
 }
 
+/// The background key refresh; it stops when this is dropped, so it never
+/// outlives the service that started it.
+pub struct RefreshTask(tokio::task::JoinHandle<()>);
+
+impl Drop for RefreshTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The last key set read successfully, and when.
 struct HeldKeys {
     set: JwkSet,
@@ -632,9 +642,9 @@ impl AuthentikVerifier {
     /// the key cache interval, early when an unknown key ID asks for it, and
     /// with doubling waits after a failure. A failure is logged and never
     /// stops the service; the shared-credential path keeps working.
-    pub fn spawn_refresh(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+    pub fn spawn_refresh(self: &Arc<Self>) -> RefreshTask {
         let verifier = Arc::clone(self);
-        tokio::spawn(async move {
+        RefreshTask(tokio::spawn(async move {
             let mut retry = AUTHENTIK_RETRY_INITIAL;
             loop {
                 if verifier.refresh_once().await {
@@ -659,7 +669,7 @@ impl AuthentikVerifier {
                     tokio::time::sleep(wait).await;
                 }
             }
-        })
+        }))
     }
 
     /// Read the key set once and hold it; report whether the read succeeded.
@@ -2100,8 +2110,12 @@ mod tests {
                 StatusCode::UNAUTHORIZED
             );
         }
+        let first_read_seen = Instant::now();
         for _ in 0..100 {
             if count() > 1 {
+                // The early read waits for the interval after the startup
+                // read, which happened before `first_read_seen`.
+                assert!(first_read_seen.elapsed() >= Duration::from_millis(100));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2125,7 +2139,7 @@ mod tests {
         .await;
         assert_eq!(answer.status, StatusCode::OK);
         assert_eq!(count(), 2, "an admitted token fetches nothing");
-        task.abort();
+        drop(task);
     }
 
     #[tokio::test]
