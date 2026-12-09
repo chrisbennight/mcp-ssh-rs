@@ -2086,6 +2086,8 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // Seen at most one polling step after the startup read.
+        let startup_read_seen = Instant::now();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(count(), 1, "the key set is read once at startup");
         let ingress = authentik_ingress_with(Arc::clone(&verifier)).await;
@@ -2110,12 +2112,11 @@ mod tests {
                 StatusCode::UNAUTHORIZED
             );
         }
-        let first_read_seen = Instant::now();
         for _ in 0..100 {
             if count() > 1 {
-                // The early read waits for the interval after the startup
-                // read, which happened before `first_read_seen`.
-                assert!(first_read_seen.elapsed() >= Duration::from_millis(100));
+                // The early read waits 300 ms after the startup read, which
+                // was seen at most one 20 ms polling step late.
+                assert!(startup_read_seen.elapsed() >= Duration::from_millis(250));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
