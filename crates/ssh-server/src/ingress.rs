@@ -2106,7 +2106,9 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Longer than two early-refresh intervals, so a queued second refresh
+        // would have happened before the count is checked.
+        tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(
             count(),
             2,
