@@ -576,6 +576,8 @@ pub struct AuthentikVerifier {
     fetcher: IdentityVerifier,
     held: RwLock<Option<HeldKeys>>,
     early_refresh: tokio::sync::Notify,
+    /// Normally [`AUTHENTIK_EARLY_REFRESH_INTERVAL`]; shortened only in tests.
+    early_refresh_interval: Duration,
     last_early_refresh: std::sync::Mutex<Option<Instant>>,
     audience: String,
     actor: String,
@@ -619,6 +621,7 @@ impl AuthentikVerifier {
             fetcher: IdentityVerifier::new(settings.keys())?,
             held: RwLock::new(None),
             early_refresh: tokio::sync::Notify::new(),
+            early_refresh_interval: AUTHENTIK_EARLY_REFRESH_INTERVAL,
             last_early_refresh: std::sync::Mutex::new(None),
             audience: settings.audience,
             actor: settings.actor,
@@ -636,9 +639,17 @@ impl AuthentikVerifier {
             loop {
                 if verifier.refresh_once().await {
                     retry = AUTHENTIK_RETRY_INITIAL;
+                    let read_at = Instant::now();
                     tokio::select! {
                         () = tokio::time::sleep(KEY_CACHE_TTL) => {}
-                        () = verifier.early_refresh.notified() => {}
+                        () = verifier.early_refresh.notified() => {
+                            // Early reads stay at least the interval apart from
+                            // the last read, however old the signal is.
+                            let wait = verifier
+                                .early_refresh_interval
+                                .saturating_sub(read_at.elapsed());
+                            tokio::time::sleep(wait).await;
+                        }
                     }
                 } else {
                     // While reads fail, only the backoff decides the next try;
@@ -690,11 +701,17 @@ impl AuthentikVerifier {
     /// older than the maximum age is no longer trusted. An unknown key ID asks
     /// the background task for an early refresh, at most once per interval.
     async fn held_key(&self, key_id: &str) -> Result<Jwk, IdentityError> {
-        let found = self.held.read().await.as_ref().and_then(|held| {
+        let found = {
+            let held = self.held.read().await;
+            // Before the first successful read the task is already reading;
+            // an early refresh would only add load.
+            let Some(held) = held.as_ref() else {
+                return Err(IdentityError::UnknownKey);
+            };
             (held.fetched_at.elapsed() <= AUTHENTIK_MAXIMUM_KEY_AGE)
                 .then(|| held.set.find(key_id).cloned())
                 .flatten()
-        });
+        };
         if let Some(jwk) = found {
             return Ok(jwk);
         }
@@ -702,7 +719,7 @@ impl AuthentikVerifier {
             .last_early_refresh
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if last.is_none_or(|at| at.elapsed() >= AUTHENTIK_EARLY_REFRESH_INTERVAL) {
+        if last.is_none_or(|at| at.elapsed() >= self.early_refresh_interval) {
             *last = Some(Instant::now());
             self.early_refresh.notify_one();
         }
@@ -2048,7 +2065,9 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_authentik_key_is_refused_and_asks_for_one_early_refresh() {
         let (keys, fetches) = serve_counted_keys(AUTHENTIK_KEY.1.clone()).await;
-        let verifier = authentik_verifier(keys);
+        let mut verifier = authentik_verifier(keys);
+        // Short, so the early refresh can be observed without a long wait.
+        Arc::get_mut(&mut verifier).unwrap().early_refresh_interval = Duration::from_millis(300);
         let task = verifier.spawn_refresh();
         let count = || fetches.load(std::sync::atomic::Ordering::SeqCst);
         for _ in 0..100 {
