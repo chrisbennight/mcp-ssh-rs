@@ -111,9 +111,8 @@ one minute, and unknown key IDs cannot shorten that wait. A token whose `kid`
 is not held is refused like any other bad token and asks the task to refresh
 early. Early reads happen at least 30 seconds after the last read, and none are
 asked for before the first read succeeds. A token signed with a key added in Authentik since
-the last read is refused until the next read: at most 30 seconds after the first such token, while reads
-succeed. Publishing a new key in Authentik at least five minutes before it
-starts signing avoids that gap. Use an HTTPS
+the last read is refused until a later read lists that key, so publish a new
+key in Authentik at least ten minutes before it starts signing. Use an HTTPS
 key set URL: anyone who can alter a plain-HTTP key fetch can admit any principal.
 Such a token admits its subject to every MCP tool (the operator and evaluator
 routes keep their own authentication), and opening a session
