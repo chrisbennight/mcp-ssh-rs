@@ -644,8 +644,9 @@ struct AuthentikClaims {
     sub: String,
     exp: u64,
     /// Absent is allowed; present must be a number, so `null` is refused.
+    /// Seconds may be fractional.
     #[serde(default, deserialize_with = "present_number")]
-    iat: Option<u64>,
+    iat: Option<f64>,
     #[serde(deserialize_with = "actor_object")]
     act: Actor,
 }
@@ -663,11 +664,11 @@ where
     }
 }
 
-fn present_number<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+fn present_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    u64::deserialize(deserializer).map(Some)
+    f64::deserialize(deserializer).map(Some)
 }
 
 /// The outermost actor. Any `act` nested inside it is an earlier hop and is
@@ -831,10 +832,14 @@ fn check_authentik_claims(
     }
     // `iat` is optional here, since `exp` alone bounds the token; when it is
     // present it gets the same sanity checks as a gateway assertion.
-    if let Some(issued_at) = claims.iat
-        && (issued_at > now.saturating_add(CLOCK_SKEW) || claims.exp <= issued_at)
-    {
-        return Err(IdentityError::Unverifiable);
+    if let Some(issued_at) = claims.iat {
+        // Times in seconds since 1970 stay far below 2^53, so they convert
+        // to `f64` exactly.
+        #[allow(clippy::cast_precision_loss)]
+        let (expires, latest) = (claims.exp as f64, now.saturating_add(CLOCK_SKEW) as f64);
+        if !issued_at.is_finite() || issued_at > latest || expires <= issued_at {
+            return Err(IdentityError::Unverifiable);
+        }
     }
     Ok(())
 }
@@ -1816,6 +1821,22 @@ mod tests {
         .to_string()
     }
 
+    #[test]
+    fn a_fractional_issue_time_is_checked_like_any_other() {
+        let claims = |iat: f64| AuthentikClaims {
+            sub: "someone".into(),
+            exp: 1_240,
+            iat: Some(iat),
+            act: Actor {
+                sub: AUTHENTIK_ACTOR.into(),
+            },
+        };
+        assert!(check_authentik_claims(&claims(999.5), AUTHENTIK_ACTOR, 1_000).is_ok());
+        // Later than the 30-second clock allowance.
+        assert!(check_authentik_claims(&claims(1_030.5), AUTHENTIK_ACTOR, 1_000).is_err());
+        assert!(check_authentik_claims(&claims(f64::NAN), AUTHENTIK_ACTOR, 1_000).is_err());
+    }
+
     fn authentik_claims(now: u64) -> serde_json::Value {
         serde_json::json!({
             "iss": AUTHENTIK_ISSUER,
@@ -2281,16 +2302,22 @@ mod tests {
         assert!(held, "the startup keys are held");
         assert_eq!(count(), 1, "the key set is read once at startup");
 
-        // Distinct unknown key IDs, so a per-key limit could not pass.
-        for index in 0..5 {
-            let mut header = Header::new(Algorithm::RS256);
-            header.kid = Some(format!("rotated-in-{index}"));
-            let unknown = jsonwebtoken::encode(
-                &header,
-                &authentik_claims(now()),
-                &EncodingKey::from_rsa_der(&AUTHENTIK_KEY.0),
-            )
-            .unwrap();
+        // Distinct unknown key IDs, so a per-key limit could not pass. Signed
+        // first, so the requests are sent as close together as possible.
+        let unknown_tokens: Vec<String> = (0..5)
+            .map(|index| {
+                let mut header = Header::new(Algorithm::RS256);
+                header.kid = Some(format!("rotated-in-{index}"));
+                jsonwebtoken::encode(
+                    &header,
+                    &authentik_claims(now()),
+                    &EncodingKey::from_rsa_der(&AUTHENTIK_KEY.0),
+                )
+                .unwrap()
+            })
+            .collect();
+        let sending = Instant::now();
+        for unknown in &unknown_tokens {
             assert_eq!(
                 call(
                     &ingress,
@@ -2308,14 +2335,28 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // Longer than two early-refresh intervals, so a queued second refresh
-        // would have happened before the count is checked.
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        assert_eq!(
-            count(),
-            2,
-            "five unknown key IDs cause exactly one early refresh"
+        // The limiter allows one early read per interval, so a slow scheduler
+        // that spreads the requests over more intervals may allow more. The
+        // bound is taken from the time actually spent, not assumed.
+        let allowed = sending
+            .elapsed()
+            .as_millis()
+            .checked_div(300)
+            .unwrap()
+            .saturating_add(1);
+        // Longer than every allowed read plus one more interval, so a queued
+        // extra refresh would have happened before the count is checked.
+        tokio::time::sleep(
+            Duration::from_millis(300)
+                .saturating_mul(u32::try_from(allowed.saturating_add(2)).unwrap()),
+        )
+        .await;
+        let early_reads = count().saturating_sub(1);
+        assert!(
+            (1..=usize::try_from(allowed).unwrap()).contains(&early_reads),
+            "unknown key IDs caused {early_reads} early reads; at most {allowed} allowed"
         );
+        let reads_before_admitted = count();
 
         let answer = call(
             &ingress,
@@ -2326,7 +2367,11 @@ mod tests {
         )
         .await;
         assert_eq!(answer.status, StatusCode::OK);
-        assert_eq!(count(), 2, "an admitted token fetches nothing");
+        assert_eq!(
+            count(),
+            reads_before_admitted,
+            "an admitted token fetches nothing"
+        );
         drop(task);
     }
 
