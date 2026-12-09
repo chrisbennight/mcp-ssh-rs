@@ -422,6 +422,12 @@ impl IdentityVerifier {
     }
 
     async fn fetch_keys(&self) -> Result<JwkSet, IdentityError> {
+        let body = self.fetch_body().await?;
+        serde_json::from_slice(&body).map_err(|_| IdentityError::KeysUnavailable)
+    }
+
+    /// The key set document, read within the size limit but not yet parsed.
+    async fn fetch_body(&self) -> Result<Vec<u8>, IdentityError> {
         let mut response = self
             .client
             .get(self.settings.jwks_url.clone())
@@ -449,8 +455,35 @@ impl IdentityVerifier {
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body).map_err(|_| IdentityError::KeysUnavailable)
+        Ok(body)
     }
+}
+
+/// Authentik's key set document, read one entry at a time.
+#[derive(Deserialize)]
+struct PublishedKeys {
+    keys: Vec<serde_json::Value>,
+}
+
+/// The usable keys in a key set document. One entry this service cannot read
+/// is skipped rather than failing the whole read, so it cannot keep keys that
+/// the same document has withdrawn. A key without an identifier can never be
+/// selected, and one that cannot build a verifier could never check a
+/// signature.
+fn usable_authentik_keys(body: &[u8]) -> Result<JwkSet, IdentityError> {
+    let published: PublishedKeys =
+        serde_json::from_slice(body).map_err(|_| IdentityError::KeysUnavailable)?;
+    let keys = published
+        .keys
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<Jwk>(entry).ok())
+        .filter(|jwk| {
+            jwk.common.key_id.is_some()
+                && check_rsa_jwk(jwk).is_ok()
+                && DecodingKey::from_jwk(jwk).is_ok()
+        })
+        .collect();
+    Ok(JwkSet { keys })
 }
 
 impl KeyCache {
@@ -696,18 +729,15 @@ impl AuthentikVerifier {
     /// Read the key set once and hold exactly its usable keys; report whether
     /// it had any.
     async fn refresh_once(&self) -> bool {
-        match self.fetcher.fetch_keys().await {
-            Ok(mut fetched) => {
+        let read = match self.fetcher.fetch_body().await {
+            Ok(body) => usable_authentik_keys(&body),
+            Err(why) => Err(why),
+        };
+        match read {
+            Ok(fetched) => {
                 // A successful read is authoritative: the held keys become the
                 // usable keys it published, even none, so a key Authentik
-                // withdraws stops working at once. A key without an identifier
-                // can never be selected, and one that cannot build a verifier
-                // could never check a signature.
-                fetched.keys.retain(|jwk| {
-                    jwk.common.key_id.is_some()
-                        && check_rsa_jwk(jwk).is_ok()
-                        && DecodingKey::from_jwk(jwk).is_ok()
-                });
+                // withdraws stops working at once.
                 let usable = fetched.keys.len();
                 *self.held.write().await = Some(HeldKeys {
                     set: fetched,
@@ -1855,6 +1885,18 @@ mod tests {
         assert!(!verifier.refresh_once().await);
         assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_err());
         publish(AUTHENTIK_KEY.1.clone());
+        assert!(verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_ok());
+        // An entry this service cannot read beside a usable key: the usable key
+        // is held, and the unreadable entry does not fail the whole read.
+        let mut with_unreadable: serde_json::Value =
+            serde_json::from_str(&AUTHENTIK_KEY.1).unwrap();
+        with_unreadable
+            .get_mut("keys")
+            .and_then(serde_json::Value::as_array_mut)
+            .unwrap()
+            .insert(0, serde_json::json!({ "kty": 5 }));
+        publish(with_unreadable.to_string());
         assert!(verifier.refresh_once().await);
         assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_ok());
         // Every key withdrawn.
