@@ -41,7 +41,6 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use ssh_core::PrincipalId;
-use ssh_core::clock::Clock as _;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{Mutex, RwLock};
 use url::Url;
@@ -459,22 +458,23 @@ impl IdentityVerifier {
     }
 }
 
-/// Authentik's key set document, read one entry at a time.
-#[derive(Deserialize)]
-struct PublishedKeys {
-    keys: Vec<serde_json::Value>,
-}
-
 /// The usable keys in a key set document. One entry this service cannot read
 /// is skipped rather than failing the whole read, so it cannot keep keys that
 /// the same document has withdrawn. A key without an identifier can never be
 /// selected, and one that cannot build a verifier could never check a
 /// signature.
 fn usable_authentik_keys(body: &[u8]) -> Result<JwkSet, IdentityError> {
-    let published: PublishedKeys =
+    // Only a JSON object with a `keys` array is a key set document; any other
+    // shape is a failed read, which keeps the keys already held.
+    let document: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| IdentityError::KeysUnavailable)?;
-    let keys = published
-        .keys
+    let serde_json::Value::Object(mut document) = document else {
+        return Err(IdentityError::KeysUnavailable);
+    };
+    let Some(serde_json::Value::Array(entries)) = document.remove("keys") else {
+        return Err(IdentityError::KeysUnavailable);
+    };
+    let keys = entries
         .into_iter()
         .filter_map(|entry| serde_json::from_value::<Jwk>(entry).ok())
         .filter(|jwk| {
@@ -616,7 +616,8 @@ pub struct AuthentikVerifier {
     last_early_refresh: std::sync::Mutex<Option<Instant>>,
     /// The service's boot-time clock, which counts time spent suspended, so
     /// held keys age across a suspend just as sessions do.
-    clock: ssh_core::clock::SystemClock,
+    /// Replaced only in tests, which move time by hand.
+    clock: Arc<dyn ssh_core::clock::Clock>,
     audience: String,
     actor: String,
 }
@@ -685,8 +686,9 @@ impl AuthentikVerifier {
             early_refresh: tokio::sync::Notify::new(),
             early_refresh_interval: AUTHENTIK_EARLY_REFRESH_INTERVAL,
             last_early_refresh: std::sync::Mutex::new(None),
-            clock: ssh_core::clock::SystemClock::new()
-                .map_err(|_| IngressError::ClockUnavailable)?,
+            clock: Arc::new(
+                ssh_core::clock::SystemClock::new().map_err(|_| IngressError::ClockUnavailable)?,
+            ),
             audience: settings.audience,
             actor: settings.actor,
         })
@@ -1903,6 +1905,53 @@ mod tests {
         publish(r#"{"keys":[]}"#.to_owned());
         assert!(!verifier.refresh_once().await);
         assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_err());
+        // A top-level array is not a key set document, so the keys held from
+        // the read before it stay in use.
+        publish(AUTHENTIK_KEY.1.clone());
+        assert!(verifier.refresh_once().await);
+        publish("[[]]".to_owned());
+        assert!(!verifier.refresh_once().await);
+        assert!(verifier.held_key(AUTHENTIK_KEY_ID).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn held_keys_stop_working_ten_minutes_into_a_key_set_outage() {
+        let published = Arc::new(std::sync::Mutex::new(AUTHENTIK_KEY.1.clone()));
+        let serving = Arc::clone(&published);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/.well-known/jwks.json",
+            get(move || {
+                let body = serving.lock().unwrap().clone();
+                async move { body }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let clock = Arc::new(ssh_core::clock::TestClock::at(1_000));
+        let mut verifier = authentik_verifier(
+            Url::parse(&format!("http://{address}/.well-known/jwks.json")).unwrap(),
+        );
+        Arc::get_mut(&mut verifier).unwrap().clock =
+            Arc::clone(&clock) as Arc<dyn ssh_core::clock::Clock>;
+
+        assert!(verifier.refresh_once().await);
+        // From here every read fails.
+        *published.lock().unwrap() = "not a key set".to_owned();
+        assert!(!verifier.refresh_once().await);
+        clock.advance(AUTHENTIK_MAXIMUM_KEY_AGE_MILLIS);
+        assert!(
+            verifier.held_key(AUTHENTIK_KEY_ID).await.is_ok(),
+            "keys read exactly ten minutes ago are still trusted"
+        );
+        clock.advance(1);
+        assert!(!verifier.refresh_once().await);
+        assert!(
+            verifier.held_key(AUTHENTIK_KEY_ID).await.is_err(),
+            "keys read more than ten minutes ago are not trusted"
+        );
     }
 
     fn authentik_verifier(jwks: Url) -> Arc<AuthentikVerifier> {
