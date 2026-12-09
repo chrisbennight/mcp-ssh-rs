@@ -41,6 +41,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use ssh_core::PrincipalId;
+use ssh_core::clock::Clock as _;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{Mutex, RwLock};
 use url::Url;
@@ -81,9 +82,10 @@ const AUTHENTIK_EARLY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const AUTHENTIK_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const AUTHENTIK_RETRY_MAXIMUM: Duration = Duration::from_secs(60);
 
-/// Oldest held Authentik key set still trusted when refreshes keep failing:
-/// two refresh intervals, so a key withdrawn during an outage stops soon.
-const AUTHENTIK_MAXIMUM_KEY_AGE: Duration = Duration::from_secs(600);
+/// Oldest held Authentik key set still trusted when refreshes keep failing,
+/// in milliseconds of the service clock: two refresh intervals, so a key
+/// withdrawn during an outage stops soon.
+const AUTHENTIK_MAXIMUM_KEY_AGE_MILLIS: ssh_core::clock::Millis = 600_000;
 
 /// Smallest RSA modulus accepted for an Authentik signature, in bits.
 const MINIMUM_RSA_MODULUS_BITS: usize = 2048;
@@ -579,6 +581,9 @@ pub struct AuthentikVerifier {
     /// Normally [`AUTHENTIK_EARLY_REFRESH_INTERVAL`]; shortened only in tests.
     early_refresh_interval: Duration,
     last_early_refresh: std::sync::Mutex<Option<Instant>>,
+    /// The service's boot-time clock, which counts time spent suspended, so
+    /// held keys age across a suspend just as sessions do.
+    clock: ssh_core::clock::SystemClock,
     audience: String,
     actor: String,
 }
@@ -596,7 +601,7 @@ impl Drop for RefreshTask {
 /// The last key set read successfully, and when.
 struct HeldKeys {
     set: JwkSet,
-    fetched_at: Instant,
+    fetched_at: ssh_core::clock::Millis,
 }
 
 /// The claims an Authentik token is admitted on.
@@ -647,6 +652,8 @@ impl AuthentikVerifier {
             early_refresh: tokio::sync::Notify::new(),
             early_refresh_interval: AUTHENTIK_EARLY_REFRESH_INTERVAL,
             last_early_refresh: std::sync::Mutex::new(None),
+            clock: ssh_core::clock::SystemClock::new()
+                .map_err(|_| IngressError::ClockUnavailable)?,
             audience: settings.audience,
             actor: settings.actor,
         })
@@ -704,7 +711,7 @@ impl AuthentikVerifier {
                 let usable = fetched.keys.len();
                 *self.held.write().await = Some(HeldKeys {
                     set: fetched,
-                    fetched_at: Instant::now(),
+                    fetched_at: self.clock.now(),
                 });
                 if usable == 0 {
                     // Retried with the failure backoff, like an unreadable set.
@@ -739,7 +746,7 @@ impl AuthentikVerifier {
             let Some(held) = held.as_ref() else {
                 return Err(IdentityError::UnknownKey);
             };
-            (held.fetched_at.elapsed() <= AUTHENTIK_MAXIMUM_KEY_AGE)
+            (self.clock.now().saturating_sub(held.fetched_at) <= AUTHENTIK_MAXIMUM_KEY_AGE_MILLIS)
                 .then(|| held.set.find(key_id).cloned())
                 .flatten()
         };
@@ -876,6 +883,8 @@ pub enum IngressError {
     AudienceBlank,
     #[error("the Authentik actor must not be blank")]
     ActorBlank,
+    #[error("the boot clock could not be read, so held Authentik keys cannot age")]
+    ClockUnavailable,
 }
 
 /// A request did not carry an identity this service could verify.
