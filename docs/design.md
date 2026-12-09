@@ -40,7 +40,10 @@ Gateway mode may also accept, when configured, an access token from one
 identity provider that a trusted exchanging client obtained for this service.
 That token is an alternative to the gateway's shared credential and signed
 principal, never an addition to them, and the exchanging client is the upstream
-authorization point for it. Its subject joins the gateway's principal namespace,
+authorization point for it. Such a token admits its subject to the whole
+service, so that authorization holds only while the provider issues these
+tokens to the exchanging client alone and never to a client that can call this
+service directly. Its subject joins the gateway's principal namespace,
 so the operator must configure the provider so that the same subject never
 names two different people across the two sources.
 

@@ -607,7 +607,21 @@ struct AuthentikClaims {
     /// Absent is allowed; present must be a number, so `null` is refused.
     #[serde(default, deserialize_with = "present_number")]
     iat: Option<u64>,
+    #[serde(deserialize_with = "actor_object")]
     act: Actor,
+}
+
+/// Reads `act` only from a JSON object. A derived reader would also accept an
+/// array holding the name, which has no `act.sub` member at all.
+fn actor_object<'de, D>(deserializer: D) -> Result<Actor, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut object = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+    match object.remove("sub") {
+        Some(serde_json::Value::String(sub)) => Ok(Actor { sub }),
+        _ => Err(serde::de::Error::custom("act.sub must be a string")),
+    }
 }
 
 fn present_number<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
@@ -619,7 +633,7 @@ where
 
 /// The outermost actor. Any `act` nested inside it is an earlier hop and is
 /// ignored: only the client that performed this exchange is checked.
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct Actor {
     sub: String,
 }
@@ -675,25 +689,25 @@ impl AuthentikVerifier {
     /// Read the key set once and hold it; report whether the read succeeded.
     async fn refresh_once(&self) -> bool {
         match self.fetcher.fetch_keys().await {
-            Ok(fetched) => {
-                let usable = fetched
+            Ok(mut fetched) => {
+                // Only keys that could verify a token are held, so a response
+                // carrying none of them never replaces a working key set. A
+                // key without an identifier can never be selected.
+                fetched
                     .keys
-                    .iter()
-                    // A key without an identifier can never be selected.
-                    .filter(|jwk| jwk.common.key_id.is_some() && check_rsa_jwk(jwk).is_ok())
-                    .count();
+                    .retain(|jwk| jwk.common.key_id.is_some() && check_rsa_jwk(jwk).is_ok());
+                if fetched.keys.is_empty() {
+                    tracing::error!(
+                        url = %self.fetcher.settings.jwks_url,
+                        "Authentik published no key this service can verify with; keys read in the last ten minutes stay in use, and Authentik tokens are refused after that until a read succeeds"
+                    );
+                    return false;
+                }
+                tracing::info!(keys = fetched.keys.len(), "read Authentik's signing keys");
                 *self.held.write().await = Some(HeldKeys {
                     set: fetched,
                     fetched_at: Instant::now(),
                 });
-                if usable == 0 {
-                    tracing::error!(
-                        url = %self.fetcher.settings.jwks_url,
-                        "Authentik published no key this service can verify with; Authentik tokens will be refused until this is fixed"
-                    );
-                } else {
-                    tracing::info!(keys = usable, "read Authentik's signing keys");
-                }
                 true
             }
             Err(why) => {
@@ -1977,6 +1991,10 @@ mod tests {
             (
                 "a token exchanged by another client",
                 changed(&|c| put(c, &["act", "sub"], serde_json::json!("tyk"))),
+            ),
+            (
+                "the expected actor as an array instead of an object",
+                changed(&|c| put(c, &["act"], serde_json::json!([AUTHENTIK_ACTOR]))),
             ),
             (
                 "the expected actor only as an earlier hop",
