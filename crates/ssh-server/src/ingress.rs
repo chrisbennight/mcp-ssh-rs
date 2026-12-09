@@ -2088,9 +2088,27 @@ mod tests {
         }
         // Seen at most one polling step after the startup read.
         let startup_read_seen = Instant::now();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(count(), 1, "the key set is read once at startup");
         let ingress = authentik_ingress_with(Arc::clone(&verifier)).await;
+        // The fixture counts a read before answering it, so wait until the
+        // startup keys are actually held: a known key is then admitted.
+        let mut held = false;
+        for _ in 0..100 {
+            let answer = call(
+                &ingress,
+                vec![(
+                    "authorization",
+                    format!("Bearer {}", authentik_token(&authentik_claims(now()))),
+                )],
+            )
+            .await;
+            if answer.status == StatusCode::OK {
+                held = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(held, "the startup keys are held");
+        assert_eq!(count(), 1, "the key set is read once at startup");
 
         // Distinct unknown key IDs, so a per-key limit could not pass.
         for index in 0..5 {

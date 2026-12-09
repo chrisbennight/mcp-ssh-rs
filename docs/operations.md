@@ -111,6 +111,11 @@ asked for before the first read succeeds. A token signed with a key added in Aut
 the last read is refused until the next read; Authentik's rotation overlap
 covers that window. Use an HTTPS
 key set URL: anyone who can alter a plain-HTTP key fetch can admit any principal.
+Such a token admits its subject to the whole service, and opening a session
+checks the requested account only against the host registry, so any account
+policy the gateway applies holds only while these tokens reach no one but that
+gateway. Issue them only to a gateway that enforces that policy, and never to a
+client that can call this service directly.
 
 The authenticated MCP control route accepts request bodies up to 256 KiB,
 allows ten seconds to read a body, and admits at most 64 requests concurrently.
