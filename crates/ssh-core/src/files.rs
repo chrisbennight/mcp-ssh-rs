@@ -613,7 +613,7 @@ mod tests {
         async fn auth_publickey(
             &mut self,
             _user: &str,
-            _key: &ssh_key::PublicKey,
+            _key: server::VerifiedPublicKey<'_>,
         ) -> Result<Auth, Self::Error> {
             Ok(Auth::Accept)
         }

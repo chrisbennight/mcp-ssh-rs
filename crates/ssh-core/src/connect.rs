@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use russh::client;
-use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKey, ssh_key};
+use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 
 use crate::registry::{CredentialRef, PinnedHostKey, Target};
 use crate::secret::Secret;
@@ -315,8 +315,15 @@ impl client::Handler for PinnedVerifier {
 
     async fn check_server_key(
         &mut self,
-        presented: &ssh_key::PublicKey,
+        presented: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // A host certificate is refused, and not reported as a mismatch. The
+        // client configuration offers no certificate host key algorithms, so
+        // a server cannot present one; this service has never accepted host
+        // certificates, and the pin is a plain key.
+        let PublicKeyOrCertificate::PublicKey { key: presented, .. } = presented else {
+            return Ok(false);
+        };
         // Comparison is on parsed key material, not on the configured text:
         // the same key can be written with a different comment or spacing, and
         // a string comparison would reject a correct target for a cosmetic
@@ -391,6 +398,7 @@ mod tests {
     use std::collections::HashMap;
     use std::net::SocketAddr;
 
+    use russh::keys::ssh_key;
     use russh::server::{self, Auth, Msg, Server as _};
     use russh::{Channel, keys};
     use tokio::net::TcpListener;
@@ -553,10 +561,13 @@ mod tests {
         async fn auth_publickey(
             &mut self,
             user: &str,
-            key: &ssh_key::PublicKey,
+            key: server::VerifiedPublicKey<'_>,
         ) -> Result<Auth, Self::Error> {
             if let Ok(mut seen) = self.seen.lock() {
-                seen.push((user.to_owned(), key.to_openssh().unwrap_or_default()));
+                seen.push((
+                    user.to_owned(),
+                    key.public_key.to_openssh().unwrap_or_default(),
+                ));
             }
             match self.answer {
                 Answer::Accept => Ok(Auth::Accept),

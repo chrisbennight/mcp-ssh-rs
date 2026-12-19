@@ -179,15 +179,17 @@ impl russh::server::Handler for AccountTarget {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        key: &russh::keys::PublicKey,
+        key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<russh::server::Auth, Self::Error> {
         self.authentications
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(if user == "test-user" && key == &self.public_key {
-            russh::server::Auth::Accept
-        } else {
-            russh::server::Auth::reject()
-        })
+        Ok(
+            if user == "test-user" && key.public_key == &self.public_key {
+                russh::server::Auth::Accept
+            } else {
+                russh::server::Auth::reject()
+            },
+        )
     }
 }
 
