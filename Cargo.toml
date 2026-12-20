@@ -23,7 +23,7 @@ jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_r
 prometheus-client = "0.25"
 rand = "0.10"
 rsa = "0.10"
-rmcp = { version = "=2.2.0", default-features = false, features = [
+rmcp = { version = "=3.9.0", default-features = false, features = [
     "server",
     # The transport the gateway speaks to upstreams. Enabled here rather than in
     # the surface crate so the version and its features stay one decision.
