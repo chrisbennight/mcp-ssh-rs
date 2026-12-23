@@ -14,7 +14,9 @@ Inspect an export of tracked files rather than copying a working directory.
 Exclude generated credentials, local configuration, private deployment data,
 and unrelated artifacts. Run a secret scanner with redacted output and review
 its findings. Preserve required third-party notices and verify the dependency
-licenses and review the advisory audit findings for the selected lockfile.
+licenses and review the advisory audit findings for the selected lockfile. For a
+current audit, re-run all jobs of the CI run that published the commit. The run
+keeps the image that the commit already has, and a release needs it to succeed.
 
 Update the single initial release entry in [the changelog](../CHANGELOG.md)
 when tagging the first public release. Keep development chronology in Git
@@ -23,10 +25,10 @@ compatibility limits, the source commit, and tested image digest.
 
 ## Distribution
 
-The pipeline publishes a container after successful checks on `main` or a
-maintainer-created version tag. Tag the selected commit as `v<workspace-version>`;
-the release reference check refuses a tag that disagrees with `Cargo.toml`.
-The image uses the same full-commit SHA tag and verified digest on either path.
+The pipeline publishes a container after successful checks on `main`, tagged with
+the full commit SHA. To release, tag a commit whose image `main` published as
+`v<workspace-version>`. The release workflow adds that version to the same image
+without rebuilding it, and refuses a tag that disagrees with `Cargo.toml`.
 The pipeline does not create release tags, standalone binary downloads, or crates.io packages.
 The workspace crates have `publish = false`. See
 [image publication](../CONTRIBUTING.md#github-checks-and-images) for naming and
