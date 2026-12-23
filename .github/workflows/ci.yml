@@ -9,7 +9,7 @@ on:
 # Runs for different commits of main never wait for or cancel each other. Runs for one commit take
 # turns, so that it gets one image.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
