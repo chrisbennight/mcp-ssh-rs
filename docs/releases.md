@@ -15,8 +15,8 @@ Exclude generated credentials, local configuration, private deployment data,
 and unrelated artifacts. Run a secret scanner with redacted output and review
 its findings. Preserve required third-party notices and verify the dependency
 licenses and review the advisory audit findings for the selected lockfile. For a
-current audit, start the CI workflow by hand on `main`; it keeps the image that
-the commit already has, and a release needs that newest run to succeed.
+current audit, re-run all jobs of the CI run that published the commit. The run
+keeps the image that the commit already has, and a release needs it to succeed.
 
 Update the single initial release entry in [the changelog](../CHANGELOG.md)
 when tagging the first public release. Keep development chronology in Git
