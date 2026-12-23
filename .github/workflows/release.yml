@@ -7,6 +7,11 @@ on:
 
 permissions: {}
 
+# Runs for the same version wait for each other, so that a moved tag cannot race its first run.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   tag:
     if: github.repository == 'chrisbennight/mcp-ssh-rs'
@@ -25,17 +30,13 @@ jobs:
         run: python3 .ci/release_ref.py
 
       # Require a successful run on main, because a run can push the image and then fail to verify it.
+      # Look only after reading the digest, so that a run repeated in between is noticed.
       # A version never moves to another image.
       - name: Add the version to the published image
         env:
           GH_TOKEN: ${{ github.token }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success" --jq .total_count)"
-          if [[ "$runs" == 0 ]]; then
-            echo "no ci.yml run on main has succeeded for this commit" >&2
-            exit 1
-          fi
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
@@ -43,12 +44,17 @@ jobs:
             echo "cannot read the image of this commit; main may not have published it" >&2
             exit 1
           fi
+          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success" --jq .total_count)"
+          if [[ "$runs" == 0 ]]; then
+            echo "no ci.yml run on main has succeeded for this commit" >&2
+            exit 1
+          fi
           if existing="$(docker buildx imagetools inspect "${image}:${GITHUB_REF_NAME}" --format '{{.Manifest.Digest}}' 2> inspect.err)"; then
             if [[ "$existing" != "$digest" ]]; then
               echo "${GITHUB_REF_NAME} already names another image" >&2
               exit 1
             fi
-          elif ! grep -qi 'not found' inspect.err; then
+          elif ! grep -qF "${image}:${GITHUB_REF_NAME}: not found" inspect.err; then
             cat inspect.err >&2
             exit 1
           fi

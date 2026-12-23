@@ -21,9 +21,12 @@ case "$1 $2 $3" in
     if [ ! -f "$tag" ]; then echo "$4: not found" >&2; exit 1; fi
     cat "$tag" ;;
   "buildx imagetools create") echo "$*" >> "$STATE/created" ;;
+  "pull "*|"build "*|"tag "*) echo "$1" >> "$STATE/prepared" ;;
 esac
 """
 GH = """#!/bin/sh
+query="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success"
+[ "$1 $2 $3 $4" = "api $query --jq .total_count" ] || exit 1
 cat "$STATE/successful-runs"
 """
 
@@ -86,6 +89,27 @@ class WorkflowStepTests(unittest.TestCase):
     def test_a_version_never_moves_to_another_image(self):
         self.assertNotEqual(self.release(version=OTHER).returncode, 0)
         self.assertEqual(self.created(), [])
+
+    def candidate(self):
+        (self.state / "prepared").unlink(missing_ok=True)
+        result = self.run_step("ci.yml", "Build the publication candidate", GITHUB_ENV=str(self.state / "env"))
+        log = self.state / "prepared"
+        return result, log.read_text().split() if log.exists() else []
+
+    def test_a_commit_is_built_once(self):
+        result, commands = self.candidate()
+        self.assertEqual((result.returncode, commands), (0, ["build"]))
+        self.assertFalse((self.state / "env").exists())
+        (self.state / "tags" / ("sha-" + COMMIT)).write_text(DIGEST)
+        result, commands = self.candidate()
+        self.assertEqual((result.returncode, commands), (0, ["pull", "tag"]))
+        self.assertEqual((self.state / "env").read_text(), "PUBLISHED=true\n")
+
+    def test_nothing_is_built_when_the_registry_cannot_be_read(self):
+        (self.state / "registry-down").touch()
+        result, commands = self.candidate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(commands, [])
 
 
 if __name__ == "__main__":

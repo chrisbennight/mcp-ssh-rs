@@ -114,11 +114,22 @@ jobs:
         with:
           persist-credentials: false
       # Build in this trusted job rather than loading an artifact from a PR.
+      # A commit is published once: a repeated run checks and records the image that already has the tag.
       - name: Build the publication candidate
         run: |
-          docker build --tag mcp-ssh-publish \
-            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" .
+          image="ghcr.io/${GITHUB_REPOSITORY}:sha-${GITHUB_SHA}"
+          if docker buildx imagetools inspect "$image" > /dev/null 2> inspect.err; then
+            docker pull "$image"
+            docker tag "$image" mcp-ssh-publish
+            echo "PUBLISHED=true" >> "$GITHUB_ENV"
+          elif grep -qF "$image: not found" inspect.err; then
+            docker build --tag mcp-ssh-publish \
+              --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.revision=${GITHUB_SHA}" .
+          else
+            cat inspect.err >&2
+            exit 1
+          fi
       - name: Check the publication candidate
         run: python3 .ci/smoke_image.py mcp-ssh-publish
       - name: Verify publication candidate outbound TLS
@@ -137,20 +148,13 @@ jobs:
           image_id=$(docker image inspect --format '{{.Id}}' mcp-ssh-publish)
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
-          # A commit is published once: a repeated run keeps and records the image that already has the tag.
-          if docker buildx imagetools inspect "$image" > /dev/null 2> inspect.err; then
-            echo "$image is already published"
-            docker pull "$image"
-          elif grep -qi 'not found' inspect.err; then
+          if [[ "${PUBLISHED:-}" != true ]]; then
             docker tag "$image_id" "$image"
             docker push "$image"
-            docker image rm "$image"
-            docker pull "$image"
-            test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image_id"
-          else
-            cat inspect.err >&2
-            exit 1
           fi
+          docker image rm "$image"
+          docker pull "$image"
+          test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image_id"
           docker image inspect --format '{{json .RepoDigests}}' "$image"
           python3 .ci/publication_record.py
 
