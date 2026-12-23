@@ -89,21 +89,21 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bash .ci/changed-components.sh
       - name: Build from public dependencies
-        if: steps.scope.outputs.image == 'true' && (github.event_name != 'push' || steps.scope.outputs.publish != 'true')
+        if: steps.scope.outputs.image == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true')
         run: docker build --tag mcp-ssh-ci .
       - name: Check the container
-        if: steps.scope.outputs.image == 'true' && (github.event_name != 'push' || steps.scope.outputs.publish != 'true')
+        if: steps.scope.outputs.image == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true')
         run: python3 .ci/smoke_image.py mcp-ssh-ci
       - name: Verify outbound TLS
-        if: steps.scope.outputs.tls == 'true' && (github.event_name != 'push' || steps.scope.outputs.publish != 'true')
+        if: steps.scope.outputs.tls == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true')
         run: python3 .ci/verify_https.py --image mcp-ssh-ci
       - name: Exercise the standalone Quickstart
-        if: steps.scope.outputs.quickstart == 'true' && (github.event_name != 'push' || steps.scope.outputs.publish != 'true')
+        if: steps.scope.outputs.quickstart == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true')
         run: python3 .ci/verify_quickstart.py mcp-ssh-ci
 
   publish:
     needs: [audit, test, verify-image]
-    if: github.event_name == 'push' && github.repository == 'chrisbennight/mcp-ssh-rs' && github.ref == 'refs/heads/main' && needs.verify-image.outputs.publish == 'true'
+    if: github.repository == 'chrisbennight/mcp-ssh-rs' && github.ref == 'refs/heads/main' && needs.verify-image.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -116,13 +116,17 @@ jobs:
       # Build in this trusted job rather than loading an artifact from a PR.
       # A commit is published once: a repeated run checks and records the image that already has the tag.
       - name: Build the publication candidate
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY}:sha-${GITHUB_SHA}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
           if docker buildx imagetools inspect "$image" > /dev/null 2> inspect.err; then
             docker pull "$image"
             docker tag "$image" mcp-ssh-publish
             echo "PUBLISHED=true" >> "$GITHUB_ENV"
-          elif grep -qF "$image: not found" inspect.err; then
+          elif [[ "$(<inspect.err)" == "ERROR: $image: not found" ]]; then
             docker build --tag mcp-ssh-publish \
               --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
               --label "org.opencontainers.image.revision=${GITHUB_SHA}" .

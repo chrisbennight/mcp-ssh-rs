@@ -29,7 +29,7 @@ jobs:
       - name: Validate release tag
         run: python3 .ci/release_ref.py
 
-      # Require a successful run on main, because a run can push the image and then fail to verify it.
+      # Require that the newest run on main succeeded, because a run can push the image and then fail to verify it.
       # Look only after reading the digest, so that a run repeated in between is noticed.
       # A version never moves to another image.
       - name: Add the version to the published image
@@ -44,9 +44,10 @@ jobs:
             echo "cannot read the image of this commit; main may not have published it" >&2
             exit 1
           fi
-          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success" --jq .total_count)"
-          if [[ "$runs" == 0 ]]; then
-            echo "no ci.yml run on main has succeeded for this commit" >&2
+          newest="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main" \
+            --jq '[.workflow_runs[] | select(.event != "pull_request")][0].conclusion')"
+          if [[ "$newest" != success ]]; then
+            echo "the newest ci.yml run on main for this commit has not succeeded" >&2
             exit 1
           fi
           if existing="$(docker buildx imagetools inspect "${image}:${GITHUB_REF_NAME}" --format '{{.Manifest.Digest}}' 2> inspect.err)"; then
@@ -54,9 +55,10 @@ jobs:
               echo "${GITHUB_REF_NAME} already names another image" >&2
               exit 1
             fi
-          elif ! grep -qF "${image}:${GITHUB_REF_NAME}: not found" inspect.err; then
+          elif [[ "$(<inspect.err)" != "ERROR: ${image}:${GITHUB_REF_NAME}: not found" ]]; then
             cat inspect.err >&2
             exit 1
           fi
           docker buildx imagetools create --prefer-index=false \
             --tag "${image}:${GITHUB_REF_NAME}" "${image}@${digest}"
+          echo "${image}:${GITHUB_REF_NAME} names ${digest}"

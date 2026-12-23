@@ -122,7 +122,7 @@ fails selection. Existing check names remain required even when their costly
 steps are skipped. Image work waits for the source checks and the advisory audit.
 The Dockerfile's optional crate mirror is not required by CI.
 
-On a push to `main` with image inputs, `verify-image` selects the checks and `publish`
+On a push to `main` with image inputs, or a manual run on `main`, `verify-image` selects the checks and `publish`
 builds one candidate after the source checks and the advisory audit complete. It runs the selected
 health, TLS and Quickstart checks against that same candidate before pushing `ghcr.io/chrisbennight/mcp-ssh-rs:sha-<full-commit-sha>`.
 Only that job receives package-write permission. It uses the workflow's
