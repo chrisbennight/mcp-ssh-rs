@@ -112,6 +112,10 @@ jobs:
       contents: read
       packages: write
     steps:
+      # GitHub ignores case when its conditions compare a branch name, so check the exact name.
+      - name: Require the main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
