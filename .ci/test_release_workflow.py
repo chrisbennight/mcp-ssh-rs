@@ -24,6 +24,7 @@ case "$1 $2 $3" in
     if [ ! -f "$tag" ]; then echo "ERROR: $4: not found" >&2; exit 1; fi
     cat "$tag" ;;
   "buildx imagetools create") echo "$*" >> "$STATE/created" ;;
+  "image inspect --format") case "$4" in *revision*) cat "$STATE/identity" ;; esac ;;
   "login "*|"pull "*|"build "*|"tag "*|"push "*) echo "$1" >> "$STATE/prepared" ;;
 esac
 """
@@ -123,7 +124,15 @@ class WorkflowStepTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(commands, ["login"])
 
+    def test_an_image_of_another_commit_or_platform_is_refused(self):
+        for identity in ("linux/amd64 " + "b" * 40, "linux/arm64 " + COMMIT, "linux/amd64 "):
+            with self.subTest(identity=identity):
+                (self.state / "identity").write_text(identity)
+                result, _ = self.commands("Publish to GHCR and verify the image", PUBLISHED="true")
+                self.assertNotEqual(result.returncode, 0)
+
     def test_an_existing_image_is_not_pushed_again(self):
+        (self.state / "identity").write_text("linux/amd64 " + COMMIT)
         for published, expected in (("", ["login", "tag", "push", "pull"]), ("true", ["login", "pull"])):
             with self.subTest(published=published):
                 result, commands = self.commands("Publish to GHCR and verify the image", PUBLISHED=published)
