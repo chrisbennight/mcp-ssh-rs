@@ -3,7 +3,7 @@ name: release
 # A version tag names the image that main already published for the tagged commit.
 on:
   push:
-    tags: ["v*.*.*"]
+    tags: ["v*"]
 
 permissions: {}
 

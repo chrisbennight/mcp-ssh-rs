@@ -137,11 +137,20 @@ jobs:
           image_id=$(docker image inspect --format '{{.Id}}' mcp-ssh-publish)
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
-          docker tag "$image_id" "$image"
-          docker push "$image"
-          docker image rm "$image"
-          docker pull "$image"
-          test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image_id"
+          # A commit is published once: a repeated run keeps and records the image that already has the tag.
+          if docker buildx imagetools inspect "$image" > /dev/null 2> inspect.err; then
+            echo "$image is already published"
+            docker pull "$image"
+          elif grep -qi 'not found' inspect.err; then
+            docker tag "$image_id" "$image"
+            docker push "$image"
+            docker image rm "$image"
+            docker pull "$image"
+            test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image_id"
+          else
+            cat inspect.err >&2
+            exit 1
+          fi
           docker image inspect --format '{{json .RepoDigests}}' "$image"
           python3 .ci/publication_record.py
 
