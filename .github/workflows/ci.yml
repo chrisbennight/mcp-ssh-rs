@@ -120,7 +120,7 @@ jobs:
         with:
           persist-credentials: false
       # Build in this trusted job rather than loading an artifact from a PR.
-      # A commit is published once: a repeated run checks and records the image that already has the tag.
+      # A commit is published once: a repeated run checks the image that already has the tag.
       - name: Build the publication candidate
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -149,7 +149,6 @@ jobs:
         if: needs.verify-image.outputs.quickstart == 'true'
         run: python3 .ci/verify_quickstart.py mcp-ssh-publish
       - name: Publish to GHCR and verify the image
-        id: publish
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -166,13 +165,5 @@ jobs:
           docker pull "$image"
           test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image_id"
           docker image inspect --format '{{json .RepoDigests}}' "$image"
-          python3 .ci/publication_record.py
-
-      - name: Retain verified publication record
-        if: steps.publish.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ssh-publication-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ssh-publication.json
-          if-no-files-found: error
-          retention-days: 90
+          identity="$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
+          test "$identity" = "linux/amd64 $GITHUB_SHA"

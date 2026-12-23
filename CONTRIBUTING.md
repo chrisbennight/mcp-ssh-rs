@@ -127,11 +127,9 @@ builds one candidate after the source checks and the advisory audit complete. It
 health, TLS and Quickstart checks against that same candidate before pushing `ghcr.io/chrisbennight/mcp-ssh-rs:sha-<full-commit-sha>`.
 Only that job and the release job receive package-write permission. They use the workflow's
 `GITHUB_TOKEN`; no Infisical credentials or deployment webhook are needed.
-It reads the image back from GHCR and checks its image ID. A commit is published
-once: a repeated run keeps the image that already has the SHA tag. Successful
-publications retain an attempt-specific `ssh-publication` artifact for downstream
-image update PRs. There is no moving `latest` tag or automatic
-deployment to a host.
+It reads the image back from GHCR and checks its image ID, platform and revision label.
+A commit is published once: a repeated run keeps the image that already has the SHA tag.
+There is no moving `latest` tag or automatic deployment to a host.
 
 A version tag runs the [release workflow](.github/workflows/release.yml), which
 adds that version to the image `main` already published for the tagged commit. It
