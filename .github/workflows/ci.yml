@@ -6,8 +6,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Runs for different commits of main never wait for or cancel each other. Runs for one commit take
+# turns, so that it gets one image.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -89,16 +91,16 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bash .ci/changed-components.sh
       - name: Build from public dependencies
-        if: steps.scope.outputs.image == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true')
+        if: steps.scope.outputs.image == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true' || github.repository != 'chrisbennight/mcp-ssh-rs')
         run: docker build --tag mcp-ssh-ci .
       - name: Check the container
-        if: steps.scope.outputs.image == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true')
+        if: steps.scope.outputs.image == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true' || github.repository != 'chrisbennight/mcp-ssh-rs')
         run: python3 .ci/smoke_image.py mcp-ssh-ci
       - name: Verify outbound TLS
-        if: steps.scope.outputs.tls == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true')
+        if: steps.scope.outputs.tls == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true' || github.repository != 'chrisbennight/mcp-ssh-rs')
         run: python3 .ci/verify_https.py --image mcp-ssh-ci
       - name: Exercise the standalone Quickstart
-        if: steps.scope.outputs.quickstart == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true')
+        if: steps.scope.outputs.quickstart == 'true' && (github.ref != 'refs/heads/main' || steps.scope.outputs.publish != 'true' || github.repository != 'chrisbennight/mcp-ssh-rs')
         run: python3 .ci/verify_quickstart.py mcp-ssh-ci
 
   publish:

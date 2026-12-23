@@ -125,7 +125,7 @@ The Dockerfile's optional crate mirror is not required by CI.
 On a push to `main` with image inputs, or a manual run on `main`, `verify-image` selects the checks and `publish`
 builds one candidate after the source checks and the advisory audit complete. It runs the selected
 health, TLS and Quickstart checks against that same candidate before pushing `ghcr.io/chrisbennight/mcp-ssh-rs:sha-<full-commit-sha>`.
-Only that job receives package-write permission. It uses the workflow's
+Only that job and the release job receive package-write permission. They use the workflow's
 `GITHUB_TOKEN`; no Infisical credentials or deployment webhook are needed.
 It reads the image back from GHCR and checks its image ID. A commit is published
 once: a repeated run keeps the image that already has the SHA tag. Successful
@@ -147,7 +147,7 @@ GitHub repository settings and installed apps are managed separately from the
 checked-in workflow. Before merging, configure a rule for `main` requiring a
 pull request, up-to-date branches, `audit`, `test`, `verify-image`, and `pr-review/gate`.
 Restrict force pushes and deletion. Do not require `publish` on PRs: it runs
-only after a push to `main`. Restrict creation and updates of
+only on `main`. Restrict creation and updates of
 version tags to release maintainers.
 
 AERB supplies the review status. Its configuration remains in
