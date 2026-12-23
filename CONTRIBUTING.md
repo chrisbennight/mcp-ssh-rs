@@ -50,17 +50,16 @@ cargo doc --workspace --no-deps --locked
 ```
 
 CI also checks `Cargo.lock` against the public RustSec advisory database on
-every pull request and on every push to `main` or a version tag. To reproduce it
-locally, install the `cargo-audit` version pinned in
-[CI](.github/workflows/ci.yml), then run `python3 .ci/audit.py` with Python 3.11
-or newer. The audit reports vulnerabilities and warnings such as yanked releases
-in the job log and job summary; findings do not fail the check. People decide on
-each finding in the pull request or an issue, and the repository keeps no
-waivers. The check fails only when the audit did not complete against the
-current lockfile or ran with settings other than cargo-audit's defaults, which
-could hide advisories. It does not require GitHub's Dependabot alerts to be
-enabled, monitor an unchanged branch, or prove that dependencies have no
-vulnerabilities.
+every pull request and on every push to `main`. To reproduce it locally,
+install the `cargo-audit` version pinned in [CI](.github/workflows/ci.yml),
+then run `python3 .ci/audit.py` with Python 3.11 or newer. The audit reports
+vulnerabilities and warnings such as yanked releases in the job log and job
+summary; findings do not fail the check. People decide on each finding in the
+pull request or an issue, and the repository keeps no waivers. The check fails
+only when the audit did not complete against the current lockfile or ran with
+settings other than cargo-audit's defaults, which could hide advisories. It
+does not require GitHub's Dependabot alerts to be enabled, monitor an
+unchanged branch, or prove that dependencies have no vulnerabilities.
 
 The regular suite exercises transfers above the former in-memory ceiling with
 small, isolated files. To exercise the default maximum through the HTTP byte
@@ -112,19 +111,18 @@ before running it; the check refuses to reuse `.quickstart/`.
 ## GitHub checks and images
 
 [CI](.github/workflows/ci.yml) runs `audit`, `test`, and `verify-image` on pull requests
-and pushes to `main` or version tags (`v*`), using GitHub-hosted runners and public dependencies.
-A release tag must equal `v` followed by the workspace package version.
+and pushes to `main`, using GitHub-hosted runners and public dependencies.
 
 The `audit` job runs on every event, because new advisories appear without code
 changes. The other checks select their actual changed inputs. Rust tests do not build an image;
 Markdown skips Rust and image steps. Runtime or packaging changes select the
 image checks. The TLS and Quickstart scripts select their respective native
-checks. Manual runs and version tags select all checks; unavailable Git history
+checks. Manual runs select all checks; unavailable Git history
 fails selection. Existing check names remain required even when their costly
 steps are skipped. Image work waits for the source checks and the advisory audit.
 The Dockerfile's optional crate mirror is not required by CI.
 
-On a push with image inputs, `verify-image` selects the checks and `publish`
+On a push to `main` with image inputs, `verify-image` selects the checks and `publish`
 builds one candidate after the source checks and the advisory audit complete. It runs the selected
 health, TLS and Quickstart checks against that same candidate before pushing `ghcr.io/chrisbennight/mcp-ssh-rs:sha-<full-commit-sha>`.
 Only that job receives package-write permission. It uses the workflow's
@@ -135,6 +133,11 @@ tag. Successful publications retain an attempt-specific `ssh-publication` artifa
 for downstream image update PRs. There is no moving `latest` tag or automatic
 deployment to a host.
 
+A version tag runs the [release workflow](.github/workflows/release.yml), which
+adds that version to the image `main` already published for the tagged commit. It
+does not build, and it fails if there is no such image. The tag must equal `v`
+followed by the workspace package version.
+
 Verify package access separately before sharing a pull command. Repository
 visibility does not itself publish a package.
 
@@ -144,7 +147,7 @@ GitHub repository settings and installed apps are managed separately from the
 checked-in workflow. Before merging, configure a rule for `main` requiring a
 pull request, up-to-date branches, `audit`, `test`, `verify-image`, and `pr-review/gate`.
 Restrict force pushes and deletion. Do not require `publish` on PRs: it runs
-only after a push to `main` or a version tag. Restrict creation and updates of
+only after a push to `main`. Restrict creation and updates of
 version tags to release maintainers.
 
 AERB supplies the review status. Its configuration remains in

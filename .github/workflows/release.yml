@@ -1,0 +1,39 @@
+name: release
+
+# A version tag names the image that main already published for the tagged commit.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions: {}
+
+jobs:
+  tag:
+    if: github.repository_owner == 'chrisbennight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag
+        run: python3 .ci/release_ref.py
+
+      # Main pushes an image only after its checks pass, so a published image is a tested one.
+      - name: Add the version to the published image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          if ! digest="$(docker buildx imagetools inspect "${image}:sha-${GITHUB_SHA}" --format '{{.Manifest.Digest}}')"; then
+            echo "main has not published this commit; tag the commit of a successful publish run" >&2
+            exit 1
+          fi
+          docker buildx imagetools create --prefer-index=false \
+            --tag "${image}:${GITHUB_REF_NAME}" "${image}@${digest}"
