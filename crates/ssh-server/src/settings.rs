@@ -51,6 +51,7 @@ pub struct Settings {
     pub download_window: ssh_core::files::DownloadWindow,
     pub checksum_bytes: u64,
     pub operator_header: axum::http::HeaderName,
+    pub(crate) s3: Option<Arc<crate::transfer::s3::Storage>>,
     pub file_origin: Option<Url>,
     pub file_root: Option<PathBuf>,
     pub transfers: crate::transfer::TransferSettings,
@@ -131,6 +132,10 @@ impl std::fmt::Debug for Settings {
 }
 
 impl Settings {
+    pub fn s3_enabled(&self) -> bool {
+        self.s3.is_some()
+    }
+
     pub const SESSIONS_PER_PRINCIPAL_VAR: &'static str = "MCP_SSH_SESSIONS_PER_PRINCIPAL";
     pub const DEFAULT_SESSIONS_PER_PRINCIPAL: usize = 32;
     pub const CHECKSUM_BYTES_VAR: &'static str = "MCP_SSH_CHECKSUM_MAX_BYTES";
@@ -495,6 +500,13 @@ impl Settings {
             timeout: std::time::Duration::from_secs(seconds),
             staging: optional(&lookup, Self::STAGING_VAR)?.map_or(defaults.staging, PathBuf::from),
         };
+        let file_origin = optional_url(&lookup, Self::FILE_ORIGIN_VAR, &["http", "https"])?;
+        let s3 = crate::transfer::s3::Storage::configure(&lookup, transfers.timeout)?;
+        if s3.is_some() && file_origin.is_none() {
+            return Err(SettingsError::Missing {
+                var: Self::FILE_ORIGIN_VAR,
+            });
+        }
         let download_window = positive(
             &lookup,
             Self::SFTP_READ_AHEAD_VAR,
@@ -527,7 +539,8 @@ impl Settings {
             operator_header,
             file_root,
             transfers,
-            file_origin: optional_url(&lookup, Self::FILE_ORIGIN_VAR, &["http", "https"])?,
+            file_origin,
+            s3,
             process,
             registry,
             bearers,
@@ -655,7 +668,7 @@ pub fn bounds() -> Bounds {
     }
 }
 
-fn required<F>(lookup: &F, var: &'static str) -> Result<String, SettingsError>
+pub(crate) fn required<F>(lookup: &F, var: &'static str) -> Result<String, SettingsError>
 where
     F: Fn(&'static str) -> Result<String, VarError>,
 {
@@ -717,7 +730,10 @@ where
     Ok(Some(url))
 }
 
-fn optional_base_url<F>(lookup: &F, var: &'static str) -> Result<Option<Url>, SettingsError>
+pub(crate) fn optional_base_url<F>(
+    lookup: &F,
+    var: &'static str,
+) -> Result<Option<Url>, SettingsError>
 where
     F: Fn(&'static str) -> Result<String, VarError>,
 {

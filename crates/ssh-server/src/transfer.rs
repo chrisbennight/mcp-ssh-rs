@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq as _;
 use tokio_util::io::{ReaderStream, StreamReader};
 
+pub mod s3;
+
 pub const AUTHORIZE_UPLOAD: &str = "files/authorizeUpload";
 pub const AUTHORIZE_DOWNLOAD: &str = "files/authorizeDownload";
 const URI_PREFIX: &str = "mcp-file://mcp-ssh/";
@@ -117,6 +119,7 @@ enum Content {
     Ready(Arc<Snapshot>),
 }
 struct Item {
+    published: Arc<tokio::sync::OnceCell<()>>,
     local_file: Option<crate::local_files::OwnedFile>,
     owner: PrincipalId,
     created: u64,
@@ -158,6 +161,7 @@ impl Item {
 
 /// Every reserved item is charged at the full byte ceiling, including in-flight uploads and downloads.
 pub struct Transfers {
+    s3: Option<Arc<s3::Storage>>,
     clock: Arc<dyn Clock>,
     origin: String,
     local: Option<Arc<crate::local_files::LocalFiles>>,
@@ -211,6 +215,7 @@ impl Transfers {
         }
         Ok(Self {
             clock,
+            s3: None,
             origin: url.as_str().trim_end_matches('/').to_owned(),
             local: None,
             items: Arc::new(Mutex::new(HashMap::new())),
@@ -234,6 +239,7 @@ impl Transfers {
         drop(probe);
         Ok(Self {
             clock,
+            s3: None,
             origin: String::new(),
             local: Some(Arc::new(local)),
             items: Arc::new(Mutex::new(HashMap::new())),
@@ -241,6 +247,14 @@ impl Transfers {
             settings,
         })
     }
+    pub(crate) fn with_s3(mut self, s3: Option<Arc<s3::Storage>>) -> Self {
+        self.s3 = s3;
+        self
+    }
+    pub fn s3_enabled(&self) -> bool {
+        self.s3.is_some()
+    }
+
     pub const fn is_local(&self) -> bool {
         self.local.is_some()
     }
@@ -274,7 +288,11 @@ impl Transfers {
         owner: &PrincipalId,
         params: UploadParams,
         upload: bool,
+        s3: bool,
     ) -> Result<String, TransferError> {
+        if s3 && self.s3.is_none() {
+            return Err(TransferError::Unknown);
+        }
         if params
             .size
             .is_some_and(|size| size > self.settings.max_bytes)
@@ -308,6 +326,7 @@ impl Transfers {
         items.insert(
             id.clone(),
             Item {
+                published: Arc::default(),
                 local_file: None,
                 cleaning: false,
                 withdrawn: false,
@@ -320,6 +339,7 @@ impl Transfers {
                 reference: Reference {
                     uri: match &self.local {
                         Some(local) => local.uri(&id).map_err(|_| TransferError::Limit)?,
+                        None if s3 => format!("{}{id}", s3::PREFIX),
                         None => format!("{URI_PREFIX}{id}"),
                     },
                     name: params.name,
@@ -340,7 +360,7 @@ impl Transfers {
         if self.local.is_some() {
             return Err(TransferError::Unknown);
         }
-        let id = self.reserve(owner, params, true).await?;
+        let id = self.reserve(owner, params, true, false).await?;
         let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
         let item = items.get_mut(&id).ok_or(TransferError::Unknown)?;
         let upload = self.issue(item, "PUT");
@@ -357,7 +377,7 @@ impl Transfers {
     ) -> Result<DownloadResult, TransferError> {
         let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
         let item = self.owned(&mut items, owner, uri)?;
-        if !matches!(item.content, Content::Ready(_)) {
+        if !uri.starts_with(URI_PREFIX) || !matches!(item.content, Content::Ready(_)) {
             return Err(TransferError::Unknown);
         }
         let download = self.issue(item, "GET");
@@ -389,9 +409,13 @@ impl Transfers {
         owner: &PrincipalId,
         uri: &str,
     ) -> Result<&'a mut Item, TransferError> {
-        let id = uri.strip_prefix(URI_PREFIX).ok_or(TransferError::Unknown)?;
+        let id = uri
+            .strip_prefix(URI_PREFIX)
+            .or_else(|| uri.strip_prefix(s3::PREFIX))
+            .ok_or(TransferError::Unknown)?;
         let item = items.get_mut(id).ok_or(TransferError::Unknown)?;
-        if item.cleaning
+        if item.reference.uri != uri
+            || item.cleaning
             || item.withdrawn
             || item.owner != *owner
             || self.clock.now().saturating_sub(item.created) >= TTL
@@ -439,6 +463,7 @@ impl Transfers {
         let shared = Arc::clone(&self.items);
         let id = uri
             .strip_prefix(URI_PREFIX)
+            .or_else(|| uri.strip_prefix(s3::PREFIX))
             .ok_or(TransferError::Unknown)?
             .to_owned();
         Ok(input.released_on_success(move || withdraw_delivered(&shared, &id)))
@@ -449,6 +474,15 @@ impl Transfers {
         owner: &PrincipalId,
         name: Option<String>,
     ) -> Result<Arc<dyn DownloadSink>, TransferError> {
+        self.file_destination(owner, name, false).await
+    }
+
+    pub(crate) async fn file_destination(
+        self: &Arc<Self>,
+        owner: &PrincipalId,
+        name: Option<String>,
+        s3: bool,
+    ) -> Result<Arc<dyn DownloadSink>, TransferError> {
         let id = self
             .reserve(
                 owner,
@@ -457,6 +491,7 @@ impl Transfers {
                     ..UploadParams::default()
                 },
                 false,
+                s3,
             )
             .await?;
         Ok(Arc::new(Destination {
@@ -1355,7 +1390,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let store = Transfers::local(Arc::new(TestClock::at(1000)), &root).unwrap();
         let id = store
-            .reserve(&owner("local"), UploadParams::default(), false)
+            .reserve(&owner("local"), UploadParams::default(), false, false)
             .await
             .unwrap();
         let disk = crate::disk::allocate(Arc::clone(&store.staging), None, true)

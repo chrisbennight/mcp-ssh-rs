@@ -46,7 +46,8 @@ result, or explicitly request cancellation of a command or transfer.
 
 **Move files over SFTP.** Upload a file or retrieve a binary artifact using file
 references, streaming through disk storage with a configurable 2 GB default file
-limit. [Set up file transfers](docs/file-transfers.md).
+limit. Clients can also use temporary S3 links for ordinary files.
+[Set up file transfers](docs/file-transfers.md).
 
 **Inspect remote files.** Read metadata, list a bounded directory, or calculate a
 checksum without returning file contents. Uploads can request staged replacement
