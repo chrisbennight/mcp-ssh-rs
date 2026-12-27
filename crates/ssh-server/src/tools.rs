@@ -37,6 +37,7 @@ use ssh_core::session::{Purpose, SessionId};
 use ssh_core::{HostId, RoleId};
 
 use crate::mcp::AuthenticatedPrincipal;
+use crate::transfer::s3;
 
 pub const HOSTS: &str = "ssh_hosts";
 pub const OPEN_SESSION: &str = "ssh_open_session";
@@ -615,6 +616,9 @@ fn schema_for<T: JsonSchema>() -> JsonObject {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DownloadArgs {
+    #[serde(default)]
+    #[schemars(skip)]
+    pub s3: bool,
     pub host: String,
     pub role: String,
     pub access_class: AccessClassArg,
@@ -639,7 +643,7 @@ pub struct FileInfoArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct UploadArgs {
+pub struct UploadArgs<T = String> {
     pub host: String,
     pub role: String,
     pub access_class: AccessClassArg,
@@ -649,12 +653,19 @@ pub struct UploadArgs {
     /// Absolute destination path on the SSH target.
     pub path: String,
     /// File URI uploaded outside model context. Inline content is not accepted.
-    pub source: String,
+    pub source: T,
     /// Explicitly permit replacement of an existing file. Interrupted writes may be partial.
     pub overwrite: bool,
     /// Optional distinct temporary path in the destination directory. Requires overwrite and POSIX rename support. Cancellation may leave this temporary file behind.
     #[serde(default)]
     pub staging_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Source {
+    Native(String),
+    S3(s3::File),
 }
 
 pub fn catalog_with_files(files: Option<&crate::transfer::Transfers>) -> ListToolsResult {
@@ -670,7 +681,26 @@ pub fn catalog_with_files(files: Option<&crate::transfer::Transfers>) -> ListToo
         ));
     }
     if let Some(files) = files {
+        if files.s3_enabled() {
+            let annotations = ToolAnnotations::new()
+                .read_only(false)
+                .destructive(false)
+                .idempotent(false)
+                .open_world(true);
+            catalog.tools.push(tool::<s3::PrepareUpload,s3::PreparedUpload>(
+                "prepare_upload","Reserve an S3 file. PUT the original with the returned headers and pass file to ssh_upload as source.",annotations.clone()));
+            catalog.tools.push(tool::<s3::PrepareDownload,s3::PreparedDownload>(
+                "prepare_download","Publish or renew a GET for an owned ssh_download snapshot requested with s3=true. Verify size and SHA-256.",annotations));
+        }
         for tool in &mut catalog.tools {
+            if files.s3_enabled()
+                && tool.name == "ssh_download"
+                && let Some(props) = Arc::make_mut(&mut tool.input_schema)
+                    .get_mut("properties")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                props.insert("s3".into(),serde_json::json!({"type":"boolean","description":"Return a snapshot for prepare_download."}));
+            }
             if tool.name == "ssh_upload"
                 && let Some(source) = Arc::make_mut(&mut tool.input_schema)
                     .get_mut("properties")
@@ -685,6 +715,13 @@ pub fn catalog_with_files(files: Option<&crate::transfer::Transfers>) -> ListToo
                         ),
                     );
                 } else {
+                    if files.s3_enabled() {
+                        let native = std::mem::take(source);
+                        source.insert(
+                            "anyOf".into(),
+                            serde_json::json!([native, schema_for::<s3::File>()]),
+                        );
+                    }
                     source.insert(
                         "x-mcp-file".to_owned(),
                         serde_json::json!({
@@ -722,6 +759,30 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
     let principal = acting_for.get();
     let arguments = params.arguments.unwrap_or_default();
     match params.name.as_ref() {
+        "prepare_upload" | "prepare_download" if files.is_some_and(|store| store.s3_enabled()) => {
+            let store = files.ok_or_else(|| bad_request("S3 not configured"))?;
+            let value = if params.name == "prepare_upload" {
+                serde_json::to_value(
+                    store
+                        .prepare_upload(principal, parse(arguments)?)
+                        .await
+                        .map_err(bad_request)?,
+                )
+            } else {
+                serde_json::to_value(
+                    store
+                        .prepare_download(principal, parse(arguments)?)
+                        .await
+                        .map_err(bad_request)?,
+                )
+            }
+            .map_err(|_| McpError::internal_error("could not encode transfer", None))?;
+            let mut result = CallToolResult::success(vec![ContentBlock::text(
+                "Transfer details are in structuredContent.",
+            )]);
+            result.structured_content = Some(value);
+            Ok(result)
+        }
         FILE_INFO => {
             let args: FileInfoArgs = parse(arguments)?;
             let session = session_named(&args.session)?;
@@ -765,7 +826,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 McpError::invalid_request("file transfer is not configured", None)
             })?;
             let sink = store
-                .destination(principal, None)
+                .file_destination(principal, None, args.s3)
                 .await
                 .map_err(bad_request)?;
             match bastion
@@ -780,7 +841,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
             }
         }
         "ssh_upload" => {
-            let args: UploadArgs = parse(arguments)?;
+            let args: UploadArgs<Source> = parse(arguments)?;
             let session = session_named(&args.session)?;
             check_session_account(
                 bastion,
@@ -802,10 +863,14 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 .map(ssh_core::files::RemotePath::parse)
                 .transpose()
                 .map_err(bad_request)?;
-            let input = store
-                .input(principal, &args.source)
-                .await
-                .map_err(bad_request)?;
+            let input = match args.source {
+                Source::Native(uri) if uri.starts_with(s3::PREFIX) => {
+                    return Err(bad_request("use the original S3 file reference"));
+                }
+                Source::Native(uri) => store.input(principal, &uri).await,
+                Source::S3(file) => store.s3_input(principal, file).await,
+            }
+            .map_err(bad_request)?;
             match bastion
                 .upload_with_staging_intended(
                     principal,
@@ -1219,6 +1284,18 @@ fn said_no(approver: &ssh_core::approval::Approver) -> String {
     }
 }
 
+pub(crate) fn download_reference(
+    identity: &ssh_core::action::FileIdentity,
+) -> crate::transfer::Reference {
+    crate::transfer::Reference {
+        uri: identity.uri.clone(),
+        size: Some(identity.bytes),
+        name: None,
+        mime_type: None,
+        digest: None,
+    }
+}
+
 fn ran(outcome: &ssh_core::run::Outcome, why: String) -> ExecResult {
     let mut result = reported(
         outcome.run(),
@@ -1229,13 +1306,7 @@ fn ran(outcome: &ssh_core::run::Outcome, why: String) -> ExecResult {
     );
     if let ExecResult::Ran { file, info, .. } = &mut result {
         *info = outcome.info().cloned();
-        *file = outcome.file().map(|identity| crate::transfer::Reference {
-            uri: identity.uri.clone(),
-            size: Some(identity.bytes),
-            name: None,
-            mime_type: None,
-            digest: None,
-        });
+        *file = outcome.file().map(download_reference);
     }
     result
 }
