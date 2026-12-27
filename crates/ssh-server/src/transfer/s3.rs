@@ -265,7 +265,7 @@ impl Transfers {
             );
             self.receive(id, &mut reader)
                 .await
-                .map_err(|_| TransferError::Integrity)?;
+                .map_err(|_| TransferError::Staging)?;
         }
         self.input(owner, &file.uri).await
     }
@@ -291,7 +291,22 @@ impl Transfers {
         };
         let key = storage.key("outputs", id);
         published
-            .get_or_try_init(|| storage.publish(&key, &snapshot))
+            .get_or_try_init(|| async {
+                storage.publish(&key, &snapshot).await?;
+                // Only first publication starts a delivery window. An active
+                // snapshot stays charged even if its original window elapsed.
+                let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
+                let item = items.get_mut(id).ok_or(TransferError::Unknown)?;
+                if item.withdrawn
+                    || item.cleaning
+                    || item.owner != *owner
+                    || !Arc::ptr_eq(&item.published, &published)
+                {
+                    return Err(TransferError::Unknown);
+                }
+                item.created = self.clock.now();
+                Ok::<_, TransferError>(())
+            })
             .await?;
         let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
         self.owned(&mut items, owner, &uri)?;
@@ -327,17 +342,36 @@ mod tests {
     async fn only_ordinary_owned_snapshots_cross_s3() {
         type Objects = Arc<Mutex<HashMap<String, Bytes>>>;
         let objects = Objects::default();
-        let routes=Router::new().route("/{*key}",put(
-            |State(objects):State<Objects>, Path(key):Path<String>, body:Bytes| async move {
-                objects.lock().unwrap().insert(key,body);
-            }
-        ).get(|State(objects):State<Objects>, Path(key):Path<String>| async move {
-            objects.lock().unwrap().get(&key).cloned().ok_or(StatusCode::NOT_FOUND)
-        })).with_state(Arc::clone(&objects));
+        let clock = Arc::new(TestClock::at(0));
+        let publication_clock = clock.clone();
+        let routes = Router::new()
+            .route(
+                "/{*key}",
+                put(
+                    move |State(objects): State<Objects>, Path(key): Path<String>, body: Bytes| {
+                        if key.contains("/outputs/") {
+                            publication_clock.advance(TTL);
+                        }
+                        async move {
+                            objects.lock().unwrap().insert(key, body);
+                        }
+                    },
+                )
+                .get(
+                    |State(objects): State<Objects>, Path(key): Path<String>| async move {
+                        objects
+                            .lock()
+                            .unwrap()
+                            .get(&key)
+                            .cloned()
+                            .ok_or(StatusCode::NOT_FOUND)
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&objects));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let clock = Arc::new(TestClock::at(0));
         let store = Transfers::new(clock.clone(), "https://ssh.example").unwrap();
         let catalog = |store: &Transfers| crate::tools::catalog_with_files(Some(store)).tools;
         assert!(
@@ -359,6 +393,14 @@ mod tests {
         for name in ["prepare_upload", "prepare_download"] {
             assert!(tools.iter().any(|tool| tool.name == name));
         }
+        let native = tools.iter().find(|tool| tool.name == "ssh_upload").unwrap();
+        let schema = serde_json::to_value(&native.input_schema).unwrap();
+        assert_eq!(
+            schema
+                .pointer("/properties/source/x-mcp-file/maxSize")
+                .unwrap(),
+            store.max_bytes()
+        );
         let owner = PrincipalId::parse("caller").unwrap();
         let other = PrincipalId::parse("other").unwrap();
         let bytes = vec![42u8; crate::disk::CHUNK.saturating_add(1)];
@@ -483,8 +525,8 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.bytes().await.unwrap(), bytes);
+            clock.advance(TTL / 2);
         }
-        clock.advance(TTL);
         assert!(
             store
                 .prepare_download(&owner, request(published.uri))

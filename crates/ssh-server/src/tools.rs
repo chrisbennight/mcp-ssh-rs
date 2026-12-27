@@ -715,13 +715,6 @@ pub fn catalog_with_files(files: Option<&crate::transfer::Transfers>) -> ListToo
                         ),
                     );
                 } else {
-                    source.insert(
-                        "x-mcp-file".to_owned(),
-                        serde_json::json!({
-                            "transferModes": ["upload"],
-                            "maxSize": files.max_bytes(),
-                        }),
-                    );
                     if files.s3_enabled() {
                         let native = std::mem::take(source);
                         source.insert(
@@ -729,6 +722,13 @@ pub fn catalog_with_files(files: Option<&crate::transfer::Transfers>) -> ListToo
                             serde_json::json!([native, schema_for::<s3::File>()]),
                         );
                     }
+                    source.insert(
+                        "x-mcp-file".to_owned(),
+                        serde_json::json!({
+                            "transferModes": ["upload"],
+                            "maxSize": files.max_bytes(),
+                        }),
+                    );
                 }
             }
         }

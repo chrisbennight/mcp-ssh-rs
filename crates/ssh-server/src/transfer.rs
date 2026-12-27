@@ -182,6 +182,8 @@ pub enum TransferError {
     Limit,
     #[error("file size or SHA-256 digest does not match the declared content")]
     Integrity,
+    #[error("could not stage the file or verify its size and SHA-256 digest")]
+    Staging,
     #[error(
         "file transfer origin must be an HTTP(S) origin without credentials, path, query, or fragment"
     )]

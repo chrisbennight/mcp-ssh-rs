@@ -85,6 +85,8 @@ For downloads, specify `s3: true` on `ssh_download`. Pass its completed
 `download` grant to GET the bytes and verify them against `file.size` and
 `file.sha256`. Repeat `prepare_download` for that snapshot within the
 five-minute reference window, including after a failed publication.
+An in-progress publication can finish after that window. Its first success
+starts a fresh five-minute delivery window. Renewals do not extend it.
 Reissuing the remote read could retrieve different content.
 
 Grants appear in `structuredContent` and include `method`, `url`, `headers`
