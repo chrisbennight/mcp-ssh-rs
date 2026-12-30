@@ -512,6 +512,7 @@ impl AuthentikVerifier {
         }
         let key_id = header.kid.ok_or(IdentityError::Unverifiable)?;
         let jwk = self.keys.key(&key_id).await?;
+        check_key_purpose(&jwk, KeyAlgorithm::RS256)?;
         let key = DecodingKey::from_jwk(&jwk).map_err(|_| IdentityError::Unverifiable)?;
 
         let mut validation = Validation::new(Algorithm::RS256);
@@ -530,7 +531,22 @@ impl AuthentikVerifier {
 }
 
 fn check_jwk(jwk: &Jwk) -> Result<(), IdentityError> {
-    if jwk.common.key_algorithm != Some(KeyAlgorithm::EdDSA) {
+    check_key_purpose(jwk, KeyAlgorithm::EdDSA)?;
+    // The curve is checked as well as the algorithm: a set that advertises
+    // EdDSA over some other curve is not a key this service can verify, and
+    // accepting it would depend on the JWT library refusing it later.
+    if !matches!(
+        &jwk.algorithm,
+        AlgorithmParameters::OctetKeyPair(parameters)
+            if parameters.curve == EllipticCurve::Ed25519
+    ) {
+        return Err(IdentityError::Unverifiable);
+    }
+    Ok(())
+}
+
+fn check_key_purpose(jwk: &Jwk, algorithm: KeyAlgorithm) -> Result<(), IdentityError> {
+    if jwk.common.key_algorithm != Some(algorithm) {
         return Err(IdentityError::Unverifiable);
     }
     // A key the gateway published for encryption is not a key it signs with,
@@ -543,16 +559,6 @@ fn check_jwk(jwk: &Jwk) -> Result<(), IdentityError> {
         .as_ref()
         .is_some_and(|declared| *declared != PublicKeyUse::Signature)
     {
-        return Err(IdentityError::Unverifiable);
-    }
-    // The curve is checked as well as the algorithm: a set that advertises
-    // EdDSA over some other curve is not a key this service can verify, and
-    // accepting it would depend on the JWT library refusing it later.
-    if !matches!(
-        &jwk.algorithm,
-        AlgorithmParameters::OctetKeyPair(parameters)
-            if parameters.curve == EllipticCurve::Ed25519
-    ) {
         return Err(IdentityError::Unverifiable);
     }
     // `key_ops` says the same thing as `use`, more precisely, and an entry may
@@ -1452,30 +1458,34 @@ mod tests {
             .unwrap()
             .to_pkcs1_der()
             .unwrap();
-        let jwks = serde_json::json!({
-            "keys": [{
-                "kty": "RSA",
-                "use": "sig",
-                "alg": "RS256",
-                "kid": "authentik-1",
-                "n": URL_SAFE_NO_PAD.encode(keypair.public().n().as_positive_bytes().unwrap()),
-                "e": "AQAB",
-            }]
-        });
+        let jwks = |declared_use| {
+            serde_json::json!({
+                "keys": [{
+                    "kty": "RSA",
+                    "use": declared_use,
+                    "alg": "RS256",
+                    "kid": "authentik-1",
+                    "n": URL_SAFE_NO_PAD.encode(keypair.public().n().as_positive_bytes().unwrap()),
+                    "e": "AQAB",
+                }]
+            })
+            .to_string()
+        };
         let issuer = "https://auth.example/application/o/ssh/";
+        let verifier = |jwks_url| {
+            AuthentikVerifier::new(AuthentikSettings {
+                keys: IdentitySettings {
+                    jwks_url,
+                    issuer: issuer.to_owned(),
+                },
+                audience: "ssh".to_owned(),
+                actor: "gateway".to_owned(),
+            })
+            .unwrap()
+        };
         let ingress = ingress_over(serve_keys(jwks_body(KEY_ID)).await)
             .await
-            .with_authentik(
-                AuthentikVerifier::new(AuthentikSettings {
-                    keys: IdentitySettings {
-                        jwks_url: serve_keys(jwks.to_string()).await,
-                        issuer: issuer.to_owned(),
-                    },
-                    audience: "ssh".to_owned(),
-                    actor: "gateway".to_owned(),
-                })
-                .unwrap(),
-            );
+            .with_authentik(verifier(serve_keys(jwks("sig")).await));
         let now = now();
         let bearer_for = |iss: &str, aud: &str, act: serde_json::Value, exp: u64| {
             let mut header = Header::new(Algorithm::RS256);
@@ -1508,6 +1518,15 @@ mod tests {
         };
         let (unsigned, _) = signed(now + 60);
         let (_, signature) = signed(now + 61);
+
+        let token_only = format!("{unsigned}.{}", signed(now + 60).1);
+        assert_eq!(
+            verifier(serve_keys(jwks("enc")).await)
+                .verify(token_only.trim_start_matches("Bearer "))
+                .await,
+            Err(IdentityError::Unverifiable),
+            "a key published for encryption"
+        );
         for (what, headers) in [
             (
                 "another issuer",
