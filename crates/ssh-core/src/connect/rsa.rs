@@ -77,7 +77,7 @@ impl RsaSigner {
     pub(super) fn new(key: &RsaKeypair, public: PublicKey) -> Result<Self, SignError> {
         // RustCrypto is used only to convert the operator's key format, before
         // connecting. Private signing operations are performed by AWS-LC.
-        let imported = ::rsa::RsaPrivateKey::try_from(key).map_err(|_| SignError::InvalidKey)?;
+        let imported = ::rsa::PrivateKey::try_from(key).map_err(|_| SignError::InvalidKey)?;
         let der = imported.to_pkcs1_der().map_err(|_| SignError::InvalidKey)?;
         let key =
             signature::RsaKeyPair::from_der(der.as_bytes()).map_err(|_| SignError::InvalidKey)?;

@@ -308,7 +308,8 @@ pub async fn serve(
                     origin.as_str(),
                     settings.transfers.clone(),
                 )
-                .context("configuring file transfer")?,
+                .context("configuring file transfer")?
+                .with_s3(settings.s3.clone()),
             ))
         })
         .transpose()?;
@@ -612,7 +613,7 @@ mod tests {
 
     /// Stands in for the secret store. Assembly is what is under test here, so
     /// what matters is that a credential source is wired in at all.
-    struct NoCredentials;
+    pub(crate) struct NoCredentials;
 
     impl ssh_core::connect::CredentialSource for NoCredentials {
         async fn fetch(

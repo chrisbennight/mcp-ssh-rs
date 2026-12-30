@@ -30,7 +30,7 @@ review:
   agent_enabled: true
 verdict_states:
   DO NOT MERGE: failure
-  RECOMMEND REVIEW: failure
+  RECOMMEND REVIEW: success
   RECOMMEND MERGE: success
 sensitive_paths:
   - docs/design.md

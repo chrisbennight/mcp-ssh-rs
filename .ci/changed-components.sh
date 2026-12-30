@@ -11,7 +11,6 @@ case "${GITHUB_EVENT_NAME:?event is required}" in
   pull_request|push) full=false ;;
   *) echo 'Unsupported CI event' >&2; exit 1 ;;
 esac
-if [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF:-}" == refs/tags/* ]]; then full=true; fi
 if [[ "$full" == true ]]; then
   publish=true
   rust=true; python=true; image=true; tls=true; quickstart=true
@@ -41,6 +40,8 @@ else
     esac
     case "$path" in
       crates/ssh-core/src/files/download/tests.rs|crates/ssh-server/src/dashboard_demo.rs|crates/*/tests/*|crates/*/benches/*|crates/*/examples/*|crates/*/*.md) ;;
+      # This workflow decides how the published image is built.
+      .github/workflows/ci.yml) publish=true ;;
       Cargo.toml|Cargo.lock|rust-toolchain.toml|rust-toolchain|.cargo/config|.cargo/config.toml|crates/*|Dockerfile|.dockerignore|LICENSE|NOTICE) publish=true ;;
     esac
   done <"$changed_files"

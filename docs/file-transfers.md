@@ -1,7 +1,7 @@
 # File transfers and command output
 
 `ssh_download` reads a binary file from the SSH target and returns a file
-reference. `ssh_upload` accepts a file URI and writes its bytes to the target
+reference. `ssh_upload` accepts a file reference and writes its bytes to the target
 through SFTP. Neither tool accepts or returns inline file contents or base64.
 The target must support SFTP as well as SSH.
 
@@ -53,6 +53,47 @@ apply its shorter retention policy.
 Stdio control can also use this HTTP byte channel: configuring the origin opens
 the service's HTTP listener for byte routes. This supports an upstream whose MCP
 control transport is stdio but whose gateway transfers bytes over HTTP(S).
+
+## Temporary S3 links
+
+Clients without storage credentials can opt in to S3 for individual file
+transfers. Set `MCP_SSH_FILE_ORIGIN` as above to keep native files available.
+To enable the additional tools, set these server environment variables.
+
+- `MCP_SSH_S3_ENDPOINT` is the HTTPS origin of a path-style S3 service.
+  HTTP is accepted only for loopback IPs. An optional
+  `MCP_SSH_S3_SIGNING_ENDPOINT` selects a client-reachable origin for the
+  same store.
+- Set `MCP_SSH_S3_REGION`, `MCP_SSH_S3_BUCKET` and `MCP_SSH_S3_PREFIX`.
+  Use a private prefix dedicated to the service and configure object expiry.
+  The storage provider must support single PUTs at the configured file limit.
+- Supply `MCP_SSH_S3_ACCESS_KEY_ID` and `MCP_SSH_S3_SECRET_ACCESS_KEY` from
+  the deployment's secret store. Limit read and write access to that prefix.
+
+Call `prepare_upload` with `name`, `size` in bytes, lowercase hexadecimal
+`sha256` and optionally `mimeType`. Send the raw bytes to `upload.url` with
+the returned method and headers. Pass the returned `file` object as
+`ssh_upload.source`. If approval is pending, keep the same reference. The
+server stages and verifies the original before review. Later changes to the
+object cannot change the staged bytes. If staging failed, start with a fresh
+reservation. If a remote write is uncertain, check the run and inspect the
+target with [file metadata and checksum tools](#metadata-listings-and-checksums)
+before deciding whether another write is needed.
+
+For downloads, specify `s3: true` on `ssh_download`. Pass its completed
+`file` object to `prepare_download` as `{"file": ...}`. Use the resulting
+`download` grant to GET the bytes and verify them against `file.size` and
+`file.sha256`. Repeat `prepare_download` for that snapshot within the
+five-minute reference window, including after a failed publication.
+An in-progress publication can finish after that window. Its first success
+starts a fresh five-minute delivery window. Renewals do not extend it.
+Reissuing the remote read could retrieve different content.
+
+Grants appear in `structuredContent` and include `method`, `url`, `headers`
+and `expires_in_seconds`. They are reusable for two minutes. Keep them out
+of logs. Object retention is independent of grant and reference expiry.
+S3 downloads occupy a staging slot until reference expiry. Command output
+and native files cannot be exported through `prepare_download`.
 
 ## Local stdio references
 
@@ -159,7 +200,7 @@ times out, waits for approval, or is refused stays usable
 until its window ends, so an investigated retry does not need the bytes sent
 again. A released reference cannot be used again or downloaded; supply the file
 again to place it on another target. Download and retained-output references
-are not released by serving as an upload source. Instead, each is released once
+are not released by serving as an upload source. Instead, each native network reference is released once
 an HTTP fetch has sent all of its bytes, so a gateway that copies a result's
 file frees the slot for the next download. A fetch that fails or disconnects
 early keeps the reference, so a new descriptor can retry it. Bytes a client

@@ -152,9 +152,13 @@ containment guarantee. The account's actual permissions bound what can be read.
 Bulk output, files, and secret placement use authorized file references.
 Small valid UTF-8 command output may be inline; larger, binary, or recognized
 sensitive output requires a configured byte channel. No large-text or base64
-fallback exists. The HTTP adapter uses upload/download authorization methods,
+fallback exists. The native HTTP adapter uses upload/download authorization methods,
 `FileValue` metadata, and separate one-use byte credentials. Stdio can instead
 resolve local file URIs within a launch-configured shared directory.
+An optional S3 adapter provides temporary links for explicit file transfers.
+Only the owner can request a link. Command output stays on the original
+channel. The object store sees the transferred bytes and is part of the
+deployment trust boundary.
 
 Transfers share session ownership, configured account review, pre-effect audit,
 and run tracking with commands. Typed operation identity separates command and
@@ -166,8 +170,10 @@ own filesystem. Interrupted remote writes may be partial and are not replayed.
 
 Storage is a transfer buffer, not an archive. It reserves bounded capacity
 before transfers, validates complete uploads before use, releases an upload
-reference once its upload succeeds and a download or output reference once
-its bytes have been sent in full, and expires the rest. Exact file size and digest metadata are
+reference once its upload succeeds and a native HTTP download or output
+reference once its bytes have been sent in full, and expires the rest.
+The server cannot observe client GET completion at the object store, so
+S3 downloads remain renewable until the snapshot expires. Exact file size and digest metadata are
 ordinary protected metadata, not credential values. Local outputs publish after
 complete writes and clean up generated files. See [file transfers](file-transfers.md)
 for the operational contract and retention limits.
