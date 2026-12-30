@@ -1,4 +1,4 @@
-FROM rust:1.98.1-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730 AS build
+FROM rust:1.101.0-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de AS build
 WORKDIR /src
 
 # Optional operator-supplied Cargo mirror. Without it, builds use crates.io.
