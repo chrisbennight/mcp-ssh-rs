@@ -1501,6 +1501,13 @@ mod tests {
         assert_eq!(answer.body, "person");
 
         let nested = serde_json::json!({ "sub": "harness", "act": { "sub": "gateway" } });
+        let signed = |exp| {
+            let (_, bearer) = bearer_for(issuer, "ssh", gateway.clone(), exp).remove(0);
+            let (unsigned, signature) = bearer.rsplit_once('.').unwrap();
+            (unsigned.to_owned(), signature.to_owned())
+        };
+        let (unsigned, _) = signed(now + 60);
+        let (_, signature) = signed(now + 61);
         for (what, headers) in [
             (
                 "another issuer",
@@ -1512,7 +1519,7 @@ mod tests {
             ),
             (
                 "an expired token",
-                bearer_for(issuer, "ssh", gateway, now - 60),
+                bearer_for(issuer, "ssh", gateway.clone(), now - 60),
             ),
             (
                 "another outermost actor",
@@ -1523,11 +1530,8 @@ mod tests {
                 bearer_for(issuer, "ssh", serde_json::Value::Null, now + 60),
             ),
             (
-                "a token signed by the other gateway's key",
-                vec![(
-                    "authorization",
-                    format!("Bearer {}", token("person", issuer, "ssh", now, now + 60)),
-                )],
+                "claims another token's signature covers",
+                vec![("authorization", format!("{unsigned}.{signature}"))],
             ),
             ("no token", vec![]),
         ] {
