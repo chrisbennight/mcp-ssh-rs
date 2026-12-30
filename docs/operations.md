@@ -83,6 +83,19 @@ Optional `MCP_SSH_GATEWAY_BEARER_PREVIOUS` and
 standalone settings cannot be mixed. A failed gateway never enables standalone
 authentication.
 
+Gateway mode can also accept an Authentik access token as the MCP bearer, with
+no `x-mcp-identity` header. Set all four of these, or none:
+
+| Setting | The RS256 token must have |
+| --- | --- |
+| `MCP_SSH_AUTHENTIK_ISSUER` | exactly this `iss` |
+| `MCP_SSH_AUTHENTIK_JWKS_URL` | a signature from a key in this key set |
+| `MCP_SSH_AUTHENTIK_AUDIENCE` | this value in `aud` |
+| `MCP_SSH_AUTHENTIK_ACTOR` | this outermost `act.sub`, the gateway that exchanged the token |
+
+The token's `sub` is the caller. Sessions belong to that name, so it must match
+the name the signed gateway identity uses if both are in use.
+
 The authenticated MCP control route accepts request bodies up to 256 KiB,
 allows ten seconds to read a body, and admits at most 64 requests concurrently.
 At most 32 of those requests may be `ssh_poll` calls, leaving capacity for other

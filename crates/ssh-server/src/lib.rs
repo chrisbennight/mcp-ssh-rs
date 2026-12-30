@@ -235,8 +235,15 @@ pub async fn serve(
             let bearers = settings
                 .bearers
                 .context("HTTP authentication requires a bearer")?;
+            let mut ingress = Ingress::new(Arc::new(bearers), verifier);
+            if let Some(authentik) = settings.authentik {
+                ingress = ingress.with_authentik(
+                    crate::ingress::AuthentikVerifier::new(authentik)
+                        .context("configuring Authentik tokens")?,
+                );
+            }
             (
-                Some(Ingress::new(Arc::new(bearers), verifier)),
+                Some(ingress),
                 settings.proxy_bearers.map(|b| {
                     Proxy::new(Arc::new(b)).with_operator_header(settings.operator_header.clone())
                 }),

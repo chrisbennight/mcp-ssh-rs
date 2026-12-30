@@ -17,6 +17,10 @@
 //! The two are deliberately not the same check. A leaked bearer alone lets an
 //! attacker reach the service; it does not let them name a principal, because
 //! they cannot sign for one.
+//!
+//! When configured, gateway mode also accepts an Authentik access token as the
+//! bearer. It proves both facts at once: Authentik signed it for this service,
+//! and it names the caller and the gateway acting for them.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -463,8 +467,86 @@ struct Claims {
     exp: u64,
 }
 
+/// Which Authentik access tokens are accepted.
+#[derive(Clone, Debug)]
+pub struct AuthentikSettings {
+    pub keys: IdentitySettings,
+    /// What `aud` must contain.
+    pub audience: String,
+    /// The gateway that exchanged the caller's token, as the outermost `act.sub`.
+    pub actor: String,
+}
+
+/// Verifies Authentik access tokens, with a key cache separate from the gateway's.
+pub struct AuthentikVerifier {
+    keys: IdentityVerifier,
+    audience: String,
+    actor: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthentikClaims {
+    sub: String,
+    act: Actor,
+}
+
+#[derive(Debug, Deserialize)]
+struct Actor {
+    sub: String,
+}
+
+impl AuthentikVerifier {
+    pub fn new(settings: AuthentikSettings) -> Result<Self, IngressError> {
+        Ok(Self {
+            keys: IdentityVerifier::new(settings.keys)?,
+            audience: settings.audience,
+            actor: settings.actor,
+        })
+    }
+
+    /// Reads a token and returns the principal it names.
+    pub async fn verify(&self, token: &str) -> Result<PrincipalId, IdentityError> {
+        let header = decode_header(token).map_err(|_| IdentityError::Unverifiable)?;
+        if header.alg != Algorithm::RS256 {
+            return Err(IdentityError::Unverifiable);
+        }
+        let key_id = header.kid.ok_or(IdentityError::Unverifiable)?;
+        let jwk = self.keys.key(&key_id).await?;
+        check_key_purpose(&jwk, KeyAlgorithm::RS256)?;
+        let key = DecodingKey::from_jwk(&jwk).map_err(|_| IdentityError::Unverifiable)?;
+
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&[self.keys.settings.issuer.as_str()]);
+        validation.set_audience(&[self.audience.as_str()]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.leeway = CLOCK_SKEW;
+        let claims = decode::<AuthentikClaims>(token, &key, &validation)
+            .map_err(|_| IdentityError::Unverifiable)?
+            .claims;
+        if claims.act.sub != self.actor {
+            return Err(IdentityError::Unverifiable);
+        }
+        PrincipalId::parse(&claims.sub).map_err(|_| IdentityError::Unverifiable)
+    }
+}
+
 fn check_jwk(jwk: &Jwk) -> Result<(), IdentityError> {
-    if jwk.common.key_algorithm != Some(KeyAlgorithm::EdDSA) {
+    check_key_purpose(jwk, KeyAlgorithm::EdDSA)?;
+    // The curve is checked as well as the algorithm: a set that advertises
+    // EdDSA over some other curve is not a key this service can verify, and
+    // accepting it would depend on the JWT library refusing it later.
+    if !matches!(
+        &jwk.algorithm,
+        AlgorithmParameters::OctetKeyPair(parameters)
+            if parameters.curve == EllipticCurve::Ed25519
+    ) {
+        return Err(IdentityError::Unverifiable);
+    }
+    Ok(())
+}
+
+fn check_key_purpose(jwk: &Jwk, algorithm: KeyAlgorithm) -> Result<(), IdentityError> {
+    if jwk.common.key_algorithm != Some(algorithm) {
         return Err(IdentityError::Unverifiable);
     }
     // A key the gateway published for encryption is not a key it signs with,
@@ -477,16 +559,6 @@ fn check_jwk(jwk: &Jwk) -> Result<(), IdentityError> {
         .as_ref()
         .is_some_and(|declared| *declared != PublicKeyUse::Signature)
     {
-        return Err(IdentityError::Unverifiable);
-    }
-    // The curve is checked as well as the algorithm: a set that advertises
-    // EdDSA over some other curve is not a key this service can verify, and
-    // accepting it would depend on the JWT library refusing it later.
-    if !matches!(
-        &jwk.algorithm,
-        AlgorithmParameters::OctetKeyPair(parameters)
-            if parameters.curve == EllipticCurve::Ed25519
-    ) {
         return Err(IdentityError::Unverifiable);
     }
     // `key_ops` says the same thing as `use`, more precisely, and an entry may
@@ -537,9 +609,9 @@ pub enum IngressError {
 pub enum IdentityError {
     #[error("the identity assertion did not verify")]
     Unverifiable,
-    #[error("the identity assertion names a key the gateway does not publish")]
+    #[error("the identity assertion names a key its issuer does not publish")]
     UnknownKey,
-    #[error("the gateway's keys could not be read")]
+    #[error("the issuer's keys could not be read")]
     KeysUnavailable,
 }
 
@@ -548,6 +620,7 @@ pub enum IdentityError {
 pub struct Ingress {
     bearers: Arc<SharedBearer>,
     identity: IdentitySource,
+    authentik: Option<Arc<AuthentikVerifier>>,
 }
 
 #[derive(Clone)]
@@ -562,7 +635,15 @@ impl Ingress {
         Self {
             bearers,
             identity: IdentitySource::Gateway(verifier),
+            authentik: None,
         }
+    }
+
+    /// Also accepts Authentik access tokens as the bearer.
+    #[must_use]
+    pub fn with_authentik(mut self, verifier: AuthentikVerifier) -> Self {
+        self.authentik = Some(Arc::new(verifier));
+        self
     }
 
     #[must_use]
@@ -570,6 +651,7 @@ impl Ingress {
         Self {
             bearers,
             identity: IdentitySource::Standalone(principal),
+            authentik: None,
         }
     }
 }
@@ -601,8 +683,21 @@ pub async fn require_mcp(
         return unauthorized();
     };
     if !ingress.bearers.accepts(presented.as_bytes()) {
-        tracing::warn!("refused a request presenting a bearer that is not configured");
-        return unauthorized();
+        let Some(authentik) = &ingress.authentik else {
+            tracing::warn!("refused a request presenting a bearer that is not configured");
+            return unauthorized();
+        };
+        let principal = match authentik.verify(presented).await {
+            Ok(principal) => principal,
+            Err(why) => {
+                tracing::warn!(%why, "refused a request whose bearer is neither configured nor a valid Authentik token");
+                return unauthorized();
+            }
+        };
+        request
+            .extensions_mut()
+            .insert(AuthenticatedPrincipal::new(principal));
+        return next.run(request).await;
     }
     let principal = match &ingress.identity {
         IdentitySource::Standalone(principal) => {
@@ -1346,6 +1441,138 @@ mod tests {
             IdentityVerifier::new(settings("http://mcp-gateway:8080/.well-known/jwks.json"))
                 .is_ok()
         );
+    }
+
+    /// An Authentik token is served as its subject, one that is not for this
+    /// service or not from the gateway is refused, and the shared bearer with a
+    /// signed assertion works beside it.
+    #[tokio::test]
+    async fn an_authentik_token_names_the_caller_beside_the_gateway_path() {
+        use ::rsa::pkcs1::EncodeRsaPrivateKey as _;
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let keypair =
+            russh::keys::ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
+        let private = ::rsa::PrivateKey::try_from(&keypair)
+            .unwrap()
+            .to_pkcs1_der()
+            .unwrap();
+        let jwks = |declared_use| {
+            serde_json::json!({
+                "keys": [{
+                    "kty": "RSA",
+                    "use": declared_use,
+                    "alg": "RS256",
+                    "kid": "authentik-1",
+                    "n": URL_SAFE_NO_PAD.encode(keypair.public().n().as_positive_bytes().unwrap()),
+                    "e": "AQAB",
+                }]
+            })
+            .to_string()
+        };
+        let issuer = "https://auth.example/application/o/ssh/";
+        let verifier = |jwks_url| {
+            AuthentikVerifier::new(AuthentikSettings {
+                keys: IdentitySettings {
+                    jwks_url,
+                    issuer: issuer.to_owned(),
+                },
+                audience: "ssh".to_owned(),
+                actor: "gateway".to_owned(),
+            })
+            .unwrap()
+        };
+        let ingress = ingress_over(serve_keys(jwks_body(KEY_ID)).await)
+            .await
+            .with_authentik(verifier(serve_keys(jwks("sig")).await));
+        let now = now();
+        let bearer_for = |iss: &str, aud: &str, act: serde_json::Value, exp: u64| {
+            let mut header = Header::new(Algorithm::RS256);
+            header.kid = Some("authentik-1".to_owned());
+            let token = jsonwebtoken::encode(
+                &header,
+                &serde_json::json!({
+                    "iss": iss, "sub": "person", "aud": ["other", aud], "exp": exp, "act": act,
+                }),
+                &EncodingKey::from_rsa_der(private.as_bytes()),
+            )
+            .unwrap();
+            vec![("authorization", format!("Bearer {token}"))]
+        };
+        let gateway = serde_json::json!({ "sub": "gateway", "act": { "sub": "harness" } });
+
+        let answer = call(
+            &ingress,
+            bearer_for(issuer, "ssh", gateway.clone(), now + 60),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(answer.body, "person");
+
+        let nested = serde_json::json!({ "sub": "harness", "act": { "sub": "gateway" } });
+        let signed = |exp| {
+            let (_, bearer) = bearer_for(issuer, "ssh", gateway.clone(), exp).remove(0);
+            let (unsigned, signature) = bearer.rsplit_once('.').unwrap();
+            (unsigned.to_owned(), signature.to_owned())
+        };
+        let (unsigned, _) = signed(now + 60);
+        let (_, signature) = signed(now + 61);
+
+        let token_only = format!("{unsigned}.{}", signed(now + 60).1);
+        assert_eq!(
+            verifier(serve_keys(jwks("enc")).await)
+                .verify(token_only.trim_start_matches("Bearer "))
+                .await,
+            Err(IdentityError::Unverifiable),
+            "a key published for encryption"
+        );
+        for (what, headers) in [
+            (
+                "another issuer",
+                bearer_for("https://auth.example/", "ssh", gateway.clone(), now + 60),
+            ),
+            (
+                "another audience",
+                bearer_for(issuer, "elsewhere", gateway.clone(), now + 60),
+            ),
+            (
+                "an expired token",
+                bearer_for(issuer, "ssh", gateway.clone(), now - 60),
+            ),
+            (
+                "another outermost actor",
+                bearer_for(issuer, "ssh", nested, now + 60),
+            ),
+            (
+                "no actor",
+                bearer_for(issuer, "ssh", serde_json::Value::Null, now + 60),
+            ),
+            (
+                "claims another token's signature covers",
+                vec![("authorization", format!("{unsigned}.{signature}"))],
+            ),
+            ("no token", vec![]),
+        ] {
+            assert_eq!(
+                call(&ingress, headers).await.status,
+                StatusCode::UNAUTHORIZED,
+                "admitted {what}"
+            );
+        }
+
+        let answer = call(
+            &ingress,
+            vec![
+                ("authorization", format!("Bearer {BEARER}")),
+                (
+                    IDENTITY_HEADER,
+                    token("agent-clawde", ISSUER, AUDIENCE, now, now + 60),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(answer.body, "agent-clawde");
     }
 
     /// The bearer is a credential, and the most likely way one escapes is a

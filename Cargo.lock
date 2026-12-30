@@ -2938,6 +2938,7 @@ dependencies = [
  "rand",
  "reqwest",
  "rmcp",
+ "rsa",
  "russh",
  "rusty-s3",
  "schemars",
