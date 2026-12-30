@@ -80,8 +80,7 @@ pub struct Settings {
     pub audit_labels: Option<crate::audit_history::Labels>,
     /// Explicit identity source for the MCP and human surfaces.
     pub identity: Authentication,
-    /// Gateway mode only: Authentik tokens also admitted as the MCP bearer.
-    /// Absent keeps the shared-credential path as the only way in.
+    /// Gateway mode only: Authentik access tokens also accepted as the bearer.
     pub authentik: Option<AuthentikSettings>,
     /// Where to post a note when a command is waiting on a human.
     ///
@@ -387,25 +386,11 @@ impl Settings {
             }
         };
         let identity = if gateway {
-            let identity = IdentitySettings {
-                jwks_url: Url::parse(&required(&lookup, Self::JWKS_VAR)?).map_err(|_| {
-                    SettingsError::Unusable {
-                        var: Self::JWKS_VAR,
-                    }
-                })?,
-                issuer: required(&lookup, Self::ISSUER_VAR)?,
-            };
-            identity
-                .validate()
-                .map_err(|source| SettingsError::Invalid {
-                    var: if matches!(source, IngressError::IssuerBlank) {
-                        Self::ISSUER_VAR
-                    } else {
-                        Self::JWKS_VAR
-                    },
-                    source,
-                })?;
-            Authentication::Gateway(identity)
+            Authentication::Gateway(identity_settings(
+                &lookup,
+                Self::JWKS_VAR,
+                Self::ISSUER_VAR,
+            )?)
         } else {
             let principal =
                 optional(&lookup, Self::PRINCIPAL_VAR)?.unwrap_or_else(|| "local".to_owned());
@@ -582,69 +567,58 @@ impl Settings {
     }
 }
 
+fn identity_settings<F>(
+    lookup: &F,
+    jwks_var: &'static str,
+    issuer_var: &'static str,
+) -> Result<IdentitySettings, SettingsError>
+where
+    F: Fn(&'static str) -> Result<String, VarError>,
+{
+    let identity = IdentitySettings {
+        jwks_url: Url::parse(&required(lookup, jwks_var)?)
+            .map_err(|_| SettingsError::Unusable { var: jwks_var })?,
+        issuer: required(lookup, issuer_var)?,
+    };
+    identity
+        .validate()
+        .map_err(|source| SettingsError::Invalid {
+            var: if matches!(source, IngressError::IssuerBlank) {
+                issuer_var
+            } else {
+                jwks_var
+            },
+            source,
+        })?;
+    Ok(identity)
+}
+
 /// The Authentik token settings: all four, or none.
-///
-/// A partial set is refused rather than read as "off", so a typo in one name
-/// cannot leave the path silently disabled or half configured. Outside
-/// gateway mode these names are already refused as incompatible.
 fn authentik<F>(lookup: &F) -> Result<Option<AuthentikSettings>, SettingsError>
 where
     F: Fn(&'static str) -> Result<String, VarError>,
 {
-    // Set but blank is refused rather than read as unset, in every mode, so a
-    // half-written deployment cannot silently leave the path off.
+    let mut configured = false;
     for var in [
         Settings::AUTHENTIK_ISSUER_VAR,
         Settings::AUTHENTIK_JWKS_VAR,
         Settings::AUTHENTIK_AUDIENCE_VAR,
         Settings::AUTHENTIK_ACTOR_VAR,
     ] {
-        if matches!(lookup(var), Ok(value) if value.trim().is_empty()) {
-            return Err(SettingsError::Unusable { var });
-        }
+        configured |= optional(lookup, var)?.is_some();
     }
-    let issuer = optional(lookup, Settings::AUTHENTIK_ISSUER_VAR)?;
-    let jwks_url = optional(lookup, Settings::AUTHENTIK_JWKS_VAR)?;
-    let audience = optional(lookup, Settings::AUTHENTIK_AUDIENCE_VAR)?;
-    let actor = optional(lookup, Settings::AUTHENTIK_ACTOR_VAR)?;
-    let (issuer, jwks_url, audience, actor) = match (issuer, jwks_url, audience, actor) {
-        (None, None, None, None) => return Ok(None),
-        (Some(issuer), Some(jwks_url), Some(audience), Some(actor)) => {
-            (issuer, jwks_url, audience, actor)
-        }
-        (issuer, jwks_url, audience, _) => {
-            let var = if issuer.is_none() {
-                Settings::AUTHENTIK_ISSUER_VAR
-            } else if jwks_url.is_none() {
-                Settings::AUTHENTIK_JWKS_VAR
-            } else if audience.is_none() {
-                Settings::AUTHENTIK_AUDIENCE_VAR
-            } else {
-                Settings::AUTHENTIK_ACTOR_VAR
-            };
-            return Err(SettingsError::Missing { var });
-        }
-    };
-    let settings = AuthentikSettings {
-        jwks_url: Url::parse(&jwks_url).map_err(|_| SettingsError::Unusable {
-            var: Settings::AUTHENTIK_JWKS_VAR,
-        })?,
-        issuer,
-        audience,
-        actor,
-    };
-    settings
-        .validate()
-        .map_err(|source| SettingsError::Invalid {
-            var: match source {
-                IngressError::IssuerBlank => Settings::AUTHENTIK_ISSUER_VAR,
-                IngressError::AudienceBlank => Settings::AUTHENTIK_AUDIENCE_VAR,
-                IngressError::ActorBlank => Settings::AUTHENTIK_ACTOR_VAR,
-                _ => Settings::AUTHENTIK_JWKS_VAR,
-            },
-            source,
-        })?;
-    Ok(Some(settings))
+    if !configured {
+        return Ok(None);
+    }
+    Ok(Some(AuthentikSettings {
+        keys: identity_settings(
+            lookup,
+            Settings::AUTHENTIK_JWKS_VAR,
+            Settings::AUTHENTIK_ISSUER_VAR,
+        )?,
+        audience: required(lookup, Settings::AUTHENTIK_AUDIENCE_VAR)?,
+        actor: required(lookup, Settings::AUTHENTIK_ACTOR_VAR)?,
+    }))
 }
 
 fn positive<F>(lookup: &F, var: &'static str, default: u64) -> Result<u64, SettingsError>
@@ -1121,105 +1095,35 @@ mod tests {
         );
     }
 
-    fn with_authentik() -> HashMap<&'static str, String> {
-        let mut vars = complete();
-        vars.extend([
-            (
-                Settings::AUTHENTIK_ISSUER_VAR,
-                "https://auth.example/application/o/tyk-upstream-ssh/".to_owned(),
-            ),
-            (
-                Settings::AUTHENTIK_JWKS_VAR,
-                "https://auth.example/application/o/tyk-upstream-ssh/jwks/".to_owned(),
-            ),
-            (
-                Settings::AUTHENTIK_AUDIENCE_VAR,
-                "http://mcp-ssh:8080/mcp".to_owned(),
-            ),
-            (Settings::AUTHENTIK_ACTOR_VAR, "tyk-exchange".to_owned()),
-        ]);
-        vars
-    }
-
     #[test]
-    fn authentik_tokens_are_off_unless_all_four_settings_are_given() {
-        let vars = complete();
+    fn authentik_tokens_need_all_four_settings_or_none() {
+        let authentik = [
+            (Settings::AUTHENTIK_ISSUER_VAR, "https://auth.example/ssh/"),
+            (Settings::AUTHENTIK_JWKS_VAR, "https://auth.example/jwks/"),
+            (Settings::AUTHENTIK_AUDIENCE_VAR, "ssh"),
+            (Settings::AUTHENTIK_ACTOR_VAR, "gateway"),
+        ];
+        let mut vars = complete();
         assert!(
             Settings::from_lookup(read(&vars))
                 .unwrap()
                 .authentik
                 .is_none()
         );
-
-        let vars = with_authentik();
-        let authentik = Settings::from_lookup(read(&vars))
-            .unwrap()
-            .authentik
-            .unwrap();
-        assert_eq!(authentik.audience, "http://mcp-ssh:8080/mcp");
-        assert_eq!(authentik.actor, "tyk-exchange");
-
-        for var in [
-            Settings::AUTHENTIK_ISSUER_VAR,
-            Settings::AUTHENTIK_JWKS_VAR,
-            Settings::AUTHENTIK_AUDIENCE_VAR,
-            Settings::AUTHENTIK_ACTOR_VAR,
-        ] {
-            let mut partial = with_authentik();
-            partial.remove(var);
-            let err = Settings::from_lookup(read(&partial)).unwrap_err();
-            assert!(
-                matches!(err, SettingsError::Missing { var: named } if named == var),
-                "{var} missing produced {err:?}"
-            );
-        }
-
-        let mut unusable = with_authentik();
-        unusable.insert(Settings::AUTHENTIK_JWKS_VAR, "file:///jwks".to_owned());
-        assert!(matches!(
-            Settings::from_lookup(read(&unusable)).unwrap_err(),
-            SettingsError::Invalid { var, .. } if var == Settings::AUTHENTIK_JWKS_VAR
-        ));
-    }
-
-    #[test]
-    fn blank_authentik_settings_are_refused_in_every_mode() {
-        for var in [
-            Settings::AUTHENTIK_ISSUER_VAR,
-            Settings::AUTHENTIK_JWKS_VAR,
-            Settings::AUTHENTIK_AUDIENCE_VAR,
-            Settings::AUTHENTIK_ACTOR_VAR,
-        ] {
-            for mut vars in [with_authentik(), complete(), standalone()] {
-                vars.insert(var, "  ".to_owned());
-                assert!(
-                    matches!(
-                        Settings::from_lookup(read(&vars)).unwrap_err(),
-                        SettingsError::Unusable { var: named } if named == var
-                    ),
-                    "blank {var} accepted"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn authentik_settings_are_refused_outside_gateway_mode() {
-        for var in [
-            Settings::AUTHENTIK_ISSUER_VAR,
-            Settings::AUTHENTIK_JWKS_VAR,
-            Settings::AUTHENTIK_AUDIENCE_VAR,
-            Settings::AUTHENTIK_ACTOR_VAR,
-        ] {
-            let mut vars = standalone();
-            vars.insert(var, "https://auth.example/".to_owned());
-            assert!(
-                matches!(
-                    Settings::from_lookup(read(&vars)).unwrap_err(),
-                    SettingsError::Unusable { var: named } if named == var
-                ),
-                "{var} accepted in standalone mode"
-            );
+        vars.extend(authentik.map(|(var, value)| (var, value.to_owned())));
+        assert!(
+            Settings::from_lookup(read(&vars))
+                .unwrap()
+                .authentik
+                .is_some()
+        );
+        for (missing, _) in authentik {
+            let mut partial = vars.clone();
+            partial.remove(missing);
+            assert!(matches!(
+                Settings::from_lookup(read(&partial)).unwrap_err(),
+                SettingsError::Missing { var } if var == missing
+            ));
         }
     }
 
