@@ -255,6 +255,10 @@ async fn commands_after_session_approval_are_present_in_history() {
     let observed = supervision::Observation::read(&bastion).session(session.as_str());
     assert!(observed.latest.contains("check-25.example.test"));
     assert!(observed.latest_when.starts_with("Completed"));
+    let controls = session_shown(&bastion, bastion.session_snapshot(&session).unwrap());
+    assert_eq!(controls.running, observed.running);
+    assert_eq!(controls.waiting, observed.waiting);
+    assert!(controls.work.latest_when.is_empty());
     assert!(observed.latest_outcome.contains("Exited { code: 0 }"));
     let history = DemoHistory(Arc::clone(&bastion));
     let entries = history.entries();

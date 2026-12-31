@@ -194,14 +194,30 @@ async fn staged_writes_fill_the_window_and_wait_for_a_late_failure() {
         )
         .await
         .unwrap();
+        let last = ids.pop().unwrap();
         for id in ids {
             reply(&mut peer, Packet::error(id, StatusCode::Ok))
                 .await
                 .unwrap();
         }
+        (last, peer)
     };
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(writer, server)
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::pin!(writer);
+        let (last, mut peer) = tokio::select! {
+            result = &mut writer => panic!("returned before all replies: {result:?}"),
+            last = server => last,
+        };
+        // Withhold the final reply while the client processes the failure.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut writer)
+                .await
+                .is_err()
+        );
+        reply(&mut peer, Packet::error(last, StatusCode::Ok))
+            .await
+            .unwrap();
+        writer.await
     })
     .await
     .unwrap();

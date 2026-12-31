@@ -383,8 +383,8 @@ paths, intent, and credential values are omitted.
 | Measurement | Metric |
 | --- | --- |
 | Complete connection setup, including failed or cancelled attempts | `ssh_connection_setup_seconds` histogram |
-| Recording attempts waiting for the ledger lock | `ssh_audit_lock_wait_seconds` histogram |
-| Preparing an entry, including its digest and retention reservation | `ssh_audit_prepare_seconds` histogram |
+| Each ledger lock acquisition during recording, including approval checks | `ssh_audit_lock_wait_seconds` histogram |
+| Preparing an entry, including evaluation lookup, digest and retention reservation | `ssh_audit_prepare_seconds` histogram |
 | Required sink acknowledgement | `ssh_audit_ack_seconds` histogram |
 | Required sink failures | `ssh_audit_failures_total` |
 | Operation readers still executing | `ssh_active_runs` |

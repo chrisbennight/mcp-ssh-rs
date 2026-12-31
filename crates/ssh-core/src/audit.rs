@@ -965,7 +965,7 @@ impl<C: Clock> Ledger<C> {
         digest: &str,
         session: &SessionId,
     ) -> Result<(), AuditError> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.recording_state();
         let pinned = state
             .active_proof(decided)
             .map(|proof| Held::Intact(Arc::clone(&proof.entry)));
@@ -1117,6 +1117,7 @@ impl<C: Clock> Ledger<C> {
         let id = artifact.evaluation_id().to_owned();
         let decision_digest = artifact.decision_digest().to_owned();
         let mut state = self.recording_state();
+        let preparation = self.metrics.audit_prepare();
         state.reclaim(self.clock.now(), self.limits)?;
         let evaluations = &state.evaluations;
         if evaluations.issued_ids.contains(&id) {
@@ -1147,7 +1148,8 @@ impl<C: Clock> Ledger<C> {
                 digest: artifact.decision_digest().to_owned(),
             });
         };
-        let written = self.append_to(
+        let written = self.append_timed(
+            preparation,
             &mut state,
             decision.attribution.clone(),
             Event::Evaluated {
@@ -1274,7 +1276,16 @@ impl<C: Clock> Ledger<C> {
         who: Attribution,
         event: Event,
     ) -> Result<Written, AuditError> {
-        let preparation = self.metrics.audit_prepare();
+        self.append_timed(self.metrics.audit_prepare(), state, who, event)
+    }
+
+    fn append_timed(
+        &self,
+        preparation: crate::metrics::Timer,
+        state: &mut State,
+        who: Attribution,
+        event: Event,
+    ) -> Result<Written, AuditError> {
         let at = self.clock.now();
         let sequence = state.issued.total;
         let previous = state.entries.back().map_or_else(
