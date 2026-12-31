@@ -788,6 +788,7 @@ impl<C: Clock> Ledger<C> {
         let mut state = self.recording_state();
         let attribution = Attribution::of(session);
         let written = self.append_to(
+            self.metrics.audit_prepare(),
             &mut state,
             attribution.clone(),
             Event::Decided {
@@ -1083,6 +1084,7 @@ impl<C: Clock> Ledger<C> {
             });
         }
         let written = self.append_to(
+            self.metrics.audit_prepare(),
             &mut state,
             authorized.who.clone(),
             Event::Completed {
@@ -1148,7 +1150,7 @@ impl<C: Clock> Ledger<C> {
                 digest: artifact.decision_digest().to_owned(),
             });
         };
-        let written = self.append_timed(
+        let written = self.append_to(
             preparation,
             &mut state,
             decision.attribution.clone(),
@@ -1226,6 +1228,7 @@ impl<C: Clock> Ledger<C> {
         let mut state = self.recording_state();
         this_records_decision(&state, authorization)?;
         self.append_to(
+            self.metrics.audit_prepare(),
             &mut state,
             authorization.who.clone(),
             Event::CancellationRequested {
@@ -1265,21 +1268,12 @@ impl<C: Clock> Ledger<C> {
 
     fn append_written(&self, who: Attribution, event: Event) -> Result<Written, AuditError> {
         let mut state = self.recording_state();
-        self.append_to(&mut state, who, event)
+        self.append_to(self.metrics.audit_prepare(), &mut state, who, event)
     }
 
     /// Appends to a record already being held, so a caller that had to look
     /// before writing can do both without letting go in between.
     fn append_to(
-        &self,
-        state: &mut State,
-        who: Attribution,
-        event: Event,
-    ) -> Result<Written, AuditError> {
-        self.append_timed(self.metrics.audit_prepare(), state, who, event)
-    }
-
-    fn append_timed(
         &self,
         preparation: crate::metrics::Timer,
         state: &mut State,
