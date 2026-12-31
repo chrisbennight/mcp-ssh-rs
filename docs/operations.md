@@ -383,6 +383,8 @@ paths, intent, and credential values are omitted.
 | Measurement | Metric |
 | --- | --- |
 | Complete connection setup, including failed or cancelled attempts | `ssh_connection_setup_seconds` histogram |
+| Recording attempts waiting for the ledger lock | `ssh_audit_lock_wait_seconds` histogram |
+| Preparing an entry, including its digest and retention reservation | `ssh_audit_prepare_seconds` histogram |
 | Required sink acknowledgement | `ssh_audit_ack_seconds` histogram |
 | Required sink failures | `ssh_audit_failures_total` |
 | Operation readers still executing | `ssh_active_runs` |
@@ -394,8 +396,11 @@ paths, intent, and credential values are omitted.
 Use rates of completed-byte counters to observe transfer throughput over a
 window. They advance on successful completion and do not measure instantaneous
 network traffic or failed partial writes. Storage metrics report quota charges,
-not physical filesystem usage. Audit latency measures the sink call, including
-its writer queue; waiting for the ledger lock is outside that histogram.
+not physical filesystem usage. The acknowledgement histogram measures only
+the sink call, including its writer queue. Compare lock waits, preparation and
+acknowledgement separately. A duplicate completion can stop after the lock
+check, and preparation can fail before delivery. These histograms exclude
+worker scheduling and do not measure the full request duration.
 Measurements reset on restart and supplement the audit record and diagnostics.
 The exporter uses the [official Rust Prometheus client](https://github.com/prometheus/client_rust).
 

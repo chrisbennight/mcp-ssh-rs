@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use russh_sftp::{
     client::RawSftpSession,
     protocol::{FileAttributes, OpenFlags, Packet, StatusCode},
@@ -13,6 +14,49 @@ use crate::{
     connect::Connection,
     transfer::{Failure, PreparedUpload},
 };
+
+pub(super) const WRITE_WINDOW: usize = 8;
+
+// Keep writes local to the upload future so cancellation cannot leave a worker
+// issuing more requests. Stop reading on failure and drain outstanding replies
+// before the caller removes the temporary file.
+pub(super) async fn write_chunks<const WINDOW: usize>(
+    raw: &RawSftpSession,
+    handle: &str,
+    input: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+    chunk_bytes: usize,
+) -> Result<(), Failure> {
+    const {
+        assert!(WINDOW > 0 && WINDOW <= WRITE_WINDOW);
+    }
+    let mut writes = FuturesUnordered::new();
+    let mut buffer = vec![0_u8; chunk_bytes];
+    let mut offset = 0_u64;
+    let mut result = Ok(());
+    let mut eof = false;
+    while (!eof && result.is_ok()) || !writes.is_empty() {
+        tokio::select! {
+            biased;
+            reply = writes.next(), if !writes.is_empty() => {
+                if let Some(Err(_)) = reply {
+                    result = Err(Failure::RemoteIo);
+                }
+            }
+            read = input.read(&mut buffer), if !eof && result.is_ok() && writes.len() < WINDOW => {
+                match read {
+                    Ok(0) => eof = true,
+                    Ok(count) => {
+                        let chunk = buffer.get(..count).ok_or(Failure::RemoteIo)?;
+                        writes.push(raw.write(handle, offset, chunk.to_vec()));
+                        offset = offset.checked_add(count as u64).ok_or(Failure::TooLarge)?;
+                    }
+                    Err(_) => result = Err(Failure::RemoteIo),
+                }
+            }
+        }
+    }
+    result
+}
 
 pub(super) async fn upload(
     connection: &Connection,
@@ -92,26 +136,8 @@ pub(super) async fn upload(
             if chunk_bytes == 0 {
                 return Err(Failure::UnsupportedOperation);
             }
-            let mut buffer = vec![0_u8; chunk_bytes as usize];
-            let mut offset = 0_u64;
-            loop {
-                let count = input
-                    .reader()
-                    .read(&mut buffer)
-                    .await
-                    .map_err(|_| Failure::RemoteIo)?;
-                if count == 0 {
-                    break;
-                }
-                raw.write(
-                    &handle,
-                    offset,
-                    buffer.get(..count).ok_or(Failure::RemoteIo)?.to_vec(),
-                )
-                .await
-                .map_err(|_| Failure::RemoteIo)?;
-                offset = offset.checked_add(count as u64).ok_or(Failure::TooLarge)?;
-            }
+            write_chunks::<WRITE_WINDOW>(&raw, &handle, input.reader(), chunk_bytes as usize)
+                .await?;
             raw.close(handle).await.map_err(|_| Failure::RemoteIo)?;
             #[derive(serde::Serialize)]
             struct Rename<'a> {

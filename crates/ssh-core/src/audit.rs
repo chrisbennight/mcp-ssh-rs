@@ -785,7 +785,7 @@ impl<C: Clock> Ledger<C> {
         let recorded_agent_intent = agent_intent.as_str().to_owned();
         let purpose = session.purpose.as_str().to_owned();
         let access_class = session.access_class;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.recording_state();
         let attribution = Attribution::of(session);
         let written = self.append_to(
             &mut state,
@@ -1074,7 +1074,7 @@ impl<C: Clock> Ledger<C> {
                 run: outcome.run().as_str().to_owned(),
             });
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.recording_state();
         let authorized = outcome.authorization();
         this_records_decision(&state, authorized)?;
         if authorized.proof.completed.load(Ordering::Relaxed) {
@@ -1116,7 +1116,7 @@ impl<C: Clock> Ledger<C> {
     pub fn record_evaluation(&self, artifact: EvaluationArtifact) -> Result<Entry, AuditError> {
         let id = artifact.evaluation_id().to_owned();
         let decision_digest = artifact.decision_digest().to_owned();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.recording_state();
         state.reclaim(self.clock.now(), self.limits)?;
         let evaluations = &state.evaluations;
         if evaluations.issued_ids.contains(&id) {
@@ -1221,7 +1221,7 @@ impl<C: Clock> Ledger<C> {
         run: &RunId,
         authorization: &Authorization,
     ) -> Result<Entry, AuditError> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.recording_state();
         this_records_decision(&state, authorization)?;
         self.append_to(
             &mut state,
@@ -1256,8 +1256,13 @@ impl<C: Clock> Ledger<C> {
             .map(|written| (*written.entry).clone())
     }
 
+    fn recording_state(&self) -> std::sync::MutexGuard<'_, State> {
+        let _wait = self.metrics.audit_lock_wait();
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn append_written(&self, who: Attribution, event: Event) -> Result<Written, AuditError> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.recording_state();
         self.append_to(&mut state, who, event)
     }
 
@@ -1269,6 +1274,7 @@ impl<C: Clock> Ledger<C> {
         who: Attribution,
         event: Event,
     ) -> Result<Written, AuditError> {
+        let preparation = self.metrics.audit_prepare();
         let at = self.clock.now();
         let sequence = state.issued.total;
         let previous = state.entries.back().map_or_else(
@@ -1296,6 +1302,7 @@ impl<C: Clock> Ledger<C> {
         };
         entry.digest = digest_of(&entry)?;
         let prepared = state.prepare(at, self.limits, &entry, pin)?;
+        drop(preparation);
         // Before the chain, not after. An entry that could not cross the
         // configured recording boundary is not one anything may run on, and
         // the way to mean that is for it never to become part of the record at
@@ -1348,8 +1355,16 @@ impl<C: Clock> Ledger<C> {
             .collect()
     }
 
-    /// A page of this process's session activity, with related entries joined
-    /// under the same lock. Shared entries avoid copying stored output.
+    /// Capture the retained window once. Release the writer lock before any
+    /// operation classification, filtering or joins.
+    #[must_use]
+    pub fn activity_snapshot(&self) -> ActivitySnapshot {
+        ActivitySnapshot {
+            entries: self.recent_entries(self.limits.entries),
+        }
+    }
+
+    /// A page of this process's session activity with related evidence.
     #[must_use]
     pub fn session_activity(
         &self,
@@ -1369,16 +1384,32 @@ impl<C: Clock> Ledger<C> {
         limit: usize,
         matches: impl Fn(&Entry) -> bool,
     ) -> (Vec<Arc<Entry>>, Option<u64>) {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let entries: Vec<_> = state
-            .entries
-            .iter()
-            .rev()
-            .filter_map(|held| match held {
-                Held::Intact(entry) => Some(entry),
-                _ => None,
-            })
-            .collect();
+        self.activity_snapshot()
+            .operation_activity(before, limit, matches)
+    }
+}
+
+/// One bounded ledger view. A page can outlive retirement of its entries
+/// without copying their contents or blocking subsequent recording.
+pub struct ActivitySnapshot {
+    entries: Vec<Arc<Entry>>,
+}
+
+impl ActivitySnapshot {
+    #[must_use]
+    pub fn entries(&self) -> &[Arc<Entry>] {
+        &self.entries
+    }
+
+    /// Page the same evidence that the caller used to classify operations.
+    #[must_use]
+    pub fn operation_activity(
+        &self,
+        before: Option<u64>,
+        limit: usize,
+        matches: impl Fn(&Entry) -> bool,
+    ) -> (Vec<Arc<Entry>>, Option<u64>) {
+        let entries = &self.entries;
         let decision_sequences = entries
             .iter()
             .filter(|entry| matches!(entry.event, Event::Decided { .. }))
@@ -1393,7 +1424,6 @@ impl<C: Clock> Ledger<C> {
             .collect::<HashMap<_, _>>();
         let mut decisions: Vec<_> = entries
             .iter()
-            .copied()
             .filter(|entry| {
                 (matches!(entry.event, Event::Decided { .. }) || matches!(&entry.event, Event::Completed { decided, .. } if !decision_sequences.contains(approved_origins.get(decided).unwrap_or(decided))))
                     && matches(entry)
@@ -1426,7 +1456,7 @@ impl<C: Clock> Ledger<C> {
             _ => None,
         }));
         let selected = entries
-            .into_iter()
+            .iter()
             .filter(|entry| {
                 sequences.contains(&entry.sequence)
                     || approvals.contains(&entry.sequence)
@@ -1448,7 +1478,9 @@ impl<C: Clock> Ledger<C> {
             .collect();
         (selected, next)
     }
+}
 
+impl<C: Clock> Ledger<C> {
     #[must_use]
     pub fn session_output(&self, session: &SessionId, run: &RunId) -> Option<Arc<Entry>> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());

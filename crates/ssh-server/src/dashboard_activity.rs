@@ -40,6 +40,12 @@ pub(super) struct ActivityQuery {
 }
 
 impl ActivityQuery {
+    fn current_if_selected<T>(&self, session_live: bool, read: impl FnOnce() -> T) -> Option<T> {
+        let history = self.source == "history"
+            || (self.source.is_empty() && !self.session.is_empty() && !session_live);
+        (!history).then(read)
+    }
+
     fn valid(&self) -> bool {
         self.session.len() <= 32
             && (self.session.is_empty() || SessionId::parse(&self.session).is_ok())
@@ -1069,33 +1075,32 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
                 .filter(|(agreement, _)| agreement.session.as_str() == snapshot_query.session)
                 .map(|(agreement, remaining)| StandingShown::from(agreement, remaining))
                 .collect();
-            let observations = current::Current::read(&state, &snapshot_query);
-            let (entries, next) = state.ledger().operation_activity(
-                snapshot_query.before,
-                if snapshot_query.page_ids.is_empty() {
-                    audit_history::PAGE_SIZE
-                } else {
-                    40
-                },
-                |entry| observations.includes(&snapshot_query, entry),
-            );
-            let entries = entries
-                .iter()
-                .map(|entry| current_entry(entry))
-                .collect::<Result<Vec<_>, _>>();
-            (current, standing, entries, next, observations)
+            let live = snapshot_query.current_if_selected(current.is_some(), || {
+                let retained = state.ledger().activity_snapshot();
+                let observations =
+                    current::Current::read(&state, &snapshot_query, retained.entries());
+                let (entries, next) = retained.operation_activity(
+                    snapshot_query.before,
+                    if snapshot_query.page_ids.is_empty() {
+                        audit_history::PAGE_SIZE
+                    } else {
+                        40
+                    },
+                    |entry| observations.includes(&snapshot_query, entry),
+                );
+                let entries = entries
+                    .iter()
+                    .map(|entry| current_entry(entry))
+                    .collect::<Result<Vec<_>, _>>();
+                (entries, next, observations)
+            });
+            (current, standing, live)
         })
         .await;
-    let Ok((current, standing, current_entries, current_next, observations)) = snapshot else {
+    let Ok((current, standing, live)) = snapshot else {
         return Err(ActivityError::StateUnavailable);
     };
-    let source = if query.source == "history"
-        || (query.source.is_empty() && !query.session.is_empty() && current.is_none())
-    {
-        "history"
-    } else {
-        "current"
-    };
+    let source = if live.is_some() { "current" } else { "history" };
     let mut available = true;
     let mut limited = false;
     let mut scanned = 0usize;
@@ -1217,10 +1222,10 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
         }
         (rows, next, notice)
     } else {
-        let Ok(entries) = current_entries else {
+        let Some((Ok(entries), current_next, observations)) = &live else {
             return Err(ActivityError::StateUnavailable);
         };
-        let mut operations = shown(&entries, &query, source, 0, 0, 0);
+        let mut operations = shown(entries, &query, source, 0, 0, 0);
         for row in &mut operations {
             if let Some(decision) = entries.iter().find(|entry| entry.digest == row.id) {
                 row.when = format!(
@@ -1243,12 +1248,12 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
         } else {
             "Current service · retained operation evidence only; older activity may have expired or been lost on restart."
         };
-        (operations, current_next, notice.to_owned())
+        (operations, *current_next, notice.to_owned())
     };
     operations.retain(|row| row.matches_view(&query));
     let mut snapshot = query.clone();
     snapshot.source = source.to_owned();
-    if source == "current" {
+    if let Some((_, _, observations)) = &live {
         let duration = match query.window.as_str() {
             "1h" => 3_600_000,
             "7d" => 604_800_000,
@@ -1348,7 +1353,7 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
         } else {
             audit_history::PAGE_SIZE
         },
-        matching: (source == "current").then_some(observations.matches),
+        matching: live.map(|(_, _, observations)| observations.matches),
         available,
         unsupported,
         limited,
@@ -1365,6 +1370,22 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn saved_history_skips_live_reconstruction_even_for_an_open_session() {
+        let mut query = ActivityQuery {
+            source: "history".into(),
+            session: "0123456789abcdef0123456789abcdef".into(),
+            ..Default::default()
+        };
+        let unexpected = || -> () { panic!("unexpected live reconstruction") };
+        assert_eq!(query.current_if_selected(true, unexpected), None);
+        query.source.clear();
+        assert_eq!(query.current_if_selected(false, unexpected), None);
+        assert_eq!(query.current_if_selected(true, || 1), Some(1));
+        query.source = "current".into();
+        assert_eq!(query.current_if_selected(false, || 1), Some(1));
+    }
 
     fn entry(
         session: &str,
