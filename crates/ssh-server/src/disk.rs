@@ -171,7 +171,7 @@ impl Snapshot {
         }
     }
 
-    pub fn reader(self: &Arc<Self>) -> Reader {
+    pub fn chunks(self: &Arc<Self>) -> stream::BoxStream<'static, io::Result<axum::body::Bytes>> {
         let snapshot = Arc::clone(self);
         let stream = stream::try_unfold((snapshot, 0_u64), |(snapshot, offset)| async move {
             if offset >= snapshot.size {
@@ -194,7 +194,11 @@ impl Snapshot {
                 .ok_or_else(|| io::Error::other("file offset overflow"))?;
             Ok(Some((axum::body::Bytes::from(bytes), (snapshot, next))))
         });
-        Box::new(StreamReader::new(Box::pin(stream)))
+        Box::pin(stream)
+    }
+
+    pub fn reader(self: &Arc<Self>) -> Reader {
+        Box::new(StreamReader::new(self.chunks()))
     }
 }
 

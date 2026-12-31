@@ -21,7 +21,7 @@ use ssh_core::{
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq as _;
-use tokio_util::io::{ReaderStream, StreamReader};
+use tokio_util::io::StreamReader;
 
 pub mod s3;
 
@@ -786,7 +786,7 @@ async fn download(
                 ("cache-control", "no-store"),
             ],
             Body::from_stream(Delivery {
-                bytes: ReaderStream::with_capacity(bytes.reader(), crate::disk::CHUNK),
+                bytes: bytes.chunks(),
                 size: bytes.size,
                 sent: 0,
                 release: release_on_delivery.then(|| {
@@ -805,7 +805,7 @@ async fn download(
 /// A body that fails, or that a disconnecting client drops before its end,
 /// leaves the reference able to issue another ticket for a retry.
 struct Delivery {
-    bytes: ReaderStream<ssh_core::transfer::Reader>,
+    bytes: futures_util::stream::BoxStream<'static, std::io::Result<axum::body::Bytes>>,
     size: u64,
     sent: u64,
     release: Option<Box<dyn FnOnce() + Send>>,
@@ -878,6 +878,7 @@ mod tests {
     use super::*;
     use axum::http::Request;
     use ssh_core::clock::TestClock;
+    use tokio_util::io::ReaderStream;
     use tower::ServiceExt as _;
 
     fn owner(name: &str) -> PrincipalId {
@@ -894,6 +895,22 @@ mod tests {
             .header(HEADER, descriptor.headers.get(HEADER).unwrap())
             .body(body)
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn delivery_forwards_the_original_chunk() {
+        let chunk = axum::body::Bytes::from_static(b"binary\0\xff");
+        let original = chunk.clone();
+        let delivery = Delivery {
+            bytes: Box::pin(futures_util::stream::iter([Ok(chunk)])),
+            size: original.len() as u64,
+            sent: 0,
+            release: None,
+        };
+        let mut body = Body::from_stream(delivery).into_data_stream();
+        let delivered = body.try_next().await.unwrap().unwrap();
+        assert_eq!(delivered.as_ptr(), original.as_ptr());
+        assert_eq!(delivered, original);
     }
 
     async fn streamed_http_roundtrip(size: u64) {

@@ -148,7 +148,9 @@ service checks for version 1 of
 [OpenSSH POSIX rename](https://github.com/openssh/openssh-portable/blob/HEAD/PROTOCOL)
 before creating the temporary file; an existing temporary path is refused.
 
-A complete upload is closed before the rename request replaces the destination.
+Staged uploads allow up to eight outstanding writes of at most 64 KiB each
+(512 KiB of scheduled data). Peer limits can reduce the chunk size. The service
+waits for every write and the close acknowledgement before requesting replacement.
 The new file requests mode 0600 and does not preserve the previous file's mode
 or ownership. This provides the peer's POSIX rename visibility semantics, not
 an fsync or crash-durability guarantee. Uploads without `staging_path` keep the

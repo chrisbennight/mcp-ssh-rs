@@ -13,6 +13,8 @@ pub const CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; cha
 pub struct Metrics {
     registry: Registry,
     connection: Histogram,
+    audit_lock_wait: Histogram,
+    audit_prepare: Histogram,
     audit: Histogram,
     audit_failures: Counter,
     active: Gauge,
@@ -28,6 +30,11 @@ impl Default for Metrics {
     fn default() -> Self {
         let mut registry = Registry::default();
         let connection = Histogram::new([0.001, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 15.0]);
+        let ledger_buckets = [
+            0.000001, 0.00001, 0.0001, 0.001, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0,
+        ];
+        let audit_lock_wait = Histogram::new(ledger_buckets);
+        let audit_prepare = Histogram::new(ledger_buckets);
         let audit = Histogram::new([0.0001, 0.001, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0]);
         let audit_failures = Counter::default();
         let active = Gauge::default();
@@ -41,6 +48,16 @@ impl Default for Metrics {
             "ssh_connection_setup_seconds",
             "Complete connection setup duration, including failed or cancelled attempts",
             connection.clone(),
+        );
+        registry.register(
+            "ssh_audit_lock_wait_seconds",
+            "Time recording attempts spend waiting for the ledger lock",
+            audit_lock_wait.clone(),
+        );
+        registry.register(
+            "ssh_audit_prepare_seconds",
+            "Time preparing an audit entry and reserving retention space before delivery",
+            audit_prepare.clone(),
         );
         registry.register(
             "ssh_audit_ack_seconds",
@@ -90,6 +107,8 @@ impl Default for Metrics {
         Self {
             registry,
             connection,
+            audit_lock_wait,
+            audit_prepare,
             audit,
             audit_failures,
             active,
@@ -122,6 +141,12 @@ impl Metrics {
 
     pub(crate) fn connection_setup(&self) -> Timer {
         Timer::new(self.connection.clone())
+    }
+    pub(crate) fn audit_lock_wait(&self) -> Timer {
+        Timer::new(self.audit_lock_wait.clone())
+    }
+    pub(crate) fn audit_prepare(&self) -> Timer {
+        Timer::new(self.audit_prepare.clone())
     }
     pub(crate) fn audit_ack(&self) -> Timer {
         Timer::new(self.audit.clone())

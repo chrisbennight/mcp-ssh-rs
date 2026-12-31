@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use super::super::staged::{WRITE_WINDOW, write_chunks};
 use super::*;
 use russh::keys::ssh_encoding::bytes::{Bytes, BytesMut};
 use russh_sftp::protocol::{Data, Packet, Version};
@@ -161,6 +162,73 @@ fn fixture_stream(
 }
 
 #[tokio::test]
+async fn staged_writes_fill_the_window_and_wait_for_a_late_failure() {
+    let (client, mut peer) = tokio::io::duplex(8192);
+    let session = RawSftpSession::new(client);
+    let source: Vec<_> = (0_u8..100).collect();
+    let mut input = source.as_slice();
+    let writer = async {
+        session.init().await.unwrap();
+        write_chunks::<WRITE_WINDOW>(&session, "fixture", &mut input, 3).await
+    };
+    let server = async {
+        assert!(matches!(packet(&mut peer).await.unwrap(), Packet::Init(_)));
+        reply(&mut peer, Version::new().into()).await.unwrap();
+        let mut ids = Vec::new();
+        for chunk in 0..WRITE_WINDOW {
+            let Packet::Write(write) = packet(&mut peer).await.unwrap() else {
+                panic!("expected a write")
+            };
+            let start = chunk.saturating_mul(3);
+            assert_eq!(write.offset, start as u64);
+            assert_eq!(
+                write.data,
+                source.get(start..start.saturating_add(3)).unwrap()
+            );
+            ids.push(write.id);
+        }
+        // The newest request fails first. Older acknowledgements cannot turn it into success.
+        reply(
+            &mut peer,
+            Packet::error(ids.pop().unwrap(), StatusCode::Failure),
+        )
+        .await
+        .unwrap();
+        let last = ids.pop().unwrap();
+        for id in ids {
+            reply(&mut peer, Packet::error(id, StatusCode::Ok))
+                .await
+                .unwrap();
+        }
+        (last, peer)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::pin!(writer);
+        let (last, mut peer) = tokio::select! {
+            result = &mut writer => panic!("returned before all replies: {result:?}"),
+            last = server => last,
+        };
+        // Withhold the final reply while the client processes the failure.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut writer)
+                .await
+                .is_err()
+        );
+        reply(&mut peer, Packet::error(last, StatusCode::Ok))
+            .await
+            .unwrap();
+        writer.await
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(crate::transfer::Failure::RemoteIo)));
+    assert_eq!(
+        input.len(),
+        source.len().saturating_sub(WRITE_WINDOW.saturating_mul(3))
+    );
+}
+
+#[tokio::test]
 async fn byte_budget_bounds_every_scheduled_read_even_with_large_read_ahead() {
     for (size, budget) in [(100_000, 2), (1, 2), (100_000, 65_538), (100_000, 0)] {
         for window in [1, READ_AHEAD, 64] {
@@ -295,6 +363,35 @@ fn report(measurement: serde_json::Value) {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+async fn measure_staged<const WINDOW: usize>(size: usize, delay: u64) {
+    let (session, peer) = fixture(size, Duration::from_millis(delay), Reply::Ordinary, false).await;
+    let mut input = peer.bytes.as_slice();
+    let started = Instant::now();
+    let cpu = cpu_seconds();
+    write_chunks::<WINDOW>(&session, "fixture", &mut input, CHUNK_BYTES as usize)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed().as_secs_f64();
+    assert_eq!(peer.written.load(Ordering::SeqCst), size);
+    let peak = peer.maximum.load(Ordering::SeqCst);
+    assert!(peak <= WINDOW);
+    report(serde_json::json!({
+        "direction": "staged_write", "bytes": size, "window": WINDOW, "max_requests": peak,
+        "response_delay_ms": delay, "seconds": elapsed, "process_cpu_seconds": cpu_seconds() - cpu,
+        "process_peak_rss_kib": peak_rss_kib(), "mib_per_second": size as f64 / 1048576.0 / elapsed,
+        "sha256": hex(&<sha2::Sha256 as sha2::Digest>::digest(&*peer.bytes))
+    }));
+}
+
+#[tokio::test]
+#[ignore = "isolated staged write scheduling measurement"]
+async fn staged_latency_benchmark() {
+    for delay in [0, 10, 50, 100] {
+        measure_staged::<1>((1 << 20) + 17, delay).await;
+        measure_staged::<WRITE_WINDOW>((1 << 20) + 17, delay).await;
+    }
 }
 
 #[tokio::test]

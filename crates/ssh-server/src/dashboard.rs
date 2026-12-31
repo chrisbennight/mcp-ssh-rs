@@ -1590,7 +1590,7 @@ fn session_shown<C: Clock + 'static, S: CredentialSource>(
     bastion: &Bastion<C, S>,
     snapshot: SessionSnapshot,
 ) -> SessionShown {
-    let observation = supervision::Observation::read(bastion);
+    let observation = supervision::Observation::counts_only(bastion);
     session_shown_observed(bastion, snapshot, &observation)
 }
 

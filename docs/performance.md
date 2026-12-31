@@ -26,6 +26,10 @@ allocation measurement for one transfer. Cancellation has a separate record.
 Uploads validate every written byte against the expected offset and report the
 matching source digest.
 
+The same command runs `staged_latency_benchmark`, which compares one and
+eight outstanding staged writes with a final short chunk. It isolates the
+write loop and excludes opening, closing and renaming the temporary file.
+
 Ordinary regression tests separately cover ordered binary delivery, short and
 invalid responses, disconnection, backpressure, cancellation, worker failure,
 and transfer outcomes. Performance measurements are not correctness gates, and

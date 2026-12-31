@@ -29,8 +29,8 @@ impl Current {
     pub fn read<C: Clock + 'static, S: CredentialSource>(
         state: &Bastion<C, S>,
         query: &ActivityQuery,
+        entries: &[Arc<Entry>],
     ) -> Self {
-        let entries = state.ledger().recent_entries(usize::MAX);
         let mut result = Self {
             observations: HashMap::new(),
             now: state.now(),
@@ -38,7 +38,7 @@ impl Current {
             instance: state.ledger().instance_id().to_owned(),
         };
         let mut authorities = HashMap::new();
-        for entry in &entries {
+        for entry in entries {
             if let Event::Decided { verdict, .. } = &entry.event {
                 let (execution, approval) = match verdict {
                     ssh_core::policy::Verdict::Permit => (
@@ -74,7 +74,7 @@ impl Current {
                 authorities.insert(entry.sequence, *decided);
             }
         }
-        for entry in &entries {
+        for entry in entries {
             match &entry.event {
                 Event::Approved {
                     decided,
@@ -125,7 +125,7 @@ impl Current {
                 _ => {}
             }
         }
-        for entry in &entries {
+        for entry in entries {
             match &entry.event {
                 Event::Completed {
                     decided,
@@ -205,7 +205,7 @@ impl Current {
                 row.progress = Some(progress);
             }
         }
-        for entry in &entries {
+        for entry in entries {
             let key = match &entry.event {
                 Event::Decided { .. } => entry.sequence,
                 Event::Approved { decided, .. }

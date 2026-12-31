@@ -122,10 +122,7 @@ impl Storage {
             .bucket
             .put_object(Some(&self.credentials), key)
             .sign(GRANT);
-        let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(
-            bytes.reader(),
-            crate::disk::CHUNK,
-        ));
+        let body = reqwest::Body::wrap_stream(bytes.chunks());
         let response = self
             .client
             .put(url)

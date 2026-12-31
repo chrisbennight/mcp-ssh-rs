@@ -33,9 +33,17 @@ pub(super) struct Observation {
 
 impl Observation {
     pub fn read<C: Clock + 'static, S: CredentialSource>(state: &Bastion<C, S>) -> Self {
+        let mut view = Self::counts_only(state);
+        view.entries = state.ledger().recent_entries(usize::MAX);
+        view
+    }
+
+    pub(super) fn counts_only<C: Clock + 'static, S: CredentialSource>(
+        state: &Bastion<C, S>,
+    ) -> Self {
         let mut view = Self {
             now: state.now(),
-            entries: state.ledger().recent_entries(usize::MAX),
+            entries: Vec::new(),
             by_session: HashMap::new(),
             by_account: HashMap::new(),
             counts: state.account_session_counts(),

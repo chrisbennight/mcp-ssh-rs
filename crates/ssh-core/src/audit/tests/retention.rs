@@ -499,3 +499,122 @@ fn retention_memory_benchmark() {
     }
     assert!(ledger.verify().is_ok());
 }
+
+#[test]
+fn filtering_allows_completion_and_retirement_without_changing_the_page() {
+    let mut ledger = bounded_ledger();
+    ledger.limits.entries = 2;
+    let session = session();
+    let first = recorded_run(&ledger, &session, &["true"]);
+    let second = recorded_run(&ledger, &session, &["false"]);
+    let (page, next) = ledger.operation_activity(None, 1, |entry| {
+        if entry.sequence == second.sequence() {
+            // Check before re-entering so a regression fails instead of hanging.
+            assert!(ledger.state.try_lock().is_ok());
+            ledger.record_outcome(outcome_for(&second, "done")).unwrap();
+        }
+        true
+    });
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].sequence, second.sequence());
+    assert_eq!(next, Some(second.sequence()));
+    let current = ledger.activity_snapshot();
+    assert!(
+        !current
+            .entries()
+            .iter()
+            .any(|entry| entry.sequence == first.sequence())
+    );
+    let (updated, next) = current.operation_activity(None, 1, |_| true);
+    assert_eq!(updated.len(), 2);
+    assert!(next.is_none());
+}
+
+#[test]
+fn recording_metrics_distinguish_wait_preparation_and_delivery() {
+    struct Accepted;
+    impl Records for Accepted {
+        fn wrote(&self, _: &Entry) -> Result<(), NotRecorded> {
+            Ok(())
+        }
+    }
+    let ledger = Ledger::recording_to(TestClock::at(1000), Arc::new(Accepted));
+    let receipt = recorded_run(&ledger, &session(), &["true"]);
+    ledger
+        .record_outcome(outcome_for(&receipt, "done"))
+        .unwrap();
+    assert!(matches!(
+        ledger.record_outcome(outcome_for(&receipt, "done")),
+        Err(AuditError::AlreadyCompleted { .. })
+    ));
+    let metrics = ledger.metrics().encode().unwrap();
+    assert!(metrics.contains("ssh_audit_lock_wait_seconds_count 3"));
+    assert!(metrics.contains("ssh_audit_prepare_seconds_count 2"));
+    assert!(metrics.contains("ssh_audit_ack_seconds_count 2"));
+}
+
+#[test]
+#[ignore = "measure recording with simultaneous full-window activity searches"]
+fn audit_contention_benchmark() {
+    use std::{io::Write as _, sync::Barrier, time::Instant};
+    struct Sink;
+    impl Records for Sink {
+        fn wrote(&self, entry: &Entry) -> Result<(), NotRecorded> {
+            serde_json::to_writer(std::io::sink(), entry).map_err(|_| NotRecorded)
+        }
+    }
+    let mut ledger = Ledger::recording_to(TestClock::at(1000), Arc::new(Sink));
+    let session = session();
+    let argv = ["printf", "sample command"];
+    for _ in 0..ledger.limits.entries {
+        recorded_run(&ledger, &session, &argv);
+    }
+    assert_eq!(ledger.activity_snapshot().entries().len(), 4096);
+    for case in ["no_reader", "locked_search", "snapshot_search"] {
+        ledger.metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut samples = Vec::new();
+        for _ in 0..100 {
+            let start = Barrier::new(2);
+            std::thread::scope(|scope| {
+                if case != "no_reader" {
+                    scope.spawn(|| {
+                        let view = ledger.activity_snapshot();
+                        // Isolate the previous lock scope with identical search work.
+                        let guard = (case == "locked_search").then(|| ledger.state.lock().unwrap());
+                        start.wait();
+                        let (page, _) = view.operation_activity(None, 20, |entry| {
+                            matches!(&entry.event, Event::Decided { argv, .. }
+                                if argv.iter().any(|arg| arg.contains("absent")))
+                        });
+                        drop(guard);
+                        assert!(page.is_empty());
+                    });
+                    start.wait();
+                }
+                let started = Instant::now();
+                recorded_run(&ledger, &session, &argv);
+                samples.push(started.elapsed().as_micros());
+            });
+        }
+        samples.sort_unstable();
+        let metrics = ledger.metrics().encode().unwrap();
+        let mean_us = |name: &str| {
+            let sum = metrics
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap();
+            sum.trim().parse::<f64>().unwrap() * 1_000_000.0 / samples.len() as f64
+        };
+        let report = serde_json::json!({
+            "case": case, "samples": samples.len(),
+            "record_us": {"p50": samples[49], "p95": samples[94], "p99": samples[98]},
+            "mean_lock_wait_us": mean_us("ssh_audit_lock_wait_seconds_sum "),
+            "mean_prepare_us": mean_us("ssh_audit_prepare_seconds_sum "),
+            "mean_sink_us": mean_us("ssh_audit_ack_seconds_sum "),
+        });
+        let mut out = std::io::stdout().lock();
+        serde_json::to_writer(&mut out, &report).unwrap();
+        out.write_all(b"\n").unwrap();
+    }
+    assert!(ledger.verify().is_ok());
+}
