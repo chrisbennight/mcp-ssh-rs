@@ -353,6 +353,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         access_class: AccessClass,
     ) -> Result<Session, MediationError> {
         self.check_account(&host, &role, access_class)?;
+        self.ledger.ready().map_err(MediationError::NotStarted)?;
         let target = self.registry.resolve(&host, &role)?;
         let opening = self
             .blocking(move |state| {
@@ -501,6 +502,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(MediationError::Stopping);
         }
+        self.ledger.ready()?;
         let session = self.sessions.use_session(session, principal)?;
         let action = action().map_err(Into::into)?;
         let decision = self.engine.decide_action(&session, action.clone());
@@ -1006,12 +1008,14 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         let connection = self
             .blocking(move |state| -> Result<_, MediationError> {
                 let _publishing = state.publishing.lock().unwrap_or_else(|e| e.into_inner());
-                state
+                let held = state
                     .sessions
-                    .remove_recorded(&id, |session| -> Result<(), MediationError> {
-                        state.ledger.record_session_terminated(session, &operator)?;
-                        Ok(())
-                    })?;
+                    .snapshot(&id)
+                    .ok_or(SessionError::Unknown)?
+                    .session;
+                state.ledger.record_session_terminated(&held, &operator)?;
+                // Gone already if it was swept while the record was written.
+                let _ = state.sessions.close(&id, &held.principal);
                 Ok(state
                     .connections
                     .lock()
@@ -2055,36 +2059,56 @@ mod tests {
         bastion.close_session(&alice(), &session).await.unwrap();
     }
 
+    /// An output that stops on one kind of record until the test releases it.
+    struct Stalls {
+        on: fn(&crate::audit::Event) -> bool,
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        stalled: AtomicBool,
+    }
+
+    impl Records for Stalls {
+        fn ready(&self) -> Result<(), crate::audit::NotRecorded> {
+            if self.stalled.load(Ordering::SeqCst) {
+                return Err(crate::audit::NotRecorded("stalled".to_owned()));
+            }
+            Ok(())
+        }
+
+        fn wrote(&self, entry: &Entry) -> Result<(), crate::audit::NotRecorded> {
+            if (self.on)(&entry.event)
+                && let Some(entered) = self.entered.lock().unwrap().take()
+            {
+                self.stalled.store(true, Ordering::SeqCst);
+                let _ = entered.send(());
+                let released = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3));
+                self.stalled.store(false, Ordering::SeqCst);
+                released.map_err(|_| crate::audit::NotRecorded("not released".to_owned()))?;
+            }
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_close_and_termination_still_close_a_retained_transport() {
-        struct Boundary {
-            entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-            release: Mutex<std::sync::mpsc::Receiver<()>>,
-        }
-        impl Records for Boundary {
-            fn wrote(&self, entry: &Entry) -> Result<(), crate::audit::NotRecorded> {
-                if matches!(
-                    entry.event,
-                    crate::audit::Event::SessionClosed
-                        | crate::audit::Event::SessionTerminated { .. }
-                ) && let Some(entered) = self.entered.lock().unwrap().take()
-                {
-                    let _ = entered.send(());
-                    self.release
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(3))
-                        .map_err(|_| crate::audit::NotRecorded("not released".to_owned()))?;
-                }
-                Ok(())
-            }
-        }
         for terminate in [false, true] {
             let (entered, reached) = tokio::sync::oneshot::channel();
             let (release, released) = std::sync::mpsc::channel();
-            let boundary = Arc::new(Boundary {
+            let boundary = Arc::new(Stalls {
+                on: |event| {
+                    matches!(
+                        event,
+                        crate::audit::Event::SessionClosed
+                            | crate::audit::Event::SessionTerminated { .. }
+                    )
+                },
                 entered: Mutex::new(Some(entered)),
                 release: Mutex::new(released),
+                stalled: AtomicBool::new(false),
             });
             let bastion = bastion_recording(
                 Arc::new(SystemClock::new().unwrap()),
@@ -2111,6 +2135,21 @@ mod tests {
                 }
             });
             reached.await.unwrap();
+            // Other work neither joins the wait nor is refused without a reason.
+            assert!(bastion.sessions.holds(&session.id));
+            let refused = tokio::time::timeout(
+                Duration::from_secs(1),
+                bastion.open_session(
+                    alice(),
+                    HostId::parse("dns1").unwrap(),
+                    RoleId::parse("readonly").unwrap(),
+                    Purpose::parse("open during a stall").unwrap(),
+                    AccessClass::ReadOnly,
+                ),
+            )
+            .await
+            .expect("an open waited behind a stalled record");
+            assert!(matches!(refused, Err(MediationError::NotStarted(_))));
             task.abort();
             let _ = task.await;
             release.send(()).unwrap();
@@ -2130,6 +2169,49 @@ mod tests {
                     .contains_key(session.id.as_str())
             );
         }
+    }
+
+    /// Recording an approval's use holds the requests other commands look in.
+    #[tokio::test]
+    async fn a_stalled_approval_record_does_not_hold_up_other_commands_unexplained() {
+        let (entered, reached) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let bastion = bastion_recording(
+            Arc::new(SystemClock::new().unwrap()),
+            Limits::default(),
+            Some(Arc::new(Stalls {
+                on: |event| matches!(event, crate::audit::Event::Approved { .. }),
+                entered: Mutex::new(Some(entered)),
+                release: Mutex::new(released),
+                stalled: AtomicBool::new(false),
+            })),
+        )
+        .await;
+        let session = session_for(&bastion, AccessClass::Privileged).await;
+        let Executed::AwaitingApproval { asked, .. } = bastion
+            .exec(&alice(), &session.id, argv(&["true"]))
+            .await
+            .unwrap()
+        else {
+            panic!("expected review");
+        };
+        let by = Approver::Human {
+            who: "chris".to_owned(),
+        };
+        bastion.decide(&asked.asked().id, by, true).unwrap();
+        let caller = bastion.clone();
+        let id = session.id.clone();
+        let slow = tokio::spawn(async move { caller.exec(&alice(), &id, argv(&["true"])).await });
+        reached.await.unwrap();
+        let refused = tokio::time::timeout(
+            Duration::from_secs(1),
+            bastion.exec(&alice(), &session.id, argv(&["uptime"])),
+        )
+        .await
+        .expect("a command waited behind a stalled record");
+        assert!(matches!(refused, Err(MediationError::NotStarted(_))));
+        release.send(()).unwrap();
+        assert!(matches!(slow.await.unwrap(), Ok(Executed::Ran { .. })));
     }
 
     #[tokio::test(flavor = "current_thread")]

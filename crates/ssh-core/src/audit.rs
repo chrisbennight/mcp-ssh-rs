@@ -1281,11 +1281,17 @@ impl<C: Clock> Ledger<C> {
     }
 
     fn recording_state(&self) -> Result<std::sync::MutexGuard<'_, State>, AuditError> {
-        if let Some(records_to) = &self.records_to {
-            records_to.ready().map_err(|why| self.not_recorded(why))?;
-        }
+        self.ready()?;
         let _wait = self.metrics.audit_lock_wait();
         Ok(self.state.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Whether a record may be started. Asked by callers before taking a lock
+    /// of their own that a stalled recording may be holding.
+    pub(crate) fn ready(&self) -> Result<(), AuditError> {
+        self.records_to.as_ref().map_or(Ok(()), |records_to| {
+            records_to.ready().map_err(|why| self.not_recorded(why))
+        })
     }
 
     fn not_recorded(&self, NotRecorded(reason): NotRecorded) -> AuditError {

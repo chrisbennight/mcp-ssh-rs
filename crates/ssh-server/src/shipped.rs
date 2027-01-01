@@ -17,6 +17,9 @@ use ssh_core::audit::{Entry, NotRecorded, Records};
 /// why it cannot start. The write itself is still waited for.
 const STALLED_AFTER: Duration = Duration::from_secs(10);
 
+/// How long to wait before flushing a completed record again.
+const FLUSH_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
 /// Ends a line whose record was refused partway through. No record followed by
 /// this parses as JSON, however much of the record was written.
 const INCOMPLETE: &[u8] = b" <incomplete audit record>\n";
@@ -78,6 +81,8 @@ where
 /// The newline goes last and alone, after everything before it was flushed. It
 /// is one byte, so it is either accepted, completing the record, or refused,
 /// leaving a line that is still marked incomplete before anything follows it.
+/// A completed record cannot be taken back, so if the last flush fails it is
+/// repeated until it succeeds, and the caller waits as for any slow write.
 fn write_line(sink: &mut impl Write, record: &[u8], unfinished: &mut bool) -> io::Result<()> {
     if *unfinished {
         sink.write_all(INCOMPLETE)?;
@@ -95,7 +100,11 @@ fn write_line(sink: &mut impl Write, record: &[u8], unfinished: &mut bool) -> io
     sink.flush()?;
     sink.write_all(b"\n")?;
     *unfinished = false;
-    sink.flush()
+    while let Err(why) = sink.flush() {
+        tracing::error!(%why, "a written audit record could not be flushed; trying again");
+        std::thread::sleep(FLUSH_AGAIN_AFTER);
+    }
+    Ok(())
 }
 
 impl Records for ToAuditOutput {
@@ -174,6 +183,26 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Err(std::io::Error::other("nowhere to flush"))
+        }
+    }
+
+    /// Fails the first flush that follows a completed line.
+    struct RefusesLastFlush {
+        to: Captured,
+        refused: bool,
+    }
+
+    impl Write for RefusesLastFlush {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.to.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if !self.refused && self.to.0.lock().unwrap().ends_with(b"\n") {
+                self.refused = true;
+                return Err(std::io::Error::other("nowhere to flush"));
+            }
+            Ok(())
         }
     }
 
@@ -342,6 +371,26 @@ mod tests {
             ledger.verify().is_ok(),
             "refusing to record broke the chain"
         );
+    }
+
+    /// A completed line can no longer be refused, so it is never reported as
+    /// unwritten and followed by another record in its place.
+    #[test]
+    fn a_completed_record_is_flushed_again_rather_than_refused() {
+        let captured = Captured::default();
+        let ledger = Ledger::recording_to(
+            TestClock::at(1_000),
+            Arc::new(
+                ToAuditOutput::to(RefusesLastFlush {
+                    to: captured.clone(),
+                    refused: false,
+                })
+                .unwrap(),
+            ),
+        );
+        ledger.record_session_opened(&a_session()).unwrap();
+        ledger.record_session_opened(&a_session()).unwrap();
+        assert_eq!(chained(&captured).len(), 2);
     }
 
     /// A slow write is only slow. Its caller waits and is recorded, callers
