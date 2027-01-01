@@ -126,6 +126,37 @@ enum Content {
     Receiving,
     Ready(Arc<Snapshot>),
 }
+
+impl Content {
+    fn not_ready(&self) -> TransferError {
+        TransferError::Unknown(
+            match self {
+                Self::Pending => "no bytes have arrived for it yet",
+                Self::Receiving => "its bytes are still arriving",
+                Self::Ready(_) => "it is already filled",
+            }
+            .to_owned(),
+        )
+    }
+}
+
+fn unpublished(detail: String) -> FileError {
+    FileError::new(Failure::PublicationUnavailable, detail)
+}
+
+fn withdrawn() -> FileError {
+    unpublished("The file reference was withdrawn or already filled.".to_owned())
+}
+
+fn not_a_reference(uri: &str) -> TransferError {
+    TransferError::Unknown(format!(
+        "{uri:?} is not a reference this service issued for this use"
+    ))
+}
+
+fn no_object_storage() -> TransferError {
+    TransferError::Unknown("object storage is not configured".to_owned())
+}
 struct Item {
     published: Arc<tokio::sync::OnceCell<()>>,
     local_file: Option<crate::local_files::OwnedFile>,
@@ -157,11 +188,11 @@ impl Item {
         digest: FileDigest,
         local_file: Option<crate::local_files::OwnedFile>,
         now: u64,
-    ) -> Result<ssh_core::action::FileIdentity, Failure> {
+    ) -> Result<ssh_core::action::FileIdentity, FileError> {
         // A successful rename must stay tracked even if receiving was cancelled during publication.
         self.local_file = local_file;
         if !matches!(self.content, Content::Receiving) {
-            return Err(Failure::PublicationUnavailable);
+            return Err(withdrawn());
         }
         let identity = snapshot.identity(self.reference.uri.clone());
         self.reference.size = Some(snapshot.size);
@@ -185,10 +216,10 @@ pub struct Transfers {
     staging: Arc<std::fs::File>,
 }
 
-#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum TransferError {
-    #[error("file reference is unavailable")]
-    Unknown,
+    #[error("file reference is unavailable: {0}")]
+    Unknown(String),
     #[error(
         "file reference is unavailable; references expire {seconds} seconds after they are issued or filled, and are released once their file is delivered. Send or download the file again"
     )]
@@ -201,18 +232,18 @@ pub enum TransferError {
         whom: &'static str,
         seconds: u64,
     },
-    #[error("file size or metadata exceeds its configured limit")]
-    Limit,
-    #[error("file size or SHA-256 digest does not match the declared content")]
-    Integrity,
-    #[error("could not stage the file or verify its size and SHA-256 digest")]
-    Staging,
+    #[error("file size or metadata exceeds its configured limit: {0}")]
+    Limit(String),
+    #[error("file size or SHA-256 digest does not match the declared content: {0}")]
+    Integrity(String),
+    #[error("could not stage the file or verify its size and SHA-256 digest: {0}")]
+    Staging(FileError),
     #[error(
-        "file transfer origin must be an HTTP(S) origin without credentials, path, query, or fragment"
+        "file transfer origin must be an HTTP(S) origin without credentials, path, query, or fragment: {0}"
     )]
-    Origin,
-    #[error("file storage is unavailable")]
-    Storage,
+    Origin(String),
+    #[error("file storage is unavailable: {0}")]
+    Storage(String),
 }
 
 impl Transfers {
@@ -225,9 +256,11 @@ impl Transfers {
         origin: &str,
         settings: TransferSettings,
     ) -> Result<Self, TransferError> {
-        let staging =
-            crate::disk::directory(&settings.staging).map_err(|_| TransferError::Storage)?;
-        let url = url::Url::parse(origin).map_err(|_| TransferError::Origin)?;
+        let staging = crate::disk::directory(&settings.staging).map_err(|error| {
+            TransferError::Storage(format!("{}: {error}", settings.staging.display()))
+        })?;
+        let url =
+            url::Url::parse(origin).map_err(|error| TransferError::Origin(error.to_string()))?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
             || !url.username().is_empty()
@@ -236,7 +269,10 @@ impl Transfers {
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            return Err(TransferError::Origin);
+            // Not repeated, because the address may hold a password.
+            return Err(TransferError::Origin(
+                "the address has one of those parts, no host, or another scheme".to_owned(),
+            ));
         }
         Ok(Self {
             clock,
@@ -316,28 +352,47 @@ impl Transfers {
         s3: bool,
     ) -> Result<String, TransferError> {
         if s3 && self.s3.is_none() {
-            return Err(TransferError::Unknown);
+            return Err(no_object_storage());
         }
-        if params
-            .size
-            .is_some_and(|size| size > self.settings.max_bytes)
-            || params.name.as_ref().is_some_and(|name| name.len() > 255)
-            || params
-                .mime_type
-                .as_ref()
-                .is_some_and(|mime| mime.len() > 255)
+        if let Some(size) = params.size
+            && size > self.settings.max_bytes
         {
-            return Err(TransferError::Limit);
+            return Err(TransferError::Limit(format!(
+                "the file has {size} bytes and the limit is {}",
+                self.settings.max_bytes
+            )));
         }
-        if let Some(digest) = &params.digest
-            && (digest.algorithm != "sha-256"
-                || URL_SAFE_NO_PAD
-                    .decode(&digest.value)
-                    .map_err(|_| TransferError::Integrity)?
-                    .len()
-                    != 32)
-        {
-            return Err(TransferError::Integrity);
+        for (field, value) in [("name", &params.name), ("media type", &params.mime_type)] {
+            if let Some(value) = value
+                && value.len() > 255
+            {
+                return Err(TransferError::Limit(format!(
+                    "the {field} has {} bytes and the limit is 255",
+                    value.len()
+                )));
+            }
+        }
+        if let Some(digest) = &params.digest {
+            if digest.algorithm != "sha-256" {
+                return Err(TransferError::Integrity(format!(
+                    "digest algorithm {:?} is not sha-256",
+                    digest.algorithm
+                )));
+            }
+            let length = URL_SAFE_NO_PAD
+                .decode(&digest.value)
+                .map_err(|error| {
+                    TransferError::Integrity(format!(
+                        "digest {:?} is not unpadded base64url: {error}",
+                        digest.value
+                    ))
+                })?
+                .len();
+            if length != 32 {
+                return Err(TransferError::Integrity(format!(
+                    "the digest has {length} bytes instead of 32"
+                )));
+            }
         }
         self.sweep().await;
         let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
@@ -372,7 +427,9 @@ impl Transfers {
                 content: Content::Pending,
                 reference: Reference {
                     uri: match &self.local {
-                        Some(local) => local.uri(&id).map_err(|_| TransferError::Limit)?,
+                        Some(local) => local
+                            .uri(&id)
+                            .map_err(|error| TransferError::Storage(error.to_string()))?,
                         None if s3 => format!("{}{id}", s3::PREFIX),
                         None => format!("{URI_PREFIX}{id}"),
                     },
@@ -392,11 +449,14 @@ impl Transfers {
         params: UploadParams,
     ) -> Result<UploadResult, TransferError> {
         if self.local.is_some() {
-            return Err(TransferError::Unknown);
+            return Err(TransferError::Unknown(
+                "this service reads files from its shared directory and issues no upload links"
+                    .to_owned(),
+            ));
         }
         let id = self.reserve(owner, params, true, false).await?;
         let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
-        let item = items.get_mut(&id).ok_or(TransferError::Unknown)?;
+        let item = items.get_mut(&id).ok_or_else(|| self.gone())?;
         let upload = self.issue(item, "PUT");
         Ok(UploadResult {
             file: item.reference.clone(),
@@ -411,8 +471,11 @@ impl Transfers {
     ) -> Result<DownloadResult, TransferError> {
         let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
         let item = self.owned(&mut items, owner, uri)?;
-        if !uri.starts_with(URI_PREFIX) || !matches!(item.content, Content::Ready(_)) {
-            return Err(TransferError::Unknown);
+        if !uri.starts_with(URI_PREFIX) {
+            return Err(not_a_reference(uri));
+        }
+        if !matches!(item.content, Content::Ready(_)) {
+            return Err(item.content.not_ready());
         }
         let download = self.issue(item, "GET");
         Ok(DownloadResult {
@@ -446,7 +509,7 @@ impl Transfers {
         let id = uri
             .strip_prefix(URI_PREFIX)
             .or_else(|| uri.strip_prefix(s3::PREFIX))
-            .ok_or(TransferError::Unknown)?;
+            .ok_or_else(|| not_a_reference(uri))?;
         items
             .get_mut(id)
             .filter(|item| {
@@ -510,13 +573,18 @@ impl Transfers {
                 ),
             )
             .await
-            .map_err(|_| TransferError::Storage)?
-            .map_err(|_| TransferError::Unknown);
+            .map_err(|_| {
+                TransferError::Storage(format!(
+                    "reading {uri} did not finish within {} seconds",
+                    self.settings.timeout.as_secs()
+                ))
+            })?
+            .map_err(|error| TransferError::Unknown(format!("{uri}: {error}")));
         }
         let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
         let item = self.owned(&mut items, owner, uri)?;
         let Content::Ready(bytes) = &item.content else {
-            return Err(TransferError::Unknown);
+            return Err(item.content.not_ready());
         };
         let input = ssh_core::transfer::PreparedUpload::from_reader(
             bytes.identity(uri.to_owned()),
@@ -532,7 +600,7 @@ impl Transfers {
         let id = uri
             .strip_prefix(URI_PREFIX)
             .or_else(|| uri.strip_prefix(s3::PREFIX))
-            .ok_or(TransferError::Unknown)?
+            .ok_or_else(|| not_a_reference(uri))?
             .to_owned();
         Ok(input.released_on_success(move || withdraw_delivered(&shared, &id)))
     }
@@ -564,15 +632,15 @@ impl Transfers {
         &self,
         id: &str,
         reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
-    ) -> Result<ssh_core::action::FileIdentity, Failure> {
+    ) -> Result<ssh_core::action::FileIdentity, FileError> {
         let disk = crate::disk::allocate(Arc::clone(&self.staging), None, self.local.is_some())
             .await
-            .map_err(|_| Failure::PublicationUnavailable)?;
+            .map_err(|error| unpublished(format!("Creating a staging file failed: {error}.")))?;
         {
             let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
-            let item = items.get_mut(id).ok_or(Failure::PublicationUnavailable)?;
+            let item = items.get_mut(id).ok_or_else(withdrawn)?;
             if !matches!(item.content, Content::Receiving) {
-                return Err(Failure::PublicationUnavailable);
+                return Err(withdrawn());
             }
             item.active = Some(Arc::clone(&disk));
         }
@@ -583,18 +651,22 @@ impl Transfers {
         };
         {
             let items = self.items.lock().unwrap_or_else(|error| error.into_inner());
-            let item = items.get(id).ok_or(Failure::PublicationUnavailable)?;
-            if item
-                .reference
-                .size
-                .is_some_and(|size| size != snapshot.size)
-                || item
-                    .reference
-                    .digest
-                    .as_ref()
-                    .is_some_and(|expected| expected != &digest)
+            let item = items.get(id).ok_or_else(withdrawn)?;
+            if let Some(size) = item.reference.size
+                && size != snapshot.size
             {
-                return Err(Failure::PublicationUnavailable);
+                return Err(unpublished(format!(
+                    "The declared size is {size} bytes and {} arrived.",
+                    snapshot.size
+                )));
+            }
+            if let Some(expected) = &item.reference.digest
+                && *expected != digest
+            {
+                return Err(unpublished(format!(
+                    "The declared SHA-256 digest is {} and the content has {}.",
+                    expected.value, digest.value
+                )));
             }
         }
         let local = self.local.clone();
@@ -604,19 +676,19 @@ impl Transfers {
         // Publication and its state transition finish together, even if the caller is cancelled.
         tokio::task::spawn_blocking(move || {
             let local_file = match local {
-                Some(local) => Some(
-                    local
-                        .publish(&id, &snapshot)
-                        .map_err(|_| Failure::PublicationUnavailable)?,
-                ),
+                Some(local) => Some(local.publish(&id, &snapshot).map_err(|error| {
+                    unpublished(format!(
+                        "Moving the file into the shared directory failed: {error}."
+                    ))
+                })?),
                 None => None,
             };
             let mut items = items.lock().unwrap_or_else(|error| error.into_inner());
-            let item = items.get_mut(&id).ok_or(Failure::PublicationUnavailable)?;
+            let item = items.get_mut(&id).ok_or_else(withdrawn)?;
             item.complete(snapshot, digest, local_file, clock.now())
         })
         .await
-        .map_err(|_| Failure::PublicationUnavailable)?
+        .map_err(|error| unpublished(format!("The publishing worker failed: {error}.")))?
     }
 
     fn take_ticket(
@@ -629,19 +701,30 @@ impl Transfers {
         let (key, item) = items
             .iter_mut()
             .find(|(_, item)| item.ticket.as_ref().is_some_and(|ticket| ticket.id == id))
-            .ok_or(TransferError::Unknown)?;
-        let ticket = item.ticket.as_ref().ok_or(TransferError::Unknown)?;
-        if item.cleaning
-            || item.withdrawn
-            || self.expired(item)
-            || !bool::from(hash(credential.as_bytes()).ct_eq(&ticket.credential))
-        {
-            return Err(TransferError::Unknown);
+            .ok_or_else(|| {
+                TransferError::Unknown(
+                    "no open link has this address; it was never issued, was already used, was replaced by a newer one, or expired"
+                        .to_owned(),
+                )
+            })?;
+        let ticket = item.ticket.as_ref().ok_or_else(|| self.gone())?;
+        if !bool::from(hash(credential.as_bytes()).ct_eq(&ticket.credential)) {
+            return Err(TransferError::Unknown(format!(
+                "the {HEADER} header does not hold the value issued with this link"
+            )));
+        }
+        if item.cleaning || item.withdrawn || self.expired(item) {
+            return Err(self.gone());
         }
         let bytes = match &item.content {
             Content::Pending if upload && item.upload => None,
             Content::Ready(bytes) if !upload => Some(Arc::clone(bytes)),
-            _ => return Err(TransferError::Unknown),
+            _ => {
+                return Err(TransferError::Unknown(format!(
+                    "this link was issued for {} only",
+                    if upload { "GET" } else { "PUT" }
+                )));
+            }
         };
         item.ticket = None;
         if upload {
@@ -665,7 +748,7 @@ impl Transfers {
         }
         match &item.content {
             Content::Ready(snapshot) => Ok(Some(Arc::clone(snapshot))),
-            _ => Err(TransferError::Unknown),
+            content => Err(content.not_ready()),
         }
     }
 
@@ -792,7 +875,7 @@ impl DownloadSink for Destination {
                         )
                     })?;
                 if item.withdrawn || !matches!(item.content, Content::Pending) || item.upload {
-                    return Err(Failure::PublicationUnavailable.into());
+                    return Err(withdrawn());
                 }
                 item.content = Content::Receiving;
             }
@@ -800,7 +883,7 @@ impl DownloadSink for Destination {
                 store: Arc::clone(&self.store),
                 id: self.id.clone(),
             };
-            Ok(receiving.store.receive(&receiving.id, reader).await?)
+            receiving.store.receive(&receiving.id, reader).await
         })
     }
 }
@@ -829,17 +912,25 @@ pub fn routes(store: Arc<Transfers>) -> Router {
         .with_state(store)
 }
 
-/// The one answer for every link that cannot be used, so that it does not say
-/// which links exist.
-fn unavailable(store: &Transfers) -> axum::response::Response {
+/// The answer for a link that cannot be used, and which check it failed.
+fn unavailable(why: &TransferError) -> axum::response::Response {
     (
         StatusCode::NOT_FOUND,
-        format!(
-            "This link is unknown, already used, replaced by a newer one, or expired, or the request lacks the headers issued with it. Links expire with their file reference, normally {} seconds after it is issued or filled. Request a new link.\n",
-            store.settings.reference_life / 1_000
-        ),
+        format!("This link cannot be used: {why}. Request a new link.\n"),
     )
         .into_response()
+}
+
+fn credential(headers: &HeaderMap) -> Result<&str, TransferError> {
+    headers
+        .get(HEADER)
+        .ok_or_else(|| {
+            TransferError::Unknown(format!(
+                "the request lacks the {HEADER} header issued with it"
+            ))
+        })?
+        .to_str()
+        .map_err(|error| TransferError::Unknown(format!("the {HEADER} header: {error}")))
 }
 
 async fn download(
@@ -847,10 +938,9 @@ async fn download(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let Some(credential) = headers.get(HEADER).and_then(|value| value.to_str().ok()) else {
-        return unavailable(&store);
-    };
-    match store.take_ticket(&id, credential, false) {
+    let ticket =
+        credential(&headers).and_then(|credential| store.take_ticket(&id, credential, false));
+    match ticket {
         Ok(Ticketed {
             id,
             bytes: Some(bytes),
@@ -871,7 +961,8 @@ async fn download(
             }),
         )
             .into_response(),
-        _ => unavailable(&store),
+        Ok(Ticketed { bytes: None, .. }) => unavailable(&Content::Pending.not_ready()),
+        Err(why) => unavailable(&why),
     }
 }
 
@@ -913,29 +1004,40 @@ async fn upload(
     headers: HeaderMap,
     body: Body,
 ) -> axum::response::Response {
-    let Some(credential) = headers.get(HEADER).and_then(|value| value.to_str().ok()) else {
-        return unavailable(&store);
-    };
-    let Ok(Ticketed { id, .. }) = store.take_ticket(&id, credential, true) else {
-        return unavailable(&store);
+    let ticket =
+        credential(&headers).and_then(|credential| store.take_ticket(&id, credential, true));
+    let id = match ticket {
+        Ok(Ticketed { id, .. }) => id,
+        Err(why) => return unavailable(&why),
     };
     let receiving = Receiving {
         store: Arc::clone(&store),
         id,
     };
     let mut reader = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
-    let status = match tokio::time::timeout(
+    let response = match tokio::time::timeout(
         receiving.store.settings.timeout,
         receiving.store.receive(&receiving.id, &mut reader),
     )
     .await
     {
-        Ok(Ok(_)) => StatusCode::NO_CONTENT,
-        _ => StatusCode::BAD_REQUEST,
+        Ok(Ok(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(why)) => {
+            tracing::warn!(%why, "an uploaded file could not be stored");
+            (StatusCode::BAD_REQUEST, format!("{why}\n")).into_response()
+        }
+        Err(_) => (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "The upload did not finish within {} seconds.\n",
+                receiving.store.settings.timeout.as_secs()
+            ),
+        )
+            .into_response(),
     };
     drop(receiving);
     store.sweep().await;
-    status.into_response()
+    response
 }
 
 fn token() -> String {
@@ -1608,7 +1710,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_unusable_link_gets_the_same_answer() {
+    async fn every_unusable_link_says_why() {
         let clock = Arc::new(TestClock::at(1000));
         let store = Arc::new(Transfers::new(clock.clone(), "https://ssh.example").unwrap());
         let caller = owner("caller");
@@ -1644,16 +1746,19 @@ mod tests {
             headers: expired.headers.clone(),
         };
 
-        let told = answer(&unknown).await;
-        assert_eq!(told.0, StatusCode::NOT_FOUND);
-        assert!(told.1.contains("300 seconds"), "{}", told.1);
-        assert_eq!(send(no_header).await, told);
-        for link in [&used, &wrong_header] {
-            assert_eq!(answer(link).await, told);
-        }
+        let refused = async |request: Request<Body>, why: &str| {
+            let (status, told) = send(request).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(told.contains(why), "{told}");
+        };
+        let fields = |link: &Descriptor| request(link, Body::empty());
+        refused(fields(&unknown), "no open link has this address").await;
+        refused(fields(&used), "no open link has this address").await;
+        refused(no_header, "lacks the x-mcp-transfer-credential header").await;
+        refused(fields(&wrong_header), "does not hold the value issued").await;
+        refused(fields(&fetch), "issued for PUT only").await;
         clock.advance(TTL);
-        assert_eq!(answer(&expired).await, told);
-        assert_eq!(answer(&fetch).await, told);
+        refused(fields(&expired), "300 seconds").await;
     }
 
     #[tokio::test]

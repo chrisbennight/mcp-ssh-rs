@@ -140,25 +140,14 @@ pub(crate) enum Payload {
     Upload(PreparedUpload),
 }
 
-/// Longest text quoted from a target, which fits the longest accepted path.
-const QUOTED_BYTES: usize = 4096;
-
-/// Text a target supplied, as data inside a message: of bounded length, in
-/// quotes, and with control characters shown as codes.
+/// Text a target supplied, as data inside a message: whole, in quotes, and
+/// with control characters shown as codes.
 #[must_use]
 pub fn quoted(text: &str) -> String {
-    let kept = text
-        .get(..text.floor_char_boundary(QUOTED_BYTES))
-        .unwrap_or_default();
-    let cut = if kept.len() < text.len() {
-        " (shortened)"
-    } else {
-        ""
-    };
-    format!("{kept:?}{cut}")
+    format!("{text:?}")
 }
 
-/// A failure category, without the target's or the filesystem's own words.
+/// A failure category. The reason goes in [`crate::files::FileError`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {

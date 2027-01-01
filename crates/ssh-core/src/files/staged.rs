@@ -53,7 +53,7 @@ pub(super) async fn write_chunks<const WINDOW: usize>(
                         writes.push(raw.write(handle, offset, chunk.to_vec()));
                         offset = offset.checked_add(count as u64).ok_or(Failure::TooLarge)?;
                     }
-                    Err(_) => result = Err(unreadable_source()),
+                    Err(source) => result = Err(unreadable_source(&source)),
                 }
             }
         }
@@ -129,6 +129,7 @@ pub(super) async fn upload(
     }
     let mut chunk_bytes = 64_u64 << 10;
     let mut packet_bytes = None;
+    let mut write_len = None;
     if version
         .extensions
         .get(russh_sftp::extensions::LIMITS)
@@ -139,7 +140,8 @@ pub(super) async fn upload(
                 .await
                 .map_err(|source| failed("Reading the SFTP limits", &source))?,
         );
-        if let Some(write_len) = limits.write_len {
+        write_len = limits.write_len;
+        if let Some(write_len) = write_len {
             chunk_bytes = chunk_bytes.min(write_len);
         }
         packet_bytes = limits.packet_len;
@@ -183,7 +185,13 @@ pub(super) async fn upload(
                 );
             }
             if chunk_bytes == 0 {
-                return Err(Failure::UnsupportedOperation.into());
+                return Err(FileError::new(
+                    Failure::UnsupportedOperation,
+                    format!(
+                        "The target's SFTP limits leave no room for data: write length {:?}, packet length {packet_bytes:?}.",
+                        write_len
+                    ),
+                ));
             }
             write_chunks::<WRITE_WINDOW>(&raw, &handle, input.reader(), chunk_bytes as usize)
                 .await?;
@@ -199,7 +207,12 @@ pub(super) async fn upload(
                 oldpath: stage.as_str(),
                 newpath: &destination,
             })
-            .map_err(|_| Failure::RemoteIo)?;
+            .map_err(|source| {
+                FileError::new(
+                    Failure::RemoteIo,
+                    format!("Encoding the rename request failed: {source}."),
+                )
+            })?;
             // Retained by the supervisor even if this future is interrupted
             // after the request crosses the wire but before its reply arrives.
             progress.replacing.store(true, Ordering::Release);
@@ -231,6 +244,9 @@ pub(super) async fn upload(
             if let Err(source) = raw.remove(stage.as_str()).await {
                 tracing::warn!(
                     cause = error.cause.code(),
+                    %error,
+                    cleanup = %failed("Removing the temporary file", &source),
+                    stage = stage.as_str(),
                     "staged upload failed and temporary file cleanup was not confirmed"
                 );
                 let removing = format!("Removing {:?}", stage.as_str());

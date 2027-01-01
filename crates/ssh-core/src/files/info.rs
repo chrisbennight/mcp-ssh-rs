@@ -232,10 +232,12 @@ impl DownloadSink for ChecksumSink {
             let mut bytes = 0_u64;
             let mut buffer = vec![0_u8; 64 << 10];
             loop {
-                let read = reader
-                    .read(&mut buffer)
-                    .await
-                    .map_err(|_| Failure::RemoteIo)?;
+                let read = reader.read(&mut buffer).await.map_err(|source| {
+                    FileError::new(
+                        Failure::RemoteIo,
+                        format!("Reading the file failed: {source}."),
+                    )
+                })?;
                 if read == 0 {
                     break;
                 }

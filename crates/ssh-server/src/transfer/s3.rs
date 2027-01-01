@@ -130,12 +130,21 @@ impl Storage {
             .body(body)
             .send()
             .await
-            .map_err(|_| TransferError::Storage)?;
+            .map_err(|error| TransferError::Storage(format!("{:#}", anyhow::Error::from(error))))?;
         if !response.status().is_success() {
-            return Err(TransferError::Storage);
+            return Err(refused(response).await);
         }
         Ok(())
     }
+}
+
+/// What storage answered, whole.
+async fn refused(response: reqwest::Response) -> TransferError {
+    let status = response.status();
+    TransferError::Storage(match response.text().await {
+        Ok(answer) => format!("HTTP {status}: {answer}"),
+        Err(error) => format!("HTTP {status}, then {:#}", anyhow::Error::from(error)),
+    })
 }
 
 fn file_digest(hash: &str) -> Result<FileDigest, TransferError> {
@@ -144,15 +153,19 @@ fn file_digest(hash: &str) -> Result<FileDigest, TransferError> {
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     {
-        return Err(TransferError::Integrity);
+        return Err(TransferError::Integrity(format!(
+            "{hash:?} is not 64 lowercase hexadecimal digits"
+        )));
     }
+    let invalid =
+        |error: &dyn std::fmt::Display| TransferError::Integrity(format!("{hash:?}: {error}"));
     let mut digest = [0u8; 32];
     for (byte, pair) in digest.iter_mut().zip(hash.as_bytes().as_chunks::<2>().0) {
         *byte = u8::from_str_radix(
-            std::str::from_utf8(pair).map_err(|_| TransferError::Integrity)?,
+            std::str::from_utf8(pair).map_err(|error| invalid(&error))?,
             16,
         )
-        .map_err(|_| TransferError::Integrity)?;
+        .map_err(|error| invalid(&error))?;
     }
     Ok(FileDigest {
         algorithm: "sha-256".into(),
@@ -166,7 +179,7 @@ impl Transfers {
         owner: &PrincipalId,
         params: PrepareUpload,
     ) -> Result<PreparedUpload, TransferError> {
-        let storage = self.s3.as_ref().ok_or(TransferError::Unknown)?;
+        let storage = self.s3.as_ref().ok_or_else(no_object_storage)?;
         let hash = params.sha256;
         let id = self
             .reserve(
@@ -212,19 +225,30 @@ impl Transfers {
         owner: &PrincipalId,
         file: File,
     ) -> Result<ssh_core::transfer::PreparedUpload, TransferError> {
-        let storage = self.s3.as_ref().ok_or(TransferError::Unknown)?;
+        let storage = self.s3.as_ref().ok_or_else(no_object_storage)?;
         let id = file
             .uri
             .strip_prefix(PREFIX)
-            .ok_or(TransferError::Unknown)?;
+            .ok_or_else(|| not_a_reference(&file.uri))?;
         let claimed = {
             let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
             let item = self.owned(&mut items, owner, &file.uri)?;
-            if !item.upload || item.reference.size != Some(file.size) {
-                return Err(TransferError::Unknown);
+            if !item.upload {
+                return Err(TransferError::Unknown(
+                    "it was issued for a download, not an upload".to_owned(),
+                ));
+            }
+            if item.reference.size != Some(file.size) {
+                return Err(TransferError::Unknown(format!(
+                    "it was issued for {:?} bytes, not {}",
+                    item.reference.size, file.size
+                )));
             }
             if item.reference.digest.as_ref() != Some(&file_digest(&file.sha256)?) {
-                return Err(TransferError::Integrity);
+                return Err(TransferError::Integrity(format!(
+                    "the reference was issued for another digest than {}",
+                    file.sha256
+                )));
             }
             match item.content {
                 Content::Pending => {
@@ -232,7 +256,7 @@ impl Transfers {
                     true
                 }
                 Content::Ready(_) => false,
-                Content::Receiving => return Err(TransferError::Unknown),
+                Content::Receiving => return Err(item.content.not_ready()),
             }
         };
         // A review retry uses the stored immutable bytes even if the PUT is still valid.
@@ -246,23 +270,18 @@ impl Transfers {
                 .bucket
                 .get_object(Some(&storage.credentials), &key)
                 .sign(GRANT);
-            let response = storage
-                .client
-                .get(url)
-                .send()
-                .await
-                .map_err(|_| TransferError::Storage)?;
+            let response = storage.client.get(url).send().await.map_err(|error| {
+                TransferError::Storage(format!("{:#}", anyhow::Error::from(error)))
+            })?;
             if response.status() != reqwest::StatusCode::OK {
-                return Err(TransferError::Storage);
+                return Err(refused(response).await);
             }
-            let mut reader = StreamReader::new(
-                response
-                    .bytes_stream()
-                    .map_err(|_| std::io::Error::other("object read interrupted")),
-            );
+            let mut reader = StreamReader::new(response.bytes_stream().map_err(|error| {
+                std::io::Error::other(format!("{:#}", anyhow::Error::from(error)))
+            }));
             self.receive(id, &mut reader)
                 .await
-                .map_err(|_| TransferError::Staging)?;
+                .map_err(TransferError::Staging)?;
         }
         self.input(owner, &file.uri).await
     }
@@ -272,17 +291,21 @@ impl Transfers {
         owner: &PrincipalId,
         params: PrepareDownload,
     ) -> Result<PreparedDownload, TransferError> {
-        let storage = self.s3.as_ref().ok_or(TransferError::Unknown)?;
+        let storage = self.s3.as_ref().ok_or_else(no_object_storage)?;
         let uri = params.file.uri;
-        let id = uri.strip_prefix(PREFIX).ok_or(TransferError::Unknown)?;
+        let id = uri
+            .strip_prefix(PREFIX)
+            .ok_or_else(|| not_a_reference(&uri))?;
         let (snapshot, published) = {
             let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
             let item = self.owned(&mut items, owner, &uri)?;
             let Content::Ready(bytes) = &item.content else {
-                return Err(TransferError::Unknown);
+                return Err(item.content.not_ready());
             };
             if item.upload {
-                return Err(TransferError::Unknown);
+                return Err(TransferError::Unknown(
+                    "it was issued for an upload, not a download".to_owned(),
+                ));
             }
             (Arc::clone(bytes), Arc::clone(&item.published))
         };
@@ -293,13 +316,13 @@ impl Transfers {
                 // Only first publication starts a delivery window. An active
                 // snapshot stays charged even if its original window elapsed.
                 let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
-                let item = items.get_mut(id).ok_or(TransferError::Unknown)?;
+                let item = items.get_mut(id).ok_or_else(|| self.gone())?;
                 if item.withdrawn
                     || item.cleaning
                     || item.owner != *owner
                     || !Arc::ptr_eq(&item.published, &published)
                 {
-                    return Err(TransferError::Unknown);
+                    return Err(self.gone());
                 }
                 item.created = self.clock.now();
                 Ok::<_, TransferError>(())
