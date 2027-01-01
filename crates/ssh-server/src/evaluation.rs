@@ -73,13 +73,7 @@ where
         .await
     {
         Ok(recorded) => recorded,
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "audit worker capacity unavailable",
-            )
-                .into_response();
-        }
+        Err(why) => return (StatusCode::SERVICE_UNAVAILABLE, why.to_string()).into_response(),
     };
     match recorded {
         Ok(entry) => (
@@ -92,28 +86,19 @@ where
             }),
         )
             .into_response(),
-        Err(AuditError::EvaluationDecisionUnknown { .. }) => {
-            (StatusCode::NOT_FOUND, "no such readable command decision").into_response()
+        Err(why @ AuditError::EvaluationDecisionUnknown { .. }) => {
+            (StatusCode::NOT_FOUND, why.to_string()).into_response()
         }
-        Err(AuditError::EvaluationConflict { .. }) => (
-            StatusCode::CONFLICT,
-            "evaluation id already has different evidence",
-        )
-            .into_response(),
-        Err(AuditError::DecisionAlreadyEvaluated { .. }) => (
-            StatusCode::CONFLICT,
-            "decision already has evaluation evidence",
-        )
-            .into_response(),
-        Err(why @ AuditError::NotRecorded { .. }) => {
-            (StatusCode::SERVICE_UNAVAILABLE, why.to_string()).into_response()
-        }
-        Err(AuditError::EvaluationFull | AuditError::Full) => {
-            (StatusCode::SERVICE_UNAVAILABLE, "audit capacity reached").into_response()
-        }
+        Err(
+            why @ (AuditError::EvaluationConflict { .. }
+            | AuditError::DecisionAlreadyEvaluated { .. }),
+        ) => (StatusCode::CONFLICT, why.to_string()).into_response(),
+        Err(
+            why @ (AuditError::NotRecorded { .. } | AuditError::EvaluationFull | AuditError::Full),
+        ) => (StatusCode::SERVICE_UNAVAILABLE, why.to_string()).into_response(),
         Err(why) => {
             tracing::error!(%why, evaluation_id, "an evaluation could not be recorded");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, why.to_string()).into_response()
         }
     }
 }

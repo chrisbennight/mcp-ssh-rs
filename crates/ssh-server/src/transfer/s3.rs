@@ -68,7 +68,7 @@ impl Storage {
     where
         F: Fn(&'static str) -> Result<String, std::env::VarError>,
     {
-        use crate::settings::{optional_base_url, required};
+        use crate::settings::{optional_base_url, required, unusable};
         const ENDPOINT: &str = "MCP_SSH_S3_ENDPOINT";
         let Some(endpoint) = optional_base_url(lookup, ENDPOINT)? else {
             return Ok(None);
@@ -82,11 +82,14 @@ impl Storage {
         let region = required(lookup, "MCP_SSH_S3_REGION")?;
         let prefix = required(lookup, "MCP_SSH_S3_PREFIX")?;
         if !component(&bucket) || !component(&region) || !prefix.split('/').all(component) {
-            return Err(SettingsError::Unusable { var: ENDPOINT });
+            return Err(unusable(
+                ENDPOINT,
+                &"the bucket, region and prefix may hold only letters, digits, '.', '_' and '-'",
+            ));
         }
         let build = |url: url::Url| {
             Bucket::new(url, UrlStyle::Path, bucket.clone(), region.clone())
-                .map_err(|_| SettingsError::Unusable { var: ENDPOINT })
+                .map_err(|error| unusable(ENDPOINT, &error))
         };
         Ok(Some(Arc::new(Self {
             signer: build(
@@ -104,7 +107,9 @@ impl Storage {
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(timeout)
                 .build()
-                .map_err(|_| SettingsError::Unusable { var: ENDPOINT })?,
+                .map_err(|error| {
+                    unusable(ENDPOINT, &format!("{:#}", anyhow::Error::from(error)))
+                })?,
         })))
     }
 

@@ -52,7 +52,10 @@ async fn scrape(State(state): State<Export>, headers: HeaderMap) -> Response {
             body,
         )
             .into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(error) => {
+            tracing::error!(%error, "metrics could not be encoded");
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        }
     }
 }
 

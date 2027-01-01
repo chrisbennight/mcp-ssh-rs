@@ -264,6 +264,9 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<Transferred>,
     info: Option<crate::files::FileInfo>,
+    /// What was reported about the run besides its streams and its state.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
 }
 
 /// A file a transfer moved, and which way it went.
@@ -297,9 +300,10 @@ impl Report {
             }
             _ => 0,
         };
-        self.stdout
-            .text
-            .len()
+        self.notes
+            .iter()
+            .map(String::len)
+            .fold(self.stdout.text.len(), usize::saturating_add)
             .saturating_add(self.stderr.text.len())
             .saturating_add(listing)
             .saturating_add(self.moved_file().map_or(0, |file| file.uri.len()))
@@ -307,6 +311,12 @@ impl Report {
 
     pub const fn info(&self) -> Option<&crate::files::FileInfo> {
         self.info.as_ref()
+    }
+
+    /// What was reported about the run besides its streams and its state.
+    #[must_use]
+    pub fn notes(&self) -> &[String] {
+        &self.notes
     }
 
     /// A file this run produced for its caller to fetch. Never an upload's
@@ -393,6 +403,7 @@ impl Outcome {
                 stdout,
                 file: None,
                 info: None,
+                notes: Vec::new(),
                 stderr: Stream {
                     text: String::new(),
                     truncated: false,
@@ -533,6 +544,7 @@ struct Live {
 struct Record {
     file: Option<Transferred>,
     info: Option<crate::files::FileInfo>,
+    notes: Vec<String>,
     stdout: Collected,
     stderr: Collected,
     state: RunState,
@@ -677,6 +689,7 @@ impl Runs {
             record: Mutex::new(Record {
                 file: None,
                 info: None,
+                notes: Vec::new(),
                 stdout: Collected::new(self.limits.output_bytes),
                 stderr: Collected::new(self.limits.output_bytes),
                 state: RunState::Running,
@@ -885,6 +898,7 @@ impl Runs {
             record: Mutex::new(Record {
                 file: None,
                 info: None,
+                notes: Vec::new(),
                 stdout: Collected::new(self.limits.output_bytes),
                 stderr: Collected::new(self.limits.output_bytes),
                 state: RunState::Running,
@@ -932,14 +946,17 @@ impl Runs {
             // parse it back into the vector that was authorized.
             if let Err(source) = channel.exec(true, command.to_wire()).await {
                 {
+                    tracing::warn!(error = %source, run = settled_id.as_str(), "sending a command reported an error");
                     // Not a refusal: a send that reports a failure may still
                     // have put bytes on the wire, and the target may be running
                     // them. Nobody said it did not happen, so nothing here says
                     // so either.
                     let mut record = live.record.lock().unwrap_or_else(|e| e.into_inner());
                     record.state = RunState::Indeterminate;
+                    record
+                        .notes
+                        .push(format!("sending the command failed: {source}"));
                 }
-                drop(source);
                 drop(active);
                 announce(settled_id, live, watcher, reading, completions).await;
                 return;
@@ -961,7 +978,20 @@ impl Runs {
                     message = channel.wait() => message,
                     () = cancellation_requested(&live), if live.cancellation.load(Ordering::Acquire) < 2 => {
                         let sent = tokio::time::timeout(Duration::from_secs(5), channel.signal(russh::Sig::TERM)).await;
-                        live.cancellation.store(if matches!(sent, Ok(Ok(()))) { 2 } else { 3 }, Ordering::Release);
+                        let failed = match sent {
+                            Ok(Ok(())) => None,
+                            Ok(Err(error)) => Some(error.to_string()),
+                            Err(error) => Some(error.to_string()),
+                        };
+                        live.cancellation.store(if failed.is_none() { 2 } else { 3 }, Ordering::Release);
+                        if let Some(error) = failed {
+                            tracing::warn!(error, run = settled_id.as_str(), "the cancellation signal could not be sent");
+                            live.record
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .notes
+                                .push(format!("sending the cancellation signal failed: {error}"));
+                        }
                         continue;
                     }
                 };
@@ -982,7 +1012,41 @@ impl Runs {
                         began = true;
                         record.stderr.push(&data);
                     }
-                    ChannelMsg::ExitSignal { signal_name, .. } => {
+                    ChannelMsg::ExtendedData { data, ext } => {
+                        tracing::warn!(
+                            data_type = ext,
+                            text = %String::from_utf8_lossy(&data),
+                            run = settled_id.as_str(),
+                            "the target sent data that is neither stdout nor stderr"
+                        );
+                        let note = format!(
+                            "the target sent data of type {ext}, neither stdout nor stderr; it is in the service log"
+                        );
+                        if !record.notes.contains(&note) {
+                            record.notes.push(note);
+                        }
+                    }
+                    ChannelMsg::ExitSignal {
+                        signal_name,
+                        core_dumped,
+                        error_message,
+                        ..
+                    } => {
+                        if core_dumped {
+                            record
+                                .notes
+                                .push("the target reported a core dump".to_owned());
+                        }
+                        if let russh::Sig::Custom(name) = &signal_name
+                            && signal_name_of(&signal_name).as_str() != name.as_str()
+                        {
+                            record.notes.push(format!("the signal was {name:?}"));
+                        }
+                        if !error_message.is_empty() {
+                            record
+                                .notes
+                                .push(format!("the target said {error_message:?}"));
+                        }
                         ending = Some(RunState::Signaled {
                             signal: signal_name_of(&signal_name),
                         });
@@ -1427,7 +1491,7 @@ async fn announce(
         if error.is_panic() {
             std::panic::resume_unwind(error.into_panic());
         }
-        tracing::error!("completion recording worker was stopped");
+        tracing::error!(%error, "completion recording worker was stopped");
     }
 }
 
@@ -1449,20 +1513,23 @@ async fn supervise_transfer<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, crate::files::FileError>> + Send + 'static,
     timeout: Duration,
 ) -> Result<T, crate::files::FileError> {
+    use crate::files::FileError;
     use crate::transfer::Failure;
     let mut workers = tokio::task::JoinSet::new();
     workers.spawn(work);
     match tokio::time::timeout(timeout, workers.join_next()).await {
         Ok(Some(Ok(result))) => result,
-        Ok(Some(Err(_))) | Ok(None) => {
-            // A panic payload can contain target or storage data. Only the
-            // bounded failure category belongs in logs and caller responses.
-            tracing::error!("transfer worker ended unexpectedly");
-            Err(Failure::WorkerStopped.into())
+        Ok(Some(Err(error))) => {
+            tracing::error!(%error, "transfer worker ended unexpectedly");
+            Err(FileError::new(Failure::WorkerStopped, format!("{error}.")))
         }
+        Ok(None) => Err(Failure::WorkerStopped.into()),
         Err(_) => {
             workers.shutdown().await;
-            Err(Failure::TimedOut.into())
+            Err(FileError::new(
+                Failure::TimedOut,
+                format!("It was allowed {} seconds.", timeout.as_secs_f64()),
+            ))
         }
     }
 }
@@ -1481,6 +1548,7 @@ fn snapshot_of(id: &RunId, live: &Live) -> Outcome {
         stderr: record.stderr.snapshot(),
         file: record.file.clone(),
         info: record.info.clone(),
+        notes: record.notes.clone(),
     };
     let stdout = Arc::clone(&record.stdout.kept);
     let stderr = Arc::clone(&record.stderr.kept);
@@ -1547,6 +1615,7 @@ mod tests {
             record: Mutex::new(Record {
                 file: None,
                 info: None,
+                notes: Vec::new(),
                 stdout,
                 stderr: Collected::new(1 << 20),
                 state: RunState::Running,
@@ -1604,6 +1673,7 @@ mod tests {
                 sha256: String::new(),
             })),
             info: None,
+            notes: Vec::new(),
         };
         assert_eq!(report.held_bytes(), 1000);
     }
@@ -1616,6 +1686,7 @@ mod tests {
             record: Mutex::new(Record {
                 file: None,
                 info: None,
+                notes: Vec::new(),
                 stdout,
                 stderr: Collected::new(4096),
                 state: RunState::Exited { code: 0 },
@@ -1670,6 +1741,7 @@ mod tests {
             record: Mutex::new(Record {
                 file: None,
                 info: None,
+                notes: Vec::new(),
                 stdout: Collected::new(16),
                 stderr: Collected::new(16),
                 state: RunState::Running,
@@ -1708,13 +1780,16 @@ mod tests {
     #[tokio::test]
     async fn transfer_supervision_reports_panics_and_drops_timed_out_work() {
         use crate::transfer::Failure;
-        assert_eq!(
-            supervise_transfer::<()>(
-                async { panic!("synthetic worker failure") },
-                Duration::from_secs(1)
-            )
-            .await,
-            Err(Failure::WorkerStopped.into())
+        let stopped = supervise_transfer::<()>(
+            async { panic!("synthetic worker failure") },
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stopped.cause, Failure::WorkerStopped);
+        assert!(
+            stopped.to_string().contains("synthetic worker failure"),
+            "{stopped}"
         );
         let (dropped, observed) = tokio::sync::oneshot::channel();
         struct Guard(Option<tokio::sync::oneshot::Sender<()>>);
@@ -1734,7 +1809,7 @@ mod tests {
             Duration::from_millis(10),
         )
         .await;
-        assert_eq!(result, Err(Failure::TimedOut.into()));
+        assert_eq!(result.unwrap_err().cause, Failure::TimedOut);
         assert!(
             observed.await.is_ok(),
             "timeout returned before worker resources were released"

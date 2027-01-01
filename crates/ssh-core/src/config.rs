@@ -27,14 +27,16 @@ impl Config {
         let raw = match lookup(Self::LISTEN_VAR) {
             Ok(raw) => raw,
             Err(VarError::NotPresent) => Self::DEFAULT_LISTEN.to_owned(),
-            Err(VarError::NotUnicode(_)) => {
+            Err(error @ VarError::NotUnicode(_)) => {
                 return Err(ConfigError::Invalid {
                     var: Self::LISTEN_VAR,
+                    why: error.to_string(),
                 });
             }
         };
-        let listen: SocketAddr = raw.parse().map_err(|_| ConfigError::Invalid {
+        let listen: SocketAddr = raw.parse().map_err(|error| ConfigError::Invalid {
             var: Self::LISTEN_VAR,
+            why: format!("{raw:?}: {error}"),
         })?;
         // Port 0 parses and binds, to a port the kernel picks. The healthcheck
         // is a separate process reading the same configuration, so it would
@@ -52,8 +54,8 @@ impl Config {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
-    #[error("{var} must be an address in host:port form")]
-    Invalid { var: &'static str },
+    #[error("{var} must be an address in host:port form: {why}")]
+    Invalid { var: &'static str, why: String },
     #[error("{var} must name a fixed port; port 0 cannot be probed by the healthcheck")]
     EphemeralPort { var: &'static str },
 }
@@ -88,11 +90,6 @@ mod tests {
     #[test]
     fn refuses_to_start_on_an_unparseable_address() {
         let err = Config::from_lookup(|_| Ok("not-an-address".to_owned())).unwrap_err();
-        assert_eq!(
-            err,
-            ConfigError::Invalid {
-                var: Config::LISTEN_VAR
-            }
-        );
+        assert!(err.to_string().contains("not-an-address"), "{err}");
     }
 }

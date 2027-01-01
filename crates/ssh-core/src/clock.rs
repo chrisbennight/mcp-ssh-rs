@@ -62,7 +62,7 @@ impl SystemClock {
     /// start: without this clock there is no working expiry, and a session that
     /// never ages is worse than a service that does not come up.
     pub fn new() -> Result<Self, ClockUnavailable> {
-        let origin = boot_millis().ok_or(ClockUnavailable)?;
+        let origin = boot_millis().map_err(ClockUnavailable)?;
         Ok(Self {
             origin,
             last_good: AtomicU64::new(0),
@@ -71,14 +71,14 @@ impl SystemClock {
 }
 
 /// The clock a session's lifetime depends on could not be read.
-#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
-#[error("CLOCK_BOOTTIME could not be read, so session expiry cannot be enforced")]
-pub struct ClockUnavailable;
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+#[error("CLOCK_BOOTTIME could not be read, so session expiry cannot be enforced: {0}")]
+pub struct ClockUnavailable(String);
 
 impl Clock for SystemClock {
     fn now(&self) -> Millis {
         match boot_millis() {
-            Some(reading) => {
+            Ok(reading) => {
                 // Saturating: the source does not move backwards, so this
                 // cannot underflow — but underflow is the failure this type
                 // exists to prevent, so it does not rest on an argument.
@@ -86,21 +86,25 @@ impl Clock for SystemClock {
                 self.last_good.store(elapsed, Ordering::SeqCst);
                 elapsed
             }
-            None => self.last_good.load(Ordering::SeqCst),
+            Err(error) => {
+                tracing::warn!(
+                    error,
+                    "CLOCK_BOOTTIME could not be read; using its last reading"
+                );
+                self.last_good.load(Ordering::SeqCst)
+            }
         }
     }
 }
 
 /// Milliseconds since boot, including time spent suspended.
-fn boot_millis() -> Option<Millis> {
-    let time = clock_gettime(ClockId::CLOCK_BOOTTIME).ok()?;
-    let seconds = u64::try_from(time.tv_sec()).ok()?;
-    let nanos = u64::try_from(time.tv_nsec()).ok()?;
-    Some(
-        seconds
-            .saturating_mul(1_000)
-            .saturating_add(nanos / 1_000_000),
-    )
+fn boot_millis() -> Result<Millis, String> {
+    let time = clock_gettime(ClockId::CLOCK_BOOTTIME).map_err(|error| error.to_string())?;
+    let seconds = u64::try_from(time.tv_sec()).map_err(|error| error.to_string())?;
+    let nanos = u64::try_from(time.tv_nsec()).map_err(|error| error.to_string())?;
+    Ok(seconds
+        .saturating_mul(1_000)
+        .saturating_add(nanos / 1_000_000))
 }
 
 /// A shared clock is still a clock.

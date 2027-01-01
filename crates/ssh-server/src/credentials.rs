@@ -28,6 +28,8 @@ const PREFIX: &str = "MCP_SSH_CREDENTIAL_";
 /// depend on when it was asked.
 pub struct EnvCredentials {
     held: HashMap<String, Secret<String>>,
+    /// Why a credential that was given cannot be used, by variable.
+    unusable: HashMap<String, String>,
 }
 
 /// Startup diagnostics contain credential identifiers, never key material.
@@ -60,7 +62,10 @@ impl EnvCredentials {
                 Some((suffix.to_owned(), Secret::new(value)))
             })
             .collect();
-        Self { held }
+        Self {
+            held,
+            unusable: HashMap::new(),
+        }
     }
 
     /// The variable name a credential reference is read from.
@@ -126,12 +131,13 @@ impl EnvCredentials {
                     named.join(", ")
                 ));
             } else if let Some(held) = self.held.get(&variable) {
-                if !usable_credential(held) {
+                if let Err(why) = usable_credential(held) {
                     self.held.remove(&variable);
                     diagnostics.unavailable.push(format!(
-                        "{} names {PREFIX}{variable}, which is not a private key this service can use",
+                        "{} names {PREFIX}{variable}, which is not a private key this service can use: {why}",
                         named.join(", ")
                     ));
+                    self.unusable.insert(variable, why);
                 }
             } else {
                 diagnostics.unavailable.push(format!(
@@ -146,21 +152,24 @@ impl EnvCredentials {
 
 impl CredentialSource for EnvCredentials {
     async fn fetch(&self, reference: &CredentialRef) -> Result<Secret<String>, CredentialError> {
-        self.held
-            .get(&Self::variable(reference))
-            .cloned()
-            .ok_or_else(|| {
-                // Logged rather than returned: the operator needs to know which
-                // registry entry has no credential behind it, and the caller
-                // needs only to be refused. The reference is a name, not a
-                // value, so recording it costs nothing.
-                tracing::warn!(
-                    reference = reference.as_str(),
-                    variable = format!("{PREFIX}{}", Self::variable(reference)),
-                    "the credential for the requested account is unavailable"
-                );
-                CredentialError::NotFound
-            })
+        let variable = Self::variable(reference);
+        self.held.get(&variable).cloned().ok_or_else(|| {
+            let why = self
+                .unusable
+                .get(&variable)
+                .map_or(CredentialError::NotFound, |detail| {
+                    CredentialError::Unusable {
+                        detail: detail.clone(),
+                    }
+                });
+            tracing::warn!(
+                %why,
+                reference = reference.as_str(),
+                variable = format!("{PREFIX}{variable}"),
+                "the credential for the requested account is unavailable"
+            );
+            why
+        })
     }
 }
 
@@ -212,8 +221,7 @@ mod tests {
     }
 
     /// A registry entry with no credential behind it is refused rather than
-    /// attempted. Which entry it was goes to the log, where the operator can
-    /// act on it, rather than to the caller, who cannot.
+    /// attempted.
     #[tokio::test]
     async fn a_credential_this_deployment_does_not_hold_is_refused() {
         let source = source(&[("MCP_SSH_CREDENTIAL_DNS2_READONLY", "another-key")]);
@@ -309,13 +317,13 @@ mod tests {
 
         let report = source.check_registry(&registry_naming(&[("dns1", "mcp-ssh/dns1/readonly")]));
         assert!(report.collisions.is_empty());
-        assert_eq!(
+        assert!(matches!(
             source
                 .fetch(&reference("mcp-ssh/dns1/readonly"))
                 .await
                 .unwrap_err(),
-            CredentialError::NotFound
-        );
+            CredentialError::Unusable { .. }
+        ));
         let wrong = report.unavailable;
         let said = wrong.join("; ");
         assert_eq!(wrong.len(), 1, "{said}");

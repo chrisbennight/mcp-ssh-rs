@@ -27,7 +27,10 @@ impl Sink {
                 .strip_prefix("file:")
                 .filter(|path| !path.is_empty())
                 .map(|path| Self::File(PathBuf::from(path)))
-                .ok_or(ProcessError::Invalid { var }),
+                .ok_or_else(|| ProcessError::Invalid {
+                    var,
+                    value: value.to_owned(),
+                }),
         }
     }
 
@@ -118,12 +121,14 @@ impl ProcessOptions {
     where
         F: Fn(&'static str) -> Result<String, VarError>,
     {
-        let transport = match read(lookup, Self::TRANSPORT_VAR)?.as_deref() {
+        let transport = read(lookup, Self::TRANSPORT_VAR)?;
+        let transport = match transport.as_deref() {
             None | Some("http") => Transport::Http,
             Some("stdio") => Transport::Stdio,
-            _ => {
+            Some(value) => {
                 return Err(ProcessError::Invalid {
                     var: Self::TRANSPORT_VAR,
+                    value: value.to_owned(),
                 });
             }
         };
@@ -193,14 +198,18 @@ where
     match lookup(var) {
         Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
         Err(VarError::NotPresent) => Ok(None),
-        _ => Err(ProcessError::Invalid { var }),
+        Ok(value) => Err(ProcessError::Invalid { var, value }),
+        Err(VarError::NotUnicode(value)) => Err(ProcessError::Invalid {
+            var,
+            value: value.to_string_lossy().into_owned(),
+        }),
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProcessError {
-    #[error("{var} has an unsupported value")]
-    Invalid { var: &'static str },
+    #[error("{var} has an unsupported value: {value:?}")]
+    Invalid { var: &'static str, value: String },
     #[error("stdio requires MCP_SSH_AUDIT_SINK=file:<path>")]
     StdioAuditFile,
     #[error("stdio reserves stdout for MCP; choose stderr or a file for diagnostics")]

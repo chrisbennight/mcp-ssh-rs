@@ -155,7 +155,7 @@ async fn service_errors_use_diagnostics_without_polluting_the_audit_stream() {
         record
             .pointer("/fields/error")
             .and_then(serde_json::Value::as_str)
-            == Some("parsing the registry")
+            .is_some_and(|error| error.starts_with("parsing the registry: "))
     }));
 }
 
@@ -334,10 +334,11 @@ async fn unavailable_account_keys_do_not_stop_startup_or_other_accounts() {
                 result.get("isError").and_then(serde_json::Value::as_bool),
                 Some(true)
             );
+            let told = result.to_string();
+            assert!(told.contains("credential"), "{told}");
             assert!(
-                result
-                    .to_string()
-                    .contains("the credential for that role is unavailable")
+                role != "malformed" || told.contains("not a private key this service can use"),
+                "{told}"
             );
         }
     }

@@ -74,7 +74,7 @@ pub(crate) async fn admit(State(limits): State<Limits>, request: Request, next: 
         .await
     {
         Ok(Ok(body)) => body,
-        Ok(Err(StatusCode::PAYLOAD_TOO_LARGE)) => {
+        Ok(Err((StatusCode::PAYLOAD_TOO_LARGE, _))) => {
             return refuse(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!(
@@ -83,8 +83,18 @@ pub(crate) async fn admit(State(limits): State<Limits>, request: Request, next: 
                 ),
             );
         }
-        Ok(Err(status)) => return refuse(status, "MCP request body was refused"),
-        Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "MCP request body timed out"),
+        Ok(Err((status, why))) => {
+            return refuse(status, format!("MCP request body could not be read: {why}"));
+        }
+        Err(_) => {
+            return refuse(
+                StatusCode::REQUEST_TIMEOUT,
+                format!(
+                    "MCP request body did not arrive within {} seconds",
+                    limits.read_within.as_secs_f64()
+                ),
+            );
+        }
     };
     let poll_permit = if is_poll(&body) {
         match Arc::clone(&limits.polls).try_acquire_owned() {
@@ -135,17 +145,17 @@ fn is_poll(bytes: &[u8]) -> bool {
     })
 }
 
-async fn collect(body: Body, limit: usize) -> Result<Vec<u8>, StatusCode> {
+async fn collect(body: Body, limit: usize) -> Result<Vec<u8>, (StatusCode, String)> {
     let mut stream = body.into_data_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+        let chunk = chunk.map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:?}")))?;
         if bytes
             .len()
             .checked_add(chunk.len())
             .is_none_or(|size| size > limit)
         {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, String::new()));
         }
         bytes.extend_from_slice(&chunk);
     }

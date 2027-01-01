@@ -149,7 +149,7 @@ impl Webhook {
             // notifier accumulating tasks.
             .timeout(Duration::from_secs(5))
             .build()
-            .map_err(|_| NotifierError::Client)?;
+            .map_err(NotifierError::Client)?;
         Ok(Self { endpoint, client })
     }
 }
@@ -165,16 +165,24 @@ impl Notifier for Webhook {
             match client.post(endpoint).json(&note).send().await {
                 Ok(response) if response.status().is_success() => {}
                 Ok(response) => {
+                    let status = response.status();
+                    let answer = match response.text().await {
+                        Ok(text) => text,
+                        Err(error) => format!("the answer could not be read: {error:?}"),
+                    };
                     tracing::warn!(
-                        status = %response.status(),
+                        %status,
+                        answer,
                         request = note.request,
                         "a notifier refused a note; the request is still on the dashboard"
                     );
                 }
-                Err(_) => {
-                    // The error is not logged: a client error can carry the URL,
-                    // and an endpoint may embed a token in its path.
+                Err(error) => {
+                    // The address is the one thing left out. It can itself be
+                    // the credential for the channel it posts to.
+                    let error = error.without_url();
                     tracing::warn!(
+                        ?error,
                         request = note.request,
                         "a note could not be delivered; the request is still on the dashboard"
                     );
@@ -188,8 +196,8 @@ impl Notifier for Webhook {
 pub enum NotifierError {
     #[error("the notifier endpoint must use http or https")]
     NotHttp,
-    #[error("the notifier's http client could not be built")]
-    Client,
+    #[error("the notifier's http client could not be built: {0:?}")]
+    Client(#[source] reqwest::Error),
 }
 
 #[cfg(test)]

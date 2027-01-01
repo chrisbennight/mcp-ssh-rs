@@ -207,13 +207,14 @@ struct KeyCache {
     set: Option<JwkSet>,
     fetched_at: Option<Instant>,
     unknown_key_until: Option<Instant>,
-    /// When the issuer may be asked again after a fetch that failed.
+    /// When the issuer may be asked again after a fetch that failed, and why
+    /// it failed.
     ///
     /// A fetch that errors, answers with something unparseable, or answers
     /// with too much is as good a reason not to ask again immediately as a
     /// key that was not in the answer. Without this, a key set that is down
     /// turns every request into another attempt at it.
-    unavailable_until: Option<Instant>,
+    unavailable: Option<(Instant, IdentityError)>,
 }
 
 impl IssuerKeys {
@@ -226,7 +227,7 @@ impl IssuerKeys {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
-            .map_err(|_| IngressError::HttpClient)?;
+            .map_err(IngressError::HttpClient)?;
         Ok(Self {
             settings,
             client,
@@ -253,12 +254,14 @@ impl IssuerKeys {
             Ok(fetched) => fetched,
             Err(why) => {
                 let mut cache = self.keys.write().await;
-                cache.unavailable_until = Instant::now().checked_add(UNKNOWN_KEY_COOLDOWN);
+                cache.unavailable = Instant::now()
+                    .checked_add(UNKNOWN_KEY_COOLDOWN)
+                    .map(|until| (until, why.clone()));
                 return Err(why);
             }
         };
         let mut cache = self.keys.write().await;
-        cache.unavailable_until = None;
+        cache.unavailable = None;
         cache.set = Some(fetched);
         cache.fetched_at = Some(Instant::now());
         let found = cache
@@ -266,7 +269,7 @@ impl IssuerKeys {
             .as_ref()
             .and_then(|set| set.find(key_id))
             .cloned()
-            .ok_or(IdentityError::UnknownKey);
+            .ok_or_else(|| IdentityError::UnknownKey(key_id.to_owned()));
         if found.is_err() {
             cache.unknown_key_until = Instant::now().checked_add(UNKNOWN_KEY_COOLDOWN);
         }
@@ -287,47 +290,54 @@ impl IssuerKeys {
             // A key that is missing from a fresh set is missing. Fetching again
             // immediately would let unknown key identifiers drive traffic at
             // the issuer.
-            Lookup::Missing { may_refetch: false } => Some(Err(IdentityError::UnknownKey)),
+            Lookup::Missing { may_refetch: false } => {
+                Some(Err(IdentityError::UnknownKey(key_id.to_owned())))
+            }
             // Only where the answer would have to come from a fetch does a key
             // set that just failed to answer matter: the caller is refused
             // either way, and the difference is whether being refused costs the
             // issuer another request.
             Lookup::Missing { may_refetch: true } | Lookup::Stale => cache
-                .unavailable_until
-                .is_some_and(|until| until > now)
-                .then_some(Err(IdentityError::KeysUnavailable)),
+                .unavailable
+                .as_ref()
+                .filter(|(until, _)| *until > now)
+                .map(|(_, why)| Err(why.clone())),
         }
     }
 
     async fn fetch_keys(&self) -> Result<JwkSet, IdentityError> {
+        let url = &self.settings.jwks_url;
+        let failed = |why: String| IdentityError::KeysUnavailable(format!("{url}: {why}"));
         let mut response = self
             .client
-            .get(self.settings.jwks_url.clone())
+            .get(url.clone())
             .send()
             .await
-            .map_err(|_| IdentityError::KeysUnavailable)?;
-        if !response.status().is_success() {
-            return Err(IdentityError::KeysUnavailable);
-        }
+            .map_err(|error| failed(format!("{:#}", anyhow::Error::from(error))))?;
+        let status = response.status();
         // Read in bounded pieces rather than whole: a body is only trusted
         // after it has been parsed, and a response of any size at all can be
         // sent by whatever actually answered on that address.
         let mut body: Vec<u8> = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| IdentityError::KeysUnavailable)?
-        {
-            let total = body
-                .len()
-                .checked_add(chunk.len())
-                .ok_or(IdentityError::KeysUnavailable)?;
-            if total > MAXIMUM_JWKS_BYTES {
-                return Err(IdentityError::KeysUnavailable);
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            failed(format!(
+                "HTTP {status}, then {:#}",
+                anyhow::Error::from(error)
+            ))
+        })? {
+            if body.len().saturating_add(chunk.len()) > MAXIMUM_JWKS_BYTES {
+                return Err(failed(format!(
+                    "HTTP {status} with an answer over {MAXIMUM_JWKS_BYTES} bytes, which was not read"
+                )));
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body).map_err(|_| IdentityError::KeysUnavailable)
+        let answer = || String::from_utf8_lossy(&body);
+        if !status.is_success() {
+            return Err(failed(format!("HTTP {status}: {}", answer())));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|error| failed(format!("HTTP {status}, {error}: {}", answer())))
     }
 }
 
@@ -404,13 +414,20 @@ impl AuthentikVerifier {
         &self,
         token: &str,
     ) -> Result<(PrincipalId, Option<String>), IdentityError> {
-        let header = decode_header(token).map_err(|_| IdentityError::Unverifiable)?;
+        let refused = |why: String| IdentityError::Unverifiable(why);
+        let header = decode_header(token).map_err(|error| refused(error.to_string()))?;
         if header.alg != Algorithm::RS256 {
-            return Err(IdentityError::Unverifiable);
+            return Err(refused(format!(
+                "it is signed with {:?} and only RS256 is accepted",
+                header.alg
+            )));
         }
-        let key_id = header.kid.ok_or(IdentityError::Unverifiable)?;
+        let key_id = header
+            .kid
+            .ok_or_else(|| refused("it does not name its signing key".to_owned()))?;
         let jwk = self.keys.key(&key_id).await?;
-        let key = DecodingKey::from_jwk(&jwk).map_err(|_| IdentityError::Unverifiable)?;
+        let key = DecodingKey::from_jwk(&jwk)
+            .map_err(|error| refused(format!("signing key {key_id} cannot be used: {error}")))?;
 
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[self.keys.settings.issuer.as_str()]);
@@ -418,12 +435,16 @@ impl AuthentikVerifier {
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         validation.leeway = CLOCK_SKEW;
         let claims = decode::<AuthentikClaims>(token, &key, &validation)
-            .map_err(|_| IdentityError::Unverifiable)?
+            .map_err(|error| refused(error.to_string()))?
             .claims;
         if claims.act.sub != self.actor {
-            return Err(IdentityError::Unverifiable);
+            return Err(refused(format!(
+                "it was obtained by {:?} and only {:?} is accepted",
+                claims.act.sub, self.actor
+            )));
         }
-        let principal = PrincipalId::parse(&claims.sub).map_err(|_| IdentityError::Unverifiable)?;
+        let principal = PrincipalId::parse(&claims.sub)
+            .map_err(|error| refused(format!("its subject {:?}: {error}", claims.sub)))?;
         let program = claims.act.act.get("sub").and_then(|sub| sub.as_str());
         Ok((principal, program.map(str::to_owned)))
     }
@@ -442,19 +463,19 @@ pub enum IngressError {
     JwksNotHttp,
     #[error("the identity key set URL must have a host and no credentials, query, or fragment")]
     JwksUrlUnusable,
-    #[error("the identity key fetcher could not be built")]
-    HttpClient,
+    #[error("the identity key fetcher could not be built: {0:?}")]
+    HttpClient(#[source] reqwest::Error),
 }
 
 /// A request did not carry an identity this service could verify.
-#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum IdentityError {
-    #[error("the token did not verify")]
-    Unverifiable,
-    #[error("the token names a key its issuer does not publish")]
-    UnknownKey,
-    #[error("the issuer's keys could not be read")]
-    KeysUnavailable,
+    #[error("the token did not verify: {0}")]
+    Unverifiable(String),
+    #[error("the token names key {0:?}, which its issuer does not publish")]
+    UnknownKey(String),
+    #[error("the issuer's keys could not be read from {0}")]
+    KeysUnavailable(String),
 }
 
 /// What the ingress layer needs to admit a request.
@@ -511,29 +532,27 @@ pub async fn require_mcp(
 ) -> Response {
     // MCP clients use a non-browser HTTP transport in both supported modes.
     if request.headers().contains_key(header::ORIGIN) {
-        // Keep the response generic; the operator gets the reason in the log.
         tracing::warn!("refused a request carrying Origin; no browser is a legitimate caller");
-        return unauthorized();
+        return unauthorized("requests carrying an Origin header are not accepted");
     }
-    // Every refusal says in the log which check refused it, and none of them
-    // say so on the wire. A wrong credential during a rotation and a gateway
-    // that cannot be reached are the same answer to a caller and completely
-    // different problems for whoever is on call; the log is where that
-    // difference belongs. No credential is logged, only which check it failed.
+    // Every refusal says which check refused it, in the log and in the reply.
+    // A wrong credential during a rotation and a gateway that cannot be reached
+    // are completely different problems. No credential is repeated, only which
+    // check it failed.
     let Some(presented) = bearer(request.headers()) else {
         tracing::warn!("refused a request with no usable Authorization: Bearer header");
-        return unauthorized();
+        return unauthorized("the request has no single, usable Authorization: Bearer header");
     };
     if !ingress.bearers.accepts(presented.as_bytes()) {
         let Some(authentik) = &ingress.authentik else {
             tracing::warn!("refused a request presenting a bearer that is not configured");
-            return unauthorized();
+            return unauthorized("the bearer is not the configured one");
         };
         let (principal, program) = match authentik.verify(presented).await {
             Ok(caller) => caller,
             Err(why) => {
                 tracing::warn!(%why, "refused a request whose bearer is neither configured nor a valid Authentik token");
-                return unauthorized();
+                return unauthorized(&format!("the bearer is not the configured one, and {why}"));
             }
         };
         tracing::info!(user = principal.as_str(), program, "gateway login accepted");
@@ -544,12 +563,10 @@ pub async fn require_mcp(
     }
     let principal = match &ingress.identity {
         IdentitySource::Standalone(principal) => principal.clone(),
-        IdentitySource::Gateway => {
-            let Ok(principal) = PrincipalId::parse(SHARED_KEY_CALLER) else {
-                return unauthorized();
-            };
-            principal
-        }
+        IdentitySource::Gateway => match PrincipalId::parse(SHARED_KEY_CALLER) {
+            Ok(principal) => principal,
+            Err(why) => return unauthorized(&why.to_string()),
+        },
     };
     request
         .extensions_mut()
@@ -584,8 +601,11 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     value.to_str().ok()
 }
 
-fn unauthorized() -> Response {
-    let mut response = refuse(StatusCode::UNAUTHORIZED, "MCP authentication is required");
+fn unauthorized(why: &str) -> Response {
+    let mut response = refuse(
+        StatusCode::UNAUTHORIZED,
+        &format!("MCP authentication is required: {why}"),
+    );
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,
         header::HeaderValue::from_static("Bearer"),
@@ -593,8 +613,8 @@ fn unauthorized() -> Response {
     response
 }
 
-/// One shape of refusal, saying nothing about which check failed.
-fn refuse(status: StatusCode, message: &'static str) -> Response {
+/// One shape of refusal.
+fn refuse(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(serde_json::json!({ "error": message }))).into_response()
 }
 
@@ -937,20 +957,36 @@ mod tests {
             ),
         ];
 
-        // Compared whole and against each other, not just against a status: a
-        // refusal that named which check failed would still be a 401, and the
-        // point of one answer is that a caller cannot tell which part of its
-        // request to change next.
-        let mut answers: Vec<(&str, Answer)> = Vec::new();
         for (what, headers) in cases {
             let answer = call(&ingress, headers).await;
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "admitted {what}");
-            answers.push((what, answer));
+            let why = match what {
+                "another outermost actor" => "was obtained by",
+                "a key the issuer does not publish" => "some-other-key",
+                "claims another token's signature covers" => "InvalidSignature",
+                _ => "MCP authentication is required: ",
+            };
+            assert!(answer.body.contains(why), "{what}: {}", answer.body);
         }
-        let mut answers = answers.iter();
-        let (first_case, first) = answers.next().expect("the case list is not empty");
-        for (what, answer) in answers {
-            assert_eq!(answer, first, "{what} is distinguishable from {first_case}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_key_fetch_returns_its_cause_and_repeats_it_while_waiting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let routes = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(|| async { (StatusCode::BAD_GATEWAY, "issuer is restarting") }),
+        );
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let url = format!("http://{address}/jwks");
+        let ingress = ingress_over(Url::parse(&url).unwrap());
+        for _ in 0..2 {
+            let answer = call(&ingress, sending(&valid_token())).await;
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+            for part in [url.as_str(), "502", "issuer is restarting"] {
+                assert!(answer.body.contains(part), "{}", answer.body);
+            }
         }
     }
 
@@ -1131,10 +1167,8 @@ mod tests {
             ],
         )
         .await;
-        // Refused exactly as anything else that is not the gateway: a caller
-        // learns that it was refused, not which check refused it.
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(answer, call(&ingress, vec![]).await);
+        assert!(answer.body.contains("Origin"), "{}", answer.body);
     }
 
     /// Rotation is the reason there are two bearers: both work while the

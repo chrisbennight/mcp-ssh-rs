@@ -415,6 +415,11 @@ pub async fn serve(
             };
             if failure.is_none() {
                 failure = error;
+            } else if let Some(error) = error {
+                tracing::error!(
+                    error = format!("{error:#}"),
+                    "another server task also failed"
+                );
             }
         }
     };
