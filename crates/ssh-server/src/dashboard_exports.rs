@@ -137,7 +137,7 @@ pub(crate) async fn export_view(Query(request): Query<ViewRequest>) -> Response 
         ),
         Err(error) => {
             tracing::error!(%error,"view definition could not be rendered");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
         }
     }
 }
@@ -251,12 +251,13 @@ where
         .await;
         let page = match result {
             Ok(Ok(page)) => page,
-            _ => {
+            failed => {
+                let why = match failed {
+                    Ok(Err(why)) => why.to_string(),
+                    _ => "the 15-second deadline was reached".to_owned(),
+                };
                 incomplete = true;
-                coverage.push(
-                    "Preparation stopped because a source read failed or the deadline was reached."
-                        .to_owned(),
-                );
+                coverage.push(format!("Preparation stopped: {why}."));
                 break;
             }
         };
@@ -293,7 +294,7 @@ where
                 Ok(bytes) => bytes,
                 Err(error) => {
                     tracing::error!(%error,"operation evidence could not be rendered");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
                 }
             };
             if operations.len() >= MAX_OPERATIONS || charge.saturating_add(bytes.len()) > MAX_BYTES
@@ -320,7 +321,13 @@ where
         query = next;
     }
     if source.is_empty() || operations.is_empty() && incomplete {
-        return (StatusCode::SERVICE_UNAVAILABLE,"Export failed because the evidence source could not complete the query. Narrow the range or retry.").into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "Export failed because the evidence source could not complete the query. {} Narrow the range or retry.",
+                coverage.join(" ")
+            ),
+        ).into_response();
     }
     let exported = operations
         .iter()
@@ -382,7 +389,7 @@ where
             .into_response(),
         Err(error) => {
             tracing::error!(%error,"evidence export could not be rendered");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
         }
     }
 }

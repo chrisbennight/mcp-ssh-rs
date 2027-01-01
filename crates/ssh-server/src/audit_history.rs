@@ -144,8 +144,8 @@ pub trait ReadsAudit: Send + Sync {
         query: &'a OperationQuery,
     ) -> Pin<Box<dyn Future<Output = Result<TranscriptPage, ReadError>> + Send + 'a>> {
         Box::pin(async move {
-            let session =
-                SessionId::parse(&query.filters.session).map_err(|_| ReadError::NotConfigured)?;
+            let session = SessionId::parse(&query.filters.session)
+                .map_err(|error| ReadError::InvalidWindow(error.to_string()))?;
             if !query.filters.text.is_empty()
                 || !query.kind.is_empty()
                 || !query.role.is_empty()
@@ -219,13 +219,17 @@ pub struct Labels(String);
 
 impl Labels {
     pub fn parse(raw: &str) -> Result<Self, ReadError> {
+        let invalid = |why: String| ReadError::InvalidLabels(why);
         if raw.len() > 16384 {
-            return Err(ReadError::InvalidLabels);
+            return Err(invalid("over 16384 bytes".to_owned()));
         }
         let labels: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(raw).map_err(|_| ReadError::InvalidLabels)?;
+            serde_json::from_str(raw).map_err(|error| invalid(error.to_string()))?;
         if labels.is_empty() || labels.len() > 16 || labels.values().all(String::is_empty) {
-            return Err(ReadError::InvalidLabels);
+            return Err(invalid(format!(
+                "{} labels; 1 to 16 are needed, at least one with a value",
+                labels.len()
+            )));
         }
         let mut matches = Vec::new();
         for (name, value) in labels {
@@ -236,7 +240,7 @@ impl Labels {
                 || !chars.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
                 || value.len() > 1024
             {
-                return Err(ReadError::InvalidLabels);
+                return Err(invalid(format!("label {name:?}")));
             }
             matches.push(format!("{name}={}", logql_string(&value)));
         }
@@ -258,13 +262,13 @@ impl Loki {
     pub fn new(base: Url, labels: Labels) -> Result<Self, ReadError> {
         let endpoint = base
             .join("loki/api/v1/query_range")
-            .map_err(|_| ReadError::InvalidEndpoint)?;
+            .map_err(|error| ReadError::InvalidEndpoint(error.to_string()))?;
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(QUERY_WITHIN)
             .build()
-            .map_err(|_| ReadError::InvalidEndpoint)?;
+            .map_err(|error| ReadError::InvalidEndpoint(error.to_string()))?;
         Ok(Self {
             labels,
             endpoint,
@@ -278,7 +282,7 @@ impl Loki {
             tokio::time::timeout(QUERY_WITHIN, Arc::clone(&self.one_query).acquire_owned())
                 .await
                 .map_err(|_| ReadError::Busy)?
-                .map_err(|_| ReadError::Unavailable)?;
+                .map_err(|error| ReadError::Unavailable(error.to_string()))?;
         let logql = logql(query);
         let (start, end) = read_window(query.before, query.start, None, query.window)?;
         let mut lines = self.fetch(logql, start, end, FETCH_LIMIT).await?;
@@ -295,11 +299,11 @@ impl Loki {
             tokio::time::timeout(QUERY_WITHIN, Arc::clone(&self.one_query).acquire_owned())
                 .await
                 .map_err(|_| ReadError::Busy)?
-                .map_err(|_| ReadError::Unavailable)?;
+                .map_err(|error| ReadError::Unavailable(error.to_string()))?;
         let (start, window_end) = read_window(None, query.start, query.end, Window::Month)?;
         let decision_end = query.before.unwrap_or(window_end);
         if decision_end > window_end || decision_end < start {
-            return Err(ReadError::InvalidWindow);
+            return Err(outside(decision_end, start, window_end));
         }
 
         let mut decisions = self
@@ -334,7 +338,7 @@ impl Loki {
             )
             .await?;
         if related.len() > related_max {
-            return Err(ReadError::MalformedResponse);
+            return Err(too_many(related_max));
         }
 
         // A policy permit is named directly by its completion. A human-held
@@ -362,7 +366,7 @@ impl Loki {
                 )
                 .await?;
             if completions.len() > completion_max {
-                return Err(ReadError::MalformedResponse);
+                return Err(too_many(completion_max));
             }
             related.append(&mut completions);
         }
@@ -392,18 +396,20 @@ impl Loki {
                 && ssh_core::approval::AgreementId::parse(&query.agreement).is_err())
             || !matches!(query.time_basis.as_str(), "" | "requested" | "completed")
         {
-            return Err(ReadError::InvalidWindow);
+            return Err(ReadError::InvalidWindow(format!(
+                "an identifier, role or time basis is not valid in {query:?}"
+            )));
         }
         let _permit =
             tokio::time::timeout(QUERY_WITHIN, Arc::clone(&self.one_query).acquire_owned())
                 .await
                 .map_err(|_| ReadError::Busy)?
-                .map_err(|_| ReadError::Unavailable)?;
+                .map_err(|error| ReadError::Unavailable(error.to_string()))?;
         let (start, window_end) =
             read_window(None, query.filters.start, query.end, query.filters.window)?;
         let decision_end = query.filters.before.unwrap_or(window_end);
         if decision_end < start || decision_end > window_end {
-            return Err(ReadError::InvalidWindow);
+            return Err(outside(decision_end, start, window_end));
         }
         let direct_id = is_operation_identifier(&query.filters.text);
         let related = query.time_basis == "completed"
@@ -508,11 +514,11 @@ impl Loki {
             && (!related || direct_id && selector.is_none())
         {
             let encoded = serde_json::to_string(&query.filters.text)
-                .map_err(|_| ReadError::MalformedResponse)?;
+                .map_err(|error| ReadError::MalformedResponse(error.to_string()))?;
             let content = encoded
                 .strip_prefix('"')
                 .and_then(|text| text.strip_suffix('"'))
-                .ok_or(ReadError::MalformedResponse)?;
+                .ok_or_else(|| ReadError::MalformedResponse(encoded.clone()))?;
             expression.push_str(" |= ");
             expression.push_str(&logql_string(content));
         }
@@ -579,7 +585,7 @@ impl Loki {
                 )
                 .await?;
             if related.len() > maximum {
-                return Err(ReadError::MalformedResponse);
+                return Err(too_many(maximum));
             }
             let approvals: Vec<_> = related
                 .iter()
@@ -597,7 +603,7 @@ impl Loki {
                     )
                     .await?;
                 if completions.len() > maximum {
-                    return Err(ReadError::MalformedResponse);
+                    return Err(too_many(maximum));
                 }
                 related.append(&mut completions);
             }
@@ -639,25 +645,34 @@ impl Loki {
             tokio::time::timeout(QUERY_WITHIN, Arc::clone(&self.one_query).acquire_owned())
                 .await
                 .map_err(|_| ReadError::Busy)?
-                .map_err(|_| ReadError::Unavailable)?;
+                .map_err(|error| ReadError::Unavailable(error.to_string()))?;
         let (start, end) = read_window(None, Some(query.start), Some(query.end), Window::Month)?;
         let mut entries = self
             .fetch(output_logql(&query.session, &query.run), start, end, 2)
             .await?;
         if entries.len() > 1 {
-            return Err(ReadError::MalformedResponse);
+            return Err(too_many(1));
         }
         let Some(entry) = entries.pop() else {
             return Ok(None);
         };
-        if entry.event.is_string() {
-            return Err(ReadError::MalformedEntry);
+        if let Value::String(line) = &entry.event {
+            return Err(ReadError::MalformedEntry(format!(
+                "{}: {line}",
+                unreadable_because(line)
+            )));
         }
         let exact = entry.session == query.session.as_str()
             && event_name(&entry) == Some("completed")
             && entry.event.get("run").and_then(Value::as_str) == Some(query.run.as_str());
         if !exact {
-            return Err(ReadError::MalformedResponse);
+            return Err(ReadError::MalformedResponse(format!(
+                "asked for the result of run {} in session {} and received record {} of session {}",
+                query.run.as_str(),
+                query.session.as_str(),
+                entry.sequence,
+                entry.session
+            )));
         }
         Ok(Some(entry))
     }
@@ -688,13 +703,21 @@ impl Loki {
             .await
             .map_err(transport_error)?;
         if !response.status().is_success() {
-            return Err(ReadError::Rejected(response.status().as_u16()));
+            let status = response.status().as_u16();
+            let answer = bounded_body(response).await?;
+            return Err(ReadError::Rejected {
+                status,
+                answer: String::from_utf8_lossy(&answer).into_owned(),
+            });
         }
         let bytes = bounded_body(response).await?;
-        let response: LokiResponse =
-            serde_json::from_slice(&bytes).map_err(|_| ReadError::MalformedResponse)?;
+        let response: LokiResponse = serde_json::from_slice(&bytes).map_err(|error| {
+            ReadError::MalformedResponse(format!("{error}: {}", String::from_utf8_lossy(&bytes)))
+        })?;
         if response.status != "success" || response.data.result_type != "streams" {
-            return Err(ReadError::MalformedResponse);
+            return Err(ReadError::MalformedResponse(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            ));
         }
 
         let mut lines = Vec::new();
@@ -702,12 +725,12 @@ impl Loki {
             for (timestamp, line) in stream.values {
                 let source_nanos = timestamp
                     .parse::<u64>()
-                    .map_err(|_| ReadError::MalformedResponse)?;
+                    .map_err(|error| ReadError::MalformedResponse(error.to_string()))?;
                 let mut entry = read_entry(line);
                 entry.source_nanos = source_nanos;
                 lines.push(entry);
                 if lines.len() > limit {
-                    return Err(ReadError::MalformedResponse);
+                    return Err(too_many(limit));
                 }
             }
         }
@@ -723,23 +746,23 @@ fn read_window(
     window: Window,
 ) -> Result<(u64, u64), ReadError> {
     let end = fixed_end.or(before).map_or_else(now_nanos, Ok)?;
-    let window_nanos =
-        u64::try_from(window.duration().as_nanos()).map_err(|_| ReadError::Unavailable)?;
+    let window_nanos = u64::try_from(window.duration().as_nanos())
+        .map_err(|error| ReadError::InvalidWindow(error.to_string()))?;
     let earliest = end.saturating_sub(window_nanos);
     let start = start.unwrap_or(earliest).max(earliest);
     (start <= end)
         .then_some((start, end))
-        .ok_or(ReadError::InvalidWindow)
+        .ok_or_else(|| ReadError::InvalidWindow(format!("it starts at {start} and ends at {end}")))
 }
 
 fn now_nanos() -> Result<u64, ReadError> {
     u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| ReadError::Unavailable)?
+            .map_err(|error| ReadError::InvalidWindow(format!("the clock is wrong: {error}")))?
             .as_nanos(),
     )
-    .map_err(|_| ReadError::Unavailable)
+    .map_err(|error| ReadError::InvalidWindow(format!("the clock is wrong: {error}")))
 }
 
 fn event_name(entry: &Entry) -> Option<&str> {
@@ -755,12 +778,12 @@ fn collision_safe_page(lines: &mut Vec<Entry>) -> Result<Option<u64>, ReadError>
         return Ok(None);
     }
     let Some(boundary) = lines.get(PAGE_SIZE).map(|entry| entry.source_nanos) else {
-        return Err(ReadError::MalformedResponse);
+        return Err(too_many(PAGE_SIZE));
     };
     let first_at_boundary = lines
         .iter()
         .position(|entry| entry.source_nanos == boundary)
-        .ok_or(ReadError::MalformedResponse)?;
+        .ok_or_else(|| too_many(PAGE_SIZE))?;
     // Loki's cursor is a timestamp. Keep the entire boundary timestamp for the
     // next inclusive query rather than splitting a tie and skipping its tail.
     // More than a whole page at one nanosecond cannot be represented by that
@@ -802,18 +825,26 @@ fn read_entry(line: String) -> Entry {
     }
 }
 
-fn validate_entry(entry: &Entry) -> Result<(), ()> {
+/// Why a saved line is not a valid audit record.
+pub(crate) fn unreadable_because(line: &str) -> String {
+    match serde_json::from_str::<Entry>(line) {
+        Ok(entry) => validate_entry(&entry).err().unwrap_or_default(),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn validate_entry(entry: &Entry) -> Result<(), String> {
     validate_identity(entry)?;
     validate_event(&entry.event)
 }
 
-fn validate_identity(entry: &Entry) -> Result<(), ()> {
-    SessionId::parse(&entry.session).map_err(|_| ())?;
-    PrincipalId::parse(&entry.principal).map_err(|_| ())?;
-    HostId::parse(&entry.host).map_err(|_| ())?;
-    RoleId::parse(&entry.role).map_err(|_| ())?;
+fn validate_identity(entry: &Entry) -> Result<(), String> {
+    SessionId::parse(&entry.session).map_err(|error| error.to_string())?;
+    PrincipalId::parse(&entry.principal).map_err(|error| error.to_string())?;
+    HostId::parse(&entry.host).map_err(|error| error.to_string())?;
+    RoleId::parse(&entry.role).map_err(|error| error.to_string())?;
     if !lower_hex_digest(&entry.previous) || !lower_hex_digest(&entry.digest) {
-        return Err(());
+        return Err("a digest is not 64 lowercase hexadecimal digits".to_owned());
     }
     Ok(())
 }
@@ -825,12 +856,13 @@ fn lower_hex_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn validate_event(event: &Value) -> Result<(), ()> {
-    let object = event.as_object().ok_or(())?;
+fn validate_event(event: &Value) -> Result<(), String> {
+    let object = event.as_object().ok_or("the event is not an object")?;
     match required_string(object, "event")? {
         "session_opened" => {
             exact_keys(object, &["event", "purpose", "access_class"])?;
-            Purpose::parse(required_string(object, "purpose")?).map_err(|_| ())?;
+            Purpose::parse(required_string(object, "purpose")?)
+                .map_err(|error| error.to_string())?;
             access_class(required_string(object, "access_class")?)
         }
         "decided" => {
@@ -848,14 +880,17 @@ fn validate_event(event: &Value) -> Result<(), ()> {
                     "policies",
                 ],
             )?;
-            CommandIntent::parse(required_string(object, "agent_intent")?).map_err(|_| ())?;
-            let command = Command::new(string_array(object, "argv")?).map_err(|_| ())?;
+            CommandIntent::parse(required_string(object, "agent_intent")?)
+                .map_err(|error| error.to_string())?;
+            let command =
+                Command::new(string_array(object, "argv")?).map_err(|error| error.to_string())?;
             if required_string(object, "program")? != command.program() {
-                return Err(());
+                return Err("\"program\" is not the program in \"argv\"".to_owned());
             }
 
             access_class(required_string(object, "access_class")?)?;
-            Purpose::parse(required_string(object, "purpose")?).map_err(|_| ())?;
+            Purpose::parse(required_string(object, "purpose")?)
+                .map_err(|error| error.to_string())?;
             one_of(
                 required_string(object, "verdict")?,
                 &["permit", "needs_approval", "deny"],
@@ -910,34 +945,34 @@ fn validate_event(event: &Value) -> Result<(), ()> {
             exact_keys(object, &fields)?;
             if let Some(value) = object.get("outcome") {
                 let outcome: ssh_core::run::RunState =
-                    serde_json::from_value(value.clone()).map_err(|_| ())?;
+                    serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
                 if matches!(outcome, ssh_core::run::RunState::Running)
                     || format!("{outcome:?}") != required_string(object, "state")?
                 {
-                    return Err(());
+                    return Err(format!("\"outcome\" {outcome:?} does not match \"state\""));
                 }
             }
             if let Some(info) = object.get("info") {
                 let info: ssh_core::files::FileInfo =
-                    serde_json::from_value(info.clone()).map_err(|_| ())?;
+                    serde_json::from_value(info.clone()).map_err(|error| error.to_string())?;
                 if !info.is_bounded() {
-                    return Err(());
+                    return Err("\"info\" is larger than a recorded listing".to_owned());
                 }
             }
             if let Some(file) = object.get("file") {
-                let file = file.as_object().ok_or(())?;
+                let file = file.as_object().ok_or("\"file\" is not an object")?;
                 exact_keys(file, &["uri", "bytes", "sha256"])?;
                 non_blank_string(required_string(file, "uri")?)?;
                 required_u64(file, "bytes")?;
                 if !lower_hex_digest(required_string(file, "sha256")?) {
-                    return Err(());
+                    return Err("\"sha256\" is not 64 lowercase hexadecimal digits".to_owned());
                 }
             }
-            RunId::parse(required_string(object, "run")?).map_err(|_| ())?;
+            RunId::parse(required_string(object, "run")?).map_err(|error| error.to_string())?;
             required_u64(object, "decided")?;
             non_blank_string(required_string(object, "state")?)?;
-            validate_recorded(object.get("stdout").ok_or(())?)?;
-            validate_recorded(object.get("stderr").ok_or(())?)
+            validate_recorded(object.get("stdout").ok_or("\"stdout\" is missing")?)?;
+            validate_recorded(object.get("stderr").ok_or("\"stderr\" is missing")?)
         }
         "session_approval_granted" => {
             exact_keys(
@@ -952,33 +987,36 @@ fn validate_event(event: &Value) -> Result<(), ()> {
                 ],
             )?;
             ssh_core::approval::AgreementId::parse(required_string(object, "agreement")?)
-                .map_err(|_| ())?;
+                .map_err(|error| error.to_string())?;
             ssh_core::approval::RequestId::parse(required_string(object, "request")?)
-                .map_err(|_| ())?;
+                .map_err(|error| error.to_string())?;
             non_blank_string(required_string(object, "operator")?)?;
             required_u64(object, "until")?;
             if let Some(value) = object.get("supersedes").filter(|value| !value.is_null()) {
-                ssh_core::approval::AgreementId::parse(value.as_str().ok_or(())?)
-                    .map_err(|_| ())?;
+                ssh_core::approval::AgreementId::parse(
+                    value.as_str().ok_or("\"supersedes\" is not text")?,
+                )
+                .map_err(|error| error.to_string())?;
             }
             Ok(())
         }
         "session_approval_revoked" => {
             exact_keys(object, &["event", "agreement", "operator"])?;
             ssh_core::approval::AgreementId::parse(required_string(object, "agreement")?)
-                .map_err(|_| ())?;
+                .map_err(|error| error.to_string())?;
             non_blank_string(required_string(object, "operator")?)
         }
         "cancellation_requested" => {
             exact_keys(object, &["event", "run", "decided"])?;
-            RunId::parse(required_string(object, "run")?).map_err(|_| ())?;
+            RunId::parse(required_string(object, "run")?).map_err(|error| error.to_string())?;
             required_u64(object, "decided")?;
             Ok(())
         }
         "session_closed" => exact_keys(object, &["event"]),
         "session_terminated" => {
             exact_keys(object, &["event", "operator"])?;
-            PrincipalId::parse(required_string(object, "operator")?).map_err(|_| ())?;
+            PrincipalId::parse(required_string(object, "operator")?)
+                .map_err(|error| error.to_string())?;
             Ok(())
         }
         "evaluated" => {
@@ -998,17 +1036,23 @@ fn validate_event(event: &Value) -> Result<(), ()> {
                 )?;
 
                 required_u64(object, "decided")?;
-                Command::new(string_array(object, "argv")?).map_err(|_| ())?;
-                CommandIntent::parse(required_string(object, "agent_intent")?).map_err(|_| ())?;
-                Purpose::parse(required_string(object, "purpose")?).map_err(|_| ())?;
+                Command::new(string_array(object, "argv")?).map_err(|error| error.to_string())?;
+                CommandIntent::parse(required_string(object, "agent_intent")?)
+                    .map_err(|error| error.to_string())?;
+                Purpose::parse(required_string(object, "purpose")?)
+                    .map_err(|error| error.to_string())?;
                 access_class(required_string(object, "access_class")?)?;
             } else {
                 // Missing context renders as unavailable; the reader never invents audit facts.
                 exact_keys(object, &["event", "artifact"])?;
             }
-            let artifact: Artifact =
-                serde_json::from_value(object.get("artifact").ok_or(())?.clone())
-                    .map_err(|_| ())?;
+            let artifact: Artifact = serde_json::from_value(
+                object
+                    .get("artifact")
+                    .ok_or("\"artifact\" is missing")?
+                    .clone(),
+            )
+            .map_err(|error| error.to_string())?;
             let draft = EvaluationDraft {
                 evaluation_id: artifact.evaluation_id,
                 decision_digest: artifact.decision_digest,
@@ -1019,21 +1063,27 @@ fn validate_event(event: &Value) -> Result<(), ()> {
                 rationale: artifact.rationale,
                 side_effects: artifact.side_effects,
             };
-            EvaluationArtifact::from_draft(draft, artifact.evaluator).map_err(|_| ())?;
+            EvaluationArtifact::from_draft(draft, artifact.evaluator)
+                .map_err(|error| error.to_string())?;
             Ok(())
         }
         _ => {
             let name = required_string(object, "event")?;
             non_blank_string(name)?;
-            if name.len() > 64 || serde_json::to_vec(event).map_err(|_| ())?.len() > 65_536 {
-                return Err(());
+            if name.len() > 64
+                || serde_json::to_vec(event)
+                    .map_err(|error| error.to_string())?
+                    .len()
+                    > 65_536
+            {
+                return Err(format!("unknown event {name:?} is too long"));
             }
             Ok(())
         }
     }
 }
 
-fn validate_answer_fields(object: &serde_json::Map<String, Value>) -> Result<(), ()> {
+fn validate_answer_fields(object: &serde_json::Map<String, Value>) -> Result<(), String> {
     required_u64(object, "decided")?;
     lower_hex_id(required_string(object, "request")?)?;
     non_blank_string(required_string(object, "approver")?)?;
@@ -1049,8 +1099,10 @@ fn validate_answer_fields(object: &serde_json::Map<String, Value>) -> Result<(),
     Ok(())
 }
 
-fn validate_recorded(value: &Value) -> Result<(), ()> {
-    let object = value.as_object().ok_or(())?;
+fn validate_recorded(value: &Value) -> Result<(), String> {
+    let object = value
+        .as_object()
+        .ok_or("recorded output is not an object")?;
     match required_string(object, "kind")? {
         "kept" => {
             exact_keys(object, &["kind", "text", "truncated", "bytes"])?;
@@ -1067,15 +1119,15 @@ fn validate_recorded(value: &Value) -> Result<(), ()> {
             required_u64(object, "bytes")?;
             non_blank_string(required_string(object, "matched")?)
         }
-        _ => Err(()),
+        kind => Err(format!("unknown kind {kind:?} of recorded output")),
     }
 }
 
 /// Optional operation metadata is validated without rewriting recorded evidence.
-fn operation_keys(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Result<(), ()> {
+fn operation_keys(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Result<(), String> {
     if let Some(operation) = object.get("operation") {
         one_of(
-            operation.as_str().ok_or(())?,
+            operation.as_str().ok_or("\"operation\" is not text")?,
             &["execute", "download", "upload", "stat", "list", "checksum"],
         )?;
         exact_keys(object, keys)
@@ -1089,84 +1141,115 @@ fn operation_keys(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Res
     }
 }
 
-fn exact_keys(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Result<(), ()> {
+fn exact_keys(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Result<(), String> {
     if object.len() == keys.len() && object.keys().all(|key| keys.contains(&key.as_str())) {
         Ok(())
     } else {
-        Err(())
+        Err(format!(
+            "it has the fields {:?} instead of {keys:?}",
+            object.keys().collect::<Vec<_>>()
+        ))
     }
 }
 
 fn required_string<'a>(
     object: &'a serde_json::Map<String, Value>,
     field: &str,
-) -> Result<&'a str, ()> {
-    object.get(field).and_then(Value::as_str).ok_or(())
+) -> Result<&'a str, String> {
+    object
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{field:?} is missing or not text"))
 }
 
 fn optional_string<'a>(
     object: &'a serde_json::Map<String, Value>,
     field: &str,
-) -> Result<Option<&'a str>, ()> {
+) -> Result<Option<&'a str>, String> {
     match object.get(field) {
         Some(Value::Null) => Ok(None),
-        Some(value) => value.as_str().map(Some).ok_or(()),
-        None => Err(()),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("{field:?} is missing or not text")),
+        None => Err(format!("{field:?} is missing")),
     }
 }
 
-fn required_u64(object: &serde_json::Map<String, Value>, field: &str) -> Result<u64, ()> {
-    object.get(field).and_then(Value::as_u64).ok_or(())
+fn required_u64(object: &serde_json::Map<String, Value>, field: &str) -> Result<u64, String> {
+    object
+        .get(field)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{field:?} is missing or not a number"))
 }
 
-fn required_bool(object: &serde_json::Map<String, Value>, field: &str) -> Result<bool, ()> {
-    object.get(field).and_then(Value::as_bool).ok_or(())
+fn required_bool(object: &serde_json::Map<String, Value>, field: &str) -> Result<bool, String> {
+    object
+        .get(field)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("{field:?} is missing or not true or false"))
 }
 
-fn string_array(object: &serde_json::Map<String, Value>, field: &str) -> Result<Vec<String>, ()> {
+fn string_array(
+    object: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Vec<String>, String> {
     let values = value_array(object, field)?;
     values
         .iter()
-        .map(|value| value.as_str().map(str::to_owned).ok_or(()))
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{field:?} is missing or not a list of text"))
+        })
         .collect()
 }
 
 fn value_array<'a>(
     object: &'a serde_json::Map<String, Value>,
     field: &str,
-) -> Result<&'a Vec<Value>, ()> {
-    object.get(field).and_then(Value::as_array).ok_or(())
+) -> Result<&'a Vec<Value>, String> {
+    object
+        .get(field)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{field:?} is missing or not a list"))
 }
 
-fn non_blank_string(value: &str) -> Result<(), ()> {
-    (!value.trim().is_empty()).then_some(()).ok_or(())
+fn non_blank_string(value: &str) -> Result<(), String> {
+    (!value.trim().is_empty())
+        .then_some(())
+        .ok_or_else(|| "a required text is blank".to_owned())
 }
 
 fn optional_non_blank_string(
     object: &serde_json::Map<String, Value>,
     field: &str,
-) -> Result<(), ()> {
+) -> Result<(), String> {
     match optional_string(object, field)? {
         Some(value) => non_blank_string(value),
         None => Ok(()),
     }
 }
 
-fn access_class(value: &str) -> Result<(), ()> {
+fn access_class(value: &str) -> Result<(), String> {
     one_of(value, &["read_only", "privileged"])
 }
 
-fn one_of(value: &str, choices: &[&str]) -> Result<(), ()> {
-    choices.contains(&value).then_some(()).ok_or(())
+fn one_of(value: &str, choices: &[&str]) -> Result<(), String> {
+    choices
+        .contains(&value)
+        .then_some(())
+        .ok_or_else(|| format!("{value:?} is not one of {choices:?}"))
 }
 
-fn lower_hex_id(value: &str) -> Result<(), ()> {
+fn lower_hex_id(value: &str) -> Result<(), String> {
     (value.len() == 32
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
     .then_some(())
-    .ok_or(())
+    .ok_or_else(|| format!("{value:?} is not 32 lowercase hexadecimal digits"))
 }
 
 #[derive(Deserialize)]
@@ -1218,11 +1301,21 @@ impl ReadsAudit for Loki {
 }
 
 fn transport_error(error: reqwest::Error) -> ReadError {
-    if error.is_timeout() {
-        ReadError::TimedOut
+    let timed_out = error.is_timeout();
+    let why = format!("{:#}", anyhow::Error::from(error));
+    if timed_out {
+        ReadError::Unfinished(why)
     } else {
-        ReadError::Unavailable
+        ReadError::Unavailable(why)
     }
+}
+
+fn too_many(expected: usize) -> ReadError {
+    ReadError::MalformedResponse(format!("more than {expected} records"))
+}
+
+fn outside(at: u64, start: u64, end: u64) -> ReadError {
+    ReadError::InvalidWindow(format!("{at} is not between {start} and {end}"))
 }
 
 async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, ReadError> {
@@ -1527,32 +1620,38 @@ struct LokiStream {
     values: Vec<(String, String)>,
 }
 
-#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ReadError {
     #[error("no log service is configured")]
     NotConfigured,
-    #[error("the durable audit endpoint is invalid")]
-    InvalidEndpoint,
-    #[error("audit labels must be a bounded JSON object of valid label names and string values")]
-    InvalidLabels,
-    #[error("the log service could not be reached")]
-    Unavailable,
-    #[error("the log service answered with HTTP status {0}")]
-    Rejected(u16),
+    #[error("the durable audit endpoint is invalid: {0}")]
+    InvalidEndpoint(String),
+    #[error(
+        "audit labels must be a bounded JSON object of valid label names and string values: {0}"
+    )]
+    InvalidLabels(String),
+    #[error("the log service could not be reached: {0}")]
+    Unavailable(String),
+    #[error("the log service answered with HTTP status {status}: {answer}")]
+    Rejected { status: u16, answer: String },
     #[error("the saved-history query did not finish in time")]
     TimedOut,
+    #[error("the saved-history query did not finish in time: {0}")]
+    Unfinished(String),
     #[error("another saved-history query is still running")]
     Busy,
-    #[error("the log service returned an unexpected response")]
-    MalformedResponse,
-    #[error("the saved record does not match the audit format")]
-    MalformedEntry,
-    #[error("the log service response was larger than this service accepts")]
+    #[error("the log service returned an unexpected response: {0}")]
+    MalformedResponse(String),
+    #[error("the saved record does not match the audit format: {0}")]
+    MalformedEntry(String),
+    #[error(
+        "the log service response was larger than the {RESPONSE_BYTES} bytes this service accepts"
+    )]
     ResponseTooLarge,
     #[error("too many saved records share one timestamp to split into pages")]
     UnpageableTimestamp,
-    #[error("the requested time range is invalid")]
-    InvalidWindow,
+    #[error("the requested time range or filter is invalid: {0}")]
+    InvalidWindow(String),
 }
 
 #[cfg(test)]
@@ -2135,7 +2234,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             reader.read(&Query::default()).await.unwrap_err(),
-            ReadError::Rejected(503)
+            ReadError::Rejected {
+                status: 503,
+                answer: String::new()
+            }
         );
     }
 
@@ -2162,7 +2264,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             reader.read(&Query::default()).await.unwrap_err(),
-            ReadError::Rejected(307)
+            ReadError::Rejected {
+                status: 307,
+                answer: String::new()
+            }
         );
     }
 

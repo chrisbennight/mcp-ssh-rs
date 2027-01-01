@@ -1074,7 +1074,7 @@ where
             Ok(html) => ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response(),
             Err(error) => {
                 tracing::error!(%error, "activity could not be rendered");
-                state_unavailable()
+                state_unavailable(&error)
             }
         },
         Err(error) => error.into_response(),
@@ -1083,7 +1083,16 @@ where
 
 enum ActivityError {
     InvalidFilters,
-    StateUnavailable,
+    StateUnavailable(String),
+}
+
+impl std::fmt::Display for ActivityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidFilters => f.write_str("an activity filter is not supported"),
+            Self::StateUnavailable(why) => f.write_str(why),
+        }
+    }
 }
 
 impl axum::response::IntoResponse for ActivityError {
@@ -1094,7 +1103,7 @@ impl axum::response::IntoResponse for ActivityError {
                 message_html("Choose supported activity filters."),
             )
                 .into_response(),
-            Self::StateUnavailable => state_unavailable(),
+            Self::StateUnavailable(why) => state_unavailable(&why),
         }
     }
 }
@@ -1146,9 +1155,8 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
             (current, standing, live)
         })
         .await;
-    let Ok((current, standing, live)) = snapshot else {
-        return Err(ActivityError::StateUnavailable);
-    };
+    let (current, standing, live) =
+        snapshot.map_err(|why| ActivityError::StateUnavailable(why.to_string()))?;
     let source = if live.is_some() { "current" } else { "history" };
     let mut available = true;
     let mut limited = false;
@@ -1207,7 +1215,9 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
         }
         let deadline = tokio::time::Instant::now()
             .checked_add(std::time::Duration::from_secs(8))
-            .ok_or(ActivityError::StateUnavailable)?;
+            .ok_or_else(|| {
+                ActivityError::StateUnavailable("the query deadline is out of range".to_owned())
+            })?;
         let passes = if filtered_history { 5 } else { 1 };
         for _ in 0..passes {
             let result = tokio::time::timeout_at(deadline, reader.operations(&request)).await;
@@ -1290,9 +1300,14 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
         }
         (rows, next, notice)
     } else {
-        let Some((Ok(entries), current_next, observations)) = &live else {
-            return Err(ActivityError::StateUnavailable);
+        let Some((entries, current_next, observations)) = &live else {
+            return Err(ActivityError::StateUnavailable(
+                "no current activity was collected".to_owned(),
+            ));
         };
+        let entries = entries
+            .as_ref()
+            .map_err(|why| ActivityError::StateUnavailable(why.to_string()))?;
         let mut operations = shown(entries, &query, source, 0, 0, 0);
         for row in &mut operations {
             if let Some(decision) = entries.iter().find(|entry| entry.digest == row.id) {

@@ -705,7 +705,10 @@ fn wire_event_name(event: &serde_json::Value) -> &str {
 
 fn wire_summary(event: &serde_json::Value) -> String {
     if event.is_string() {
-        return "This saved record does not match the audit format, so its contents could not be interpreted. Its saved text is shown.".to_owned();
+        return format!(
+            "This saved record does not match the audit format, so its contents could not be interpreted: {}. Its saved text is shown.",
+            audit_history::unreadable_because(event.as_str().unwrap_or_default())
+        );
     }
     match wire_event_name(event) {
         "session_approval_granted" => format!(
@@ -1335,7 +1338,9 @@ fn render_operations(page: OperationsPage) -> Response {
             tracing::error!(%why, "an operations page could not be rendered");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                message_html("The operations page could not be rendered."),
+                message_html(&format!(
+                    "The operations page could not be rendered: {why}."
+                )),
             )
                 .into_response()
         }
@@ -1353,10 +1358,11 @@ fn message_html(message: &str) -> Html<String> {
         Ok(html) => Html(html),
         Err(why) => {
             tracing::error!(%why, "a dashboard message could not be rendered");
-            Html(
-                "<p>The dashboard could not be rendered. Return to the review queue.</p>"
-                    .to_owned(),
-            )
+            Html(format!(
+                "<p>The dashboard could not be rendered: {}. Return to the review queue.</p>",
+                askama::filters::escape(&why.to_string(), askama::filters::Html)
+                    .map_or_else(|error| error.to_string(), |text| text.to_string())
+            ))
         }
     }
 }
@@ -1470,10 +1476,10 @@ async fn brand_asset(Path(name): Path<String>) -> Response {
         .into_response()
 }
 
-fn state_unavailable() -> Response {
+fn state_unavailable(why: &dyn std::fmt::Display) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        message_html("Service state is busy. Try again shortly."),
+        message_html(&format!("Service state could not be read: {why}.")),
     )
         .into_response()
 }
@@ -1540,7 +1546,7 @@ where
         .await
     {
         Ok(inventory) => inventory,
-        Err(_) => return state_unavailable(),
+        Err(why) => return state_unavailable(&why),
     };
     let mut page = OperationsPage::new(operator.0, "Hosts");
     page.inventory_active = true;
@@ -1616,7 +1622,7 @@ where
         .await
     {
         Ok(sessions) => sessions,
-        Err(_) => return state_unavailable(),
+        Err(why) => return state_unavailable(&why),
     };
     let mut page = OperationsPage::new(operator.0, "Sessions");
     page.sessions_active = true;
@@ -1845,7 +1851,7 @@ where
             .await
         {
             Ok(output) => output,
-            Err(_) => return state_unavailable(),
+            Err(why) => return state_unavailable(&why),
         };
         match output.as_deref().map(current_entry).transpose() {
             Ok(Some(entry)) => {
@@ -1858,10 +1864,11 @@ where
                 page.verification_ok = false;
                 page.source_notice = "This output is no longer held by the service. Check Saved history for a collected copy.".to_owned();
             }
-            Err(_) => {
+            Err(why) => {
+                tracing::error!(%why, "held command output could not be read");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    message_html("Could not read the command output."),
+                    message_html(&format!("Could not read the command output: {why}.")),
                 )
                     .into_response();
             }
@@ -2362,7 +2369,7 @@ where
             tracing::error!(%error, "session approval revoked but its outcome could not be recorded");
             return (StatusCode::INTERNAL_SERVER_ERROR, message_html(&format!("Session approval revoked, and it remains revoked. Its history could not be recorded, because {error}."))).into_response();
         }
-        Err(_) => return state_unavailable(),
+        Err(why) => return state_unavailable(&why),
     };
     if revoked {
         tracing::info!(
@@ -2412,7 +2419,7 @@ fn decision_failure(
         MediationError::Approval(late @ ssh_core::approval::ApprovalError::Undecided { .. }) => {
             format!("That request is no longer waiting: {late}.")
         }
-        _ => "That request is no longer waiting.".to_owned(),
+        _ => format!("That request could not be answered: {why}."),
     };
     (StatusCode::CONFLICT, message_html(&told)).into_response()
 }
