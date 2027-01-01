@@ -105,11 +105,9 @@ where
             "decision already has evaluation evidence",
         )
             .into_response(),
-        Err(AuditError::NotRecorded) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "evaluation could not cross the audit boundary",
-        )
-            .into_response(),
+        Err(why @ AuditError::NotRecorded { .. }) => {
+            (StatusCode::SERVICE_UNAVAILABLE, why.to_string()).into_response()
+        }
         Err(AuditError::EvaluationFull | AuditError::Full) => {
             (StatusCode::SERVICE_UNAVAILABLE, "audit capacity reached").into_response()
         }

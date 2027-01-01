@@ -1728,7 +1728,9 @@ where
             tracing::error!(%why, session = %id, "operator session termination failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                message_html("Could not end the session. Refresh its status before retrying."),
+                message_html(&format!(
+                    "Could not end the session, because {why}. Refresh its status before retrying."
+                )),
             )
                 .into_response()
         }
@@ -2245,7 +2247,7 @@ where
                     ))
                     .into_response()
                 }
-                Err(why) => decision_failure(&id, &why),
+                Err(why) => decision_failure(&id, true, &why),
             };
         }
         // No recognised button. Nothing is a safe default here: agreeing by
@@ -2281,7 +2283,7 @@ where
             ))
             .into_response()
         }
-        Err(why) => decision_failure(&id, &why),
+        Err(why) => decision_failure(&id, agreed, &why),
     }
 }
 
@@ -2348,7 +2350,7 @@ where
         }
         Ok(Err(error)) => {
             tracing::error!(%error, "session approval revoked but its outcome could not be recorded");
-            return (StatusCode::INTERNAL_SERVER_ERROR, message_html("Session approval revoked. Its history could not be recorded; it remains revoked.")).into_response();
+            return (StatusCode::INTERNAL_SERVER_ERROR, message_html(&format!("Session approval revoked, and it remains revoked. Its history could not be recorded, because {error}."))).into_response();
         }
         Err(_) => return state_unavailable(),
     };
@@ -2372,26 +2374,28 @@ where
 ///
 /// Most failures mean the request was never acted on - it lapsed, was already
 /// answered, or named nothing - and the queue is simply behind, which a
-/// conflict says. A refused *record* is the opposite: the approval store
-/// already applied the answer and then the recording boundary rejected the
-/// entry, so the decision governs the agent with no record naming who made
-/// it. Reporting that as "no longer waiting" would hide the one failure an
-/// operator must hear about under a fail-closed audit boundary.
-fn decision_failure(id: &ssh_core::approval::RequestId, why: &MediationError) -> Response {
+/// conflict says. A refused *record* is different. An approval was taken back
+/// and has to be given again, while a refusal stands with no record naming who
+/// made it. Reporting either as "no longer waiting" would hide that.
+fn decision_failure(
+    id: &ssh_core::approval::RequestId,
+    agreed: bool,
+    why: &MediationError,
+) -> Response {
     if let MediationError::SessionApprovalNotActivated(error) = why {
         tracing::error!(%error, request=id.as_str(), "one-time approval recorded but session approval not activated");
-        return (StatusCode::INTERNAL_SERVER_ERROR, message_html("This request was approved and its answer was recorded. The session approval was not activated. Any previous session approval was not changed by this attempt. Inspect the request and current session activity before trying another action.")).into_response();
+        return (StatusCode::INTERNAL_SERVER_ERROR, message_html(&format!("This request was approved and its answer was recorded. The session approval was not activated, because {error}. Any previous session approval was not changed by this attempt. Inspect the request and current session activity before trying another action."))).into_response();
     }
     if let MediationError::Audit(why) = why {
-        tracing::error!(%why, request = id.as_str(), "a decision was applied but not recorded");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            message_html(
-                "The decision was applied, but recording it failed. \
-                 Tell an operator; it is not in the record.",
-            ),
-        )
-            .into_response();
+        let told = if agreed {
+            format!(
+                "Your approval was not applied, because {why}. Nothing can run on it. \
+                 You can answer the request again until it expires."
+            )
+        } else {
+            format!("Your refusal stands, but it is not in the audit record, because {why}.")
+        };
+        return (StatusCode::INTERNAL_SERVER_ERROR, message_html(&told)).into_response();
     }
     tracing::warn!(%why, request = id.as_str(), "a request could not be answered");
     (
@@ -3022,20 +3026,37 @@ mod tests {
         }
     }
 
-    /// A refused audit record is the one decision failure where the answer
-    /// already took effect, so it must not be reported as the harmless "queue
-    /// is behind" conflict every other failure amounts to.
-    #[test]
-    fn a_refused_record_is_not_reported_as_a_stale_request() {
+    /// An answer whose record failed is not the harmless "queue is behind"
+    /// conflict every other failure amounts to: an approval has to be given
+    /// again and a refusal stands, and the operator is told which.
+    #[tokio::test]
+    async fn an_unrecorded_answer_says_what_became_of_it() {
         let id = ssh_core::approval::RequestId::parse("0123456789abcdef0123456789abcdef").unwrap();
-        let refused_record = MediationError::Audit(ssh_core::audit::AuditError::NotRecorded);
+        let unrecorded = MediationError::Audit(ssh_core::audit::AuditError::NotRecorded {
+            reason: "disk full".to_owned(),
+        });
+        let not_activated =
+            MediationError::SessionApprovalNotActivated(Box::new(unrecorded.clone()));
+        for (agreed, why, told) in [
+            (true, &unrecorded, "You can answer the request again"),
+            (false, &unrecorded, "Your refusal stands"),
+            (
+                true,
+                &not_activated,
+                "The session approval was not activated",
+            ),
+        ] {
+            let response = decision_failure(&id, agreed, why);
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(response.into_body(), 64 << 10)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains(told) && body.contains("disk full"), "{body}");
+        }
         let never_acted_on = MediationError::Approval(ssh_core::approval::ApprovalError::Unknown);
         assert_eq!(
-            decision_failure(&id, &refused_record).status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-        assert_eq!(
-            decision_failure(&id, &never_acted_on).status(),
+            decision_failure(&id, true, &never_acted_on).status(),
             StatusCode::CONFLICT
         );
     }

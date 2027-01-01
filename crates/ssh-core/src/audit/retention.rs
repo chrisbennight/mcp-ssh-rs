@@ -10,6 +10,7 @@ pub(super) struct Limits {
     pub active_proofs: usize,
     pub proof_bytes: usize,
     pub evaluation_ids: usize,
+    pub output_bytes: usize,
 }
 
 impl Default for Limits {
@@ -21,6 +22,7 @@ impl Default for Limits {
             active_proofs: 1024,
             proof_bytes: 16 << 20,
             evaluation_ids: 65_536,
+            output_bytes: RECORDED_OUTPUT_BYTES,
         }
     }
 }

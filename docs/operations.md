@@ -56,8 +56,9 @@ Set `MCP_SSH_OUTPUT_MAX_BYTES` to change how much is captured and returned from
 each output stream (default 16777216 bytes). Set
 `MCP_SSH_DELIVERED_RESULTS_MAX_BYTES` to change how much memory holds delivered
 results for reading again (default 67108864 bytes). See
-[command output](file-transfers.md#command-output) for memory use and the
-separate audit limit.
+[command output](file-transfers.md#command-output) for memory use.
+`MCP_SSH_AUDIT_OUTPUT_MAX_BYTES` sets how much of each stream the audit record
+stores (default 1048576 bytes).
 
 ## Choose authentication explicitly
 
@@ -128,6 +129,16 @@ refused; completion recording waits for a slot. A caller disconnecting does not
 free a slot while its synchronous worker is still running. A slow sink still
 serializes ledger operations and can increase response latency; inspect the
 configured audit destination when requests report capacity pressure.
+
+Work waits for a slow audit write and continues once it is confirmed. After ten
+seconds the service logs a warning and refuses new work, saying why, until that
+write finishes. When a write fails, the request is refused with the system's
+reason and the error is logged; the next request tries again, so no restart is
+needed. A record cut off by a failure ends with `<incomplete audit record>` on
+its own line, which is not valid JSON. If the service stops first, an audit file
+keeps the cut-off text as it is, and the next start puts its first record on a
+new line. Output of a command that finishes meanwhile is kept and recorded when
+records can be written again.
 
 ## Process-local audit retention
 
@@ -401,7 +412,7 @@ paths, intent, and credential values are omitted.
 | Each ledger lock acquisition during recording, including approval checks | `ssh_audit_lock_wait_seconds` histogram |
 | Preparing an entry, including evaluation lookup, digest and retention reservation | `ssh_audit_prepare_seconds` histogram |
 | Required sink acknowledgement | `ssh_audit_ack_seconds` histogram |
-| Required sink failures | `ssh_audit_failures_total` |
+| Records refused because the audit sink failed or stalled | `ssh_audit_failures_total` |
 | Operation readers still executing | `ssh_active_runs` |
 | Session, state-worker, and HTTP control capacity refusals | `ssh_admission_refusals_total` |
 | Successfully completed logical transfer bytes | `ssh_upload_bytes_total`, `ssh_download_bytes_total` |
@@ -413,8 +424,8 @@ window. They advance on successful completion and do not measure instantaneous
 network traffic or failed partial writes. Storage metrics report quota charges,
 not physical filesystem usage. The acknowledgement histogram measures only
 the sink call, including its writer queue. Compare lock waits, preparation and
-acknowledgement separately. A duplicate completion can stop after the lock
-check, and preparation can fail before delivery. These histograms exclude
+acknowledgement separately. A duplicate completion usually stops before
+the lock, and preparation can fail before delivery. These histograms exclude
 worker scheduling and do not measure the full request duration.
 Measurements reset on restart and supplement the audit record and diagnostics.
 The exporter uses the [official Rust Prometheus client](https://github.com/prometheus/client_rust).

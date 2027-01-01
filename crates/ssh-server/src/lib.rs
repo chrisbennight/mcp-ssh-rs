@@ -487,36 +487,19 @@ where
         .checked_add(GIVE_UP_AFTER)
         .unwrap_or_else(tokio::time::Instant::now);
     loop {
-        if tokio::time::Instant::now() >= deadline {
-            let in_flight = bastion.runs_in_flight_with_authorization();
-            let runs: Vec<String> = in_flight
-                .iter()
-                .map(|(run, authorized)| {
-                    format!(
-                        "{} session={} authorization={}:{}",
-                        run.as_str(),
-                        authorized.session().as_str(),
-                        authorized.sequence(),
-                        authorized.digest().as_str()
-                    )
-                })
-                .collect();
-            tracing::warn!(
-                still_running = runs.join(","),
-                "completion accounting exceeded the shutdown deadline"
-            );
-            return;
-        }
-
-        // The recorder bounds each individual output write. The timeout around
-        // a yielding reclamation pass bounds their sum, so a burst of completed
-        // runs cannot move the shutdown deadline.
-        if tokio::time::timeout_at(deadline, bastion.reclaim())
+        // A write can be waiting on an output that has stopped moving, so the
+        // pass is abandoned at the deadline rather than waited out.
+        let passed = tokio::time::timeout_at(deadline, bastion.reclaim())
             .await
-            .is_err()
-        {
-            let in_flight = bastion.runs_in_flight_with_authorization();
-            let runs: Vec<String> = in_flight
+            .is_ok();
+        // Finished runs count until they are recorded: the output may accept
+        // records again before the deadline.
+        let unrecorded = bastion.runs_unrecorded();
+        if unrecorded.is_empty() {
+            return;
+        }
+        if !passed || tokio::time::Instant::now() >= deadline {
+            let runs: Vec<String> = unrecorded
                 .iter()
                 .map(|(run, authorized)| {
                     format!(
@@ -529,13 +512,9 @@ where
                 })
                 .collect();
             tracing::warn!(
-                still_running = runs.join(","),
+                unrecorded = runs.join(","),
                 "completion accounting exceeded the shutdown deadline"
             );
-            return;
-        }
-
-        if bastion.runs_in_flight().is_empty() {
             return;
         }
 
