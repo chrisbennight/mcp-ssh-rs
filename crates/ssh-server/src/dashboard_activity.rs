@@ -254,6 +254,7 @@ struct OperationShown {
     raw_arguments: Vec<String>,
     assessment_verdict: Option<ssh_core::audit::EvaluationVerdict>,
     missing_request: bool,
+    unreadable: bool,
     completed_at: Option<u64>,
     raw_intent: String,
     raw_purpose: String,
@@ -286,6 +287,11 @@ impl OperationShown {
         self.approval_state == state::Approval::AwaitingDecision
     }
     fn classify(&mut self) {
+        if self.unreadable {
+            self.status = "Unreadable record".to_owned();
+            self.attention = true;
+            return;
+        }
         self.status = self.execution.label();
         self.reasons.clear();
         if self.approval_state == state::Approval::AwaitingDecision {
@@ -324,6 +330,11 @@ impl OperationShown {
     }
 
     fn matches_view(&self, query: &ActivityQuery) -> bool {
+        // Filters need contents that could not be read. Dropping the record
+        // would hide that it exists.
+        if self.unreadable {
+            return true;
+        }
         let view = state::Preset::parse(&query.view).is_some_and(|preset| {
             preset.includes(
                 self.execution,
@@ -484,6 +495,8 @@ pub(super) fn preview(arguments: &[String], kind: &str) -> String {
             arguments.get(1).map(String::as_str).unwrap_or("")
         )
     };
+    // A browser folds a line break in this one-line summary into a space.
+    let text = text.replace('\n', "\\u{a}");
     let mut chars = text.chars();
     let prefix: String = chars.by_ref().take(110).collect();
     if chars.next().is_some() {
@@ -786,6 +799,7 @@ fn shown(
             approval_state,
             reasons: Vec::new(),
             missing_request: false,
+            unreadable: false,
             completed_at: completion.map(|entry| {
                 if source == "current" {
                     entry.at
@@ -1004,6 +1018,41 @@ fn shown(
             ..Default::default()
         });
     }
+    // Oldest first, so each is placed ahead of the older rows already present.
+    for entry in entries.iter().rev().filter(|entry| entry.event.is_string()) {
+        let position = operations
+            .iter()
+            .position(|row| row.requested_at.or(row.completed_at) < Some(entry.source_nanos))
+            .unwrap_or(operations.len());
+        operations.insert(
+            position,
+            OperationShown {
+                id: entry.digest.clone(),
+                session: entry.session.clone(),
+                host: visible(&entry.host),
+                role: visible(&entry.role),
+                principal: visible(&entry.principal),
+                kind: "unknown".to_owned(),
+                preview: "Saved record could not be read".to_owned(),
+                when: format!("Recorded {}", source_time(entry.source_nanos)),
+                evidence: source.to_owned(),
+                sequence: entry.sequence,
+                unreadable: true,
+                open: query.selected == entry.digest,
+                reasons: vec![wire_summary(&entry.event)],
+                outputs: wire_outputs(&entry.event)
+                    .into_iter()
+                    .map(|output| OutputExport {
+                        label: output.label.to_owned(),
+                        preview: output.preview,
+                        note: output.note,
+                        url: String::new(),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        );
+    }
     for row in &mut operations {
         row.classify();
     }
@@ -1164,10 +1213,23 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
             let result = tokio::time::timeout_at(deadline, reader.operations(&request)).await;
             let page = match result {
                 Ok(Ok(page)) => page,
-                _ => {
+                failed => {
+                    let why = match failed {
+                        Ok(Err(why)) => why,
+                        _ => audit_history::ReadError::TimedOut,
+                    };
+                    tracing::warn!(%why, "saved operations could not be read");
                     available = false;
                     limited = true;
-                    notice = if rows.is_empty() { "Saved history unavailable or query budget exhausted. Narrow the range, retry, or inspect Current service; session controls remain available." } else { "Incomplete saved results: a source read failed or exceeded the query budget. Previously read evidence is shown." }.to_owned();
+                    notice = if rows.is_empty() {
+                        format!(
+                            "Saved history could not be read: {why}. Narrow the range, retry, or inspect Current service; session controls remain available."
+                        )
+                    } else {
+                        format!(
+                            "Incomplete saved results: {why}. Previously read evidence is shown."
+                        )
+                    };
                     break;
                 }
             };
@@ -1192,7 +1254,9 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
             );
             run_resolved |= page_rows.iter().any(|row| row.run == query.run);
             missing_request_time |= query.time_basis != "completed"
-                && page_rows.iter().any(|row| row.requested_at.is_none());
+                && page_rows
+                    .iter()
+                    .any(|row| row.requested_at.is_none() && !row.unreadable);
             scanned = scanned.saturating_add(page_rows.len());
             rows.extend(
                 page_rows
@@ -1208,6 +1272,10 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
         }
         if limited && available {
             notice.push_str(" Related cancellation evidence reached its retrieval limit; some requests may be absent.");
+        }
+        if rows.iter().any(|row: &OperationShown| row.unreadable) {
+            limited = true;
+            notice.push_str(" Some saved records could not be read. They are marked in the list, whatever the filters, and may hold evidence missing from other rows.");
         }
         if !run_resolved {
             limited = true;
@@ -1271,8 +1339,13 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
         }
     }
     let investigation = snapshot.url(source, query.before);
+    // An export accepts 40 identities. Unreadable records take what readable
+    // operations leave; those related to an operation are read with it anyway.
     let page_ids = operations
         .iter()
+        .filter(|row| !row.unreadable)
+        .chain(operations.iter().filter(|row| row.unreadable))
+        .take(40)
         .map(|row| row.id.as_str())
         .collect::<Vec<_>>()
         .join(",");

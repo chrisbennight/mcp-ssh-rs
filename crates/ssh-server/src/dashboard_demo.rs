@@ -375,7 +375,7 @@ async fn commands_after_session_approval_are_present_in_history() {
         &format!("/sessions/{}?source=history", session.as_str()),
     )
     .await;
-    assert!(history.contains("Saved history unavailable"));
+    assert!(history.contains("Saved history could not be read"));
     assert!(
         history.contains("Confirm end session"),
         "unavailable history hid recovery"
