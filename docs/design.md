@@ -37,8 +37,7 @@ fall back to launch authority. HTTPS termination and certificate management
 belong to the operator's TLS proxy.
 
 When configured, gateway mode also accepts an Authentik access token that a
-trusted gateway obtained for this service. Its verified subject is the caller,
-in the same ownership namespace as signed gateway identities.
+trusted gateway obtained for this service. Its verified subject is the caller.
 
 Stdio reserves stdout for MCP and requires a file audit sink. Diagnostic logs
 and required audit records use separately configured destinations. Conflicting

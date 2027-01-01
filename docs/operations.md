@@ -82,14 +82,9 @@ and the host's Docker socket because they expose deployment credentials.
 
 `MCP_SSH_AUTH_MODE=gateway` enables sign-in through a gateway. It requires
 `MCP_SSH_GATEWAY_BEARER_CURRENT`. Callers that send only this bearer all count
-as one caller, `shared-key`, and share its sessions and session limit. To also
-accept signed gateway identity, set both `MCP_SSH_IDENTITY_JWKS_URL` and
-`MCP_SSH_IDENTITY_ISSUER`. An `x-mcp-identity` header that does not verify is
-refused, as is any such header when they are unset. Configure
+as one caller, `shared-key`, and share its sessions and session limit. Configure
 `MCP_SSH_PROXY_BEARER_CURRENT` only when using the separately authenticated
-operator surface. The gateway sends an EdDSA-signed `x-mcp-identity` assertion
-for audience `mcp-ssh-rs` with its
-service bearer. The authenticated dashboard proxy supplies its separate bearer
+operator surface. The authenticated dashboard proxy supplies its separate bearer
 and the operator identity header configured by `MCP_SSH_OPERATOR_HEADER`
 (default `x-mcp-operator`), stripping caller-supplied identity headers first.
 Optional `MCP_SSH_GATEWAY_BEARER_PREVIOUS` and
@@ -97,8 +92,8 @@ Optional `MCP_SSH_GATEWAY_BEARER_PREVIOUS` and
 standalone settings cannot be mixed. A failed gateway never enables standalone
 authentication.
 
-Gateway mode can also accept an Authentik access token as the MCP bearer, with
-no `x-mcp-identity` header. Set all four of these, or none:
+Gateway mode can also accept an Authentik access token as the MCP
+bearer. Set all four of these, or none:
 
 | Setting | The RS256 token must have |
 | --- | --- |
@@ -107,8 +102,7 @@ no `x-mcp-identity` header. Set all four of these, or none:
 | `MCP_SSH_AUTHENTIK_AUDIENCE` | this value in `aud` |
 | `MCP_SSH_AUTHENTIK_ACTOR` | this outermost `act.sub`, the gateway that exchanged the token |
 
-The token's `sub` is the caller. Sessions belong to that name, so it must match
-the name the signed gateway identity uses if both are in use.
+The token's `sub` is the caller. Sessions belong to that name.
 
 The authenticated MCP control route accepts request bodies up to 256 KiB,
 allows ten seconds to read a body, and admits at most 64 requests concurrently.
@@ -242,7 +236,7 @@ port publication explicitly, as the tutorial does. `MCP_SSH_TRUSTED_HOSTS` adds
 configured authorities to the MCP transport's loopback Host allowlist. Do not
 turn that guard off to resolve a proxy configuration problem. `/healthz` is
 liveness only; it does not establish usable credentials, a reachable SSH
-target, or available gateway signing keys.
+target, or available token signing keys.
 
 ## Approvals and recovery
 

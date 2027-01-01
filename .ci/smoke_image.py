@@ -52,8 +52,6 @@ def check(image: str) -> None:
             "MCP_SSH_CREDENTIAL_SMOKE_READONLY": key.read_text(),
             "MCP_SSH_GATEWAY_BEARER_CURRENT": secrets.token_urlsafe(32),
             "MCP_SSH_PROXY_BEARER_CURRENT": secrets.token_urlsafe(32),
-            "MCP_SSH_IDENTITY_JWKS_URL": "http://127.0.0.1:9/jwks.json",
-            "MCP_SSH_IDENTITY_ISSUER": "https://gateway.example.invalid",
         })
         name = "mcp-ssh-smoke-" + uuid.uuid4().hex
         # Explicit names pass values through the child environment, not argv.
@@ -67,7 +65,6 @@ def check(image: str) -> None:
         for variable in (
             "MCP_SSH_AUTH_MODE", "MCP_SSH_REGISTRY", "MCP_SSH_CREDENTIAL_SMOKE_READONLY",
             "MCP_SSH_GATEWAY_BEARER_CURRENT", "MCP_SSH_PROXY_BEARER_CURRENT",
-            "MCP_SSH_IDENTITY_JWKS_URL", "MCP_SSH_IDENTITY_ISSUER",
         ):
             arguments.extend(["--env", variable])
         arguments.append(metadata["Id"])

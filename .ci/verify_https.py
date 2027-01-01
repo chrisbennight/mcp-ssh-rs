@@ -140,8 +140,10 @@ def service(binary, fixture, roots, jwks_url, endpoint, token, image):
         "MCP_SSH_CREDENTIAL_TEST": (fixture / "ssh").read_text(),
         "MCP_SSH_GATEWAY_BEARER_CURRENT": secrets.token_urlsafe(32),
         "MCP_SSH_PROXY_BEARER_CURRENT": secrets.token_urlsafe(32),
-        "MCP_SSH_IDENTITY_JWKS_URL": jwks_url,
-        "MCP_SSH_IDENTITY_ISSUER": "https://gateway.example",
+        "MCP_SSH_AUTHENTIK_JWKS_URL": jwks_url,
+        "MCP_SSH_AUTHENTIK_ISSUER": "https://auth.example",
+        "MCP_SSH_AUTHENTIK_AUDIENCE": "ssh",
+        "MCP_SSH_AUTHENTIK_ACTOR": "gateway",
         "MCP_SSH_NOTIFY_URL": endpoint + "/notify",
         "MCP_SSH_AUDIT_QUERY_URL": endpoint + "/",
         "MCP_SSH_AUDIT_LABELS": '{"service":"ssh"}',
@@ -180,8 +182,7 @@ def service(binary, fixture, roots, jwks_url, endpoint, token, image):
                 trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                 trust.load_verify_locations(bundle)
                 assert trust.cert_store_stats()["x509_ca"] > 0, "runtime image has no CA roots"
-            headers = {"Authorization": "Bearer " + configured["MCP_SSH_GATEWAY_BEARER_CURRENT"],
-                       "x-mcp-identity": token}
+            headers = {"Authorization": "Bearer " + token}
             yield base, headers, configured, output
         finally:
             if image:
@@ -236,20 +237,18 @@ def check(binary, image):
             command("openssl", "x509", "-req", "-in", str(fixture / "server.csr"),
                     "-CA", str(fixture / "ca.pem"), "-CAkey", str(fixture / "ca.key"), "-CAcreateserial",
                     "-days", days, "-extfile", str(fixture / "extensions"), "-out", str(fixture / (name + ".pem")))
-        command("openssl", "genpkey", "-algorithm", "ed25519", "-out", str(fixture / "jwt.key"))
+        command("openssl", "genrsa", "-out", str(fixture / "jwt.key"), "2048")
         for key in fixture.glob("*.key"):
             key.chmod(0o600)
-        public = command("openssl", "pkey", "-in", str(fixture / "jwt.key"), "-pubout", "-outform", "DER")
-        assert public[:12] == bytes.fromhex("302a300506032b6570032100")
-        jwks = {"keys": [{"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig",
-                           "kid": "test", "x": encoded(public[12:])}]}
-        now = int(time.time())
-        payload = encoded(json.dumps({"alg": "EdDSA", "kid": "test"}).encode()) + "." + encoded(json.dumps({
-            "sub": "tls-test", "iss": "https://gateway.example", "aud": "mcp-ssh-rs", "iat": now,
-            "exp": now + 3600}).encode())
+        modulus = command("openssl", "rsa", "-in", str(fixture / "jwt.key"), "-noout", "-modulus").decode()
+        jwks = {"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "test", "e": "AQAB",
+                           "n": encoded(bytes.fromhex(modulus.strip().removeprefix("Modulus=")))}]}
+        payload = encoded(json.dumps({"alg": "RS256", "kid": "test"}).encode()) + "." + encoded(json.dumps({
+            "sub": "tls-test", "iss": "https://auth.example", "aud": "ssh", "act": {"sub": "gateway"},
+            "exp": int(time.time()) + 3600}).encode())
         (fixture / "message").write_bytes(payload.encode())
-        signature = command("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(fixture / "jwt.key"),
-                            "-in", str(fixture / "message"))
+        signature = command("openssl", "dgst", "-sha256", "-sign", str(fixture / "jwt.key"),
+                            str(fixture / "message"))
         token = payload + "." + encoded(signature)
         with ssh_target(fixture) as ssh_port, peer(jwks) as plain, peer(jwks) as destination:
             (fixture / "registry.json").write_text(json.dumps({"test": {"address": f"127.0.0.1:{ssh_port}",
@@ -293,7 +292,7 @@ def check(binary, image):
                         assert (b"History connected" in body) == (case == "trusted"), (case, "audit TLS")
                         assert (b"History unavailable" in body) == (case != "trusted"), (case, "audit TLS refusal")
                         assert not destination.requests, "outbound client followed a redirect"
-                    print(f"HTTPS {case}: gateway identity, notifications, and audit checked")
+                    print(f"HTTPS {case}: signed token, notifications, and audit checked")
 
 
 if __name__ == "__main__":

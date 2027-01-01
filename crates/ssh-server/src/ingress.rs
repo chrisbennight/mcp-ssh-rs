@@ -1,39 +1,28 @@
 //! Who is allowed to reach the service, and who they are acting for.
 //!
-//! Gateway mode verifies a service credential and, when one is sent, a signed
-//! principal assertion.
+//! Gateway mode accepts two kinds of bearer:
+//!
+//! - **The shared bearer.** It rotates, so replacing it does not require a
+//!   synchronised restart. It proves only that the caller holds it, so every
+//!   caller that sends it is the same fixed principal, `shared-key`.
+//! - **An Authentik access token, when configured.** Authentik signed it for
+//!   this service, and it names the caller and the gateway acting for them.
+//!
+//! The principal is never taken on trust from a header, because it is what
+//! every audit record attributes work to and what every policy decision is
+//! made about.
+//!
 //! Standalone mode maps its configured bearer to a fixed local principal.
 //! See the design's front-door contract for the deployment boundaries.
-//!
-//! In gateway mode, two separate facts are checked before a request reaches a tool:
-//!
-//! - **The caller holds the shared bearer.** It rotates, so replacing it does
-//!   not require a synchronised restart.
-//! - **The gateway says who it is acting for.** That arrives as a signed
-//!   assertion the gateway mints and this service verifies against the
-//!   gateway's published keys. It is not taken on trust from a header, because
-//!   the principal is what every audit record attributes work to and what every
-//!   policy decision is made about.
-//!
-//! The two are deliberately not the same check. A leaked bearer alone lets an
-//! attacker reach the service; it does not let them name a principal, because
-//! they cannot sign for one. Every caller that sends the bearer without an
-//! assertion is the same fixed principal, [`SHARED_KEY_CALLER`].
-//!
-//! When configured, gateway mode also accepts an Authentik access token as the
-//! bearer. It proves both facts at once: Authentik signed it for this service,
-//! and it names the caller and the gateway acting for them.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
-use jsonwebtoken::jwk::{
-    AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
-};
+use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -44,19 +33,8 @@ use url::Url;
 
 use crate::mcp::AuthenticatedPrincipal;
 
-/// Header the gateway puts its signed identity assertion in.
-const IDENTITY_HEADER: &str = "x-mcp-identity";
-
 /// The one principal for every request that sends only the shared bearer.
 const SHARED_KEY_CALLER: &str = "shared-key";
-
-/// Audience the gateway must mint identity assertions for.
-///
-/// An assertion minted for a sibling service is not accepted here: without an
-/// audience, one upstream could replay a token it was legitimately given to
-/// call another, and every service behind the gateway would share one identity
-/// domain.
-const AUDIENCE: &str = "mcp-ssh-rs";
 
 /// Shortest bearer accepted, in bytes.
 ///
@@ -68,7 +46,7 @@ const MINIMUM_BEARER_BYTES: usize = 32;
 /// Most JWKS bytes read before giving up.
 const MAXIMUM_JWKS_BYTES: usize = 64 * 1024;
 
-/// Tolerance for clock disagreement between the gateway and this service.
+/// Tolerance for clock disagreement between the issuer and this service.
 const CLOCK_SKEW: u64 = 30;
 
 /// How long fetched keys are reused before being fetched again.
@@ -77,7 +55,7 @@ const KEY_CACHE_TTL: Duration = Duration::from_secs(300);
 /// How long to wait before fetching again after a key was not found.
 ///
 /// Without this, a token naming a key that does not exist — a stale client, or
-/// somebody probing — turns every request into a fetch against the gateway.
+/// somebody probing — turns every request into a fetch against the issuer.
 const UNKNOWN_KEY_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// A shared credential a trusted peer presents, current and previous.
@@ -185,14 +163,14 @@ fn digest_bytes(value: &[u8]) -> [u8; 32] {
     Sha256::digest(value).into()
 }
 
-/// Where the gateway publishes its signing keys, and what it calls itself.
+/// Where the issuer publishes its signing keys, and what it calls itself.
 #[derive(Clone, Debug)]
-pub struct IdentitySettings {
+pub struct IssuerSettings {
     pub jwks_url: Url,
     pub issuer: String,
 }
 
-impl IdentitySettings {
+impl IssuerSettings {
     /// Refuses settings this image cannot use before a verifier is built.
     pub fn validate(&self) -> Result<(), IngressError> {
         // HTTP is for a protected internal hop; HTTPS verifies the remote peer.
@@ -214,9 +192,9 @@ impl IdentitySettings {
     }
 }
 
-/// Verifies the gateway's identity assertions.
-pub struct IdentityVerifier {
-    settings: IdentitySettings,
+/// Fetches and caches an issuer's signing keys.
+struct IssuerKeys {
+    settings: IssuerSettings,
     client: reqwest::Client,
     keys: RwLock<KeyCache>,
     /// Held across a fetch, so a burst of requests is one fetch.
@@ -226,7 +204,7 @@ pub struct IdentityVerifier {
     /// permission to fetch and all of them go. Holding this while fetching
     /// makes the rest wait for the answer the first is already getting, which
     /// is what stops an unknown key identifier turning a burst against this
-    /// service into a burst against the gateway.
+    /// service into a burst against the issuer.
     refreshing: Mutex<()>,
 }
 
@@ -235,7 +213,7 @@ struct KeyCache {
     set: Option<JwkSet>,
     fetched_at: Option<Instant>,
     unknown_key_until: Option<Instant>,
-    /// When the gateway may be asked again after a fetch that failed.
+    /// When the issuer may be asked again after a fetch that failed.
     ///
     /// A fetch that errors, answers with something unparseable, or answers
     /// with too much is as good a reason not to ask again immediately as a
@@ -244,11 +222,11 @@ struct KeyCache {
     unavailable_until: Option<Instant>,
 }
 
-impl IdentityVerifier {
-    pub fn new(settings: IdentitySettings) -> Result<Self, IngressError> {
+impl IssuerKeys {
+    fn new(settings: IssuerSettings) -> Result<Self, IngressError> {
         settings.validate()?;
         let client = reqwest::Client::builder()
-            // The gateway is reached directly. A proxy discovered from the
+            // The issuer is reached directly. A proxy discovered from the
             // environment would send key fetches somewhere else entirely.
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -261,84 +239,6 @@ impl IdentityVerifier {
             keys: RwLock::new(KeyCache::default()),
             refreshing: Mutex::new(()),
         })
-    }
-
-    /// Reads the gateway's keys once, before anything depends on them.
-    ///
-    /// Not fatal, deliberately. This service and the gateway restart
-    /// independently — a host reboot brings both up at once — and a service
-    /// that refuses to start because the gateway has not finished starting is
-    /// a crash loop that outlasts the condition causing it. What this buys is
-    /// the operator hearing about an unreachable or misconfigured key set at
-    /// boot rather than from the first agent to be refused.
-    pub async fn warm(&self) {
-        match self.fetch_keys().await {
-            Ok(fetched) => {
-                // Counted by what this service could actually verify with, not
-                // by what the document contains. A set of keys none of which
-                // can check a signature is a misconfiguration that would
-                // otherwise be reported as success at boot and discovered as a
-                // refusal by every caller afterwards.
-                let usable = fetched
-                    .keys
-                    .iter()
-                    .filter(|jwk| check_jwk(jwk).is_ok())
-                    .count();
-                let mut cache = self.keys.write().await;
-                cache.set = Some(fetched);
-                cache.fetched_at = Some(Instant::now());
-                cache.unavailable_until = None;
-                drop(cache);
-                if usable == 0 {
-                    tracing::error!(
-                        url = %self.settings.jwks_url,
-                        "the gateway published no key this service can verify with; every request will be refused until this is fixed"
-                    );
-                } else {
-                    tracing::info!(keys = usable, "read the gateway's signing keys");
-                }
-            }
-            Err(why) => {
-                tracing::error!(
-                    %why,
-                    url = %self.settings.jwks_url,
-                    "could not read the gateway's signing keys; every request will be refused until this is fixed"
-                );
-            }
-        }
-    }
-
-    /// Reads an assertion and returns the principal it names.
-    ///
-    /// Every failure returns the same error to the caller's side of the wire;
-    /// the distinctions here exist for the operator reading logs, not for a
-    /// caller learning which part of its forgery was wrong.
-    pub async fn verify(&self, token: &str) -> Result<PrincipalId, IdentityError> {
-        let header = decode_header(token).map_err(|_| IdentityError::Unverifiable)?;
-        if header.alg != Algorithm::EdDSA {
-            return Err(IdentityError::Unverifiable);
-        }
-        let key_id = header.kid.ok_or(IdentityError::Unverifiable)?;
-        let jwk = self.key(&key_id).await?;
-        check_jwk(&jwk)?;
-        let key = DecodingKey::from_jwk(&jwk).map_err(|_| IdentityError::Unverifiable)?;
-
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.set_issuer(&[self.settings.issuer.as_str()]);
-        validation.set_audience(&[AUDIENCE]);
-        validation.set_required_spec_claims(&["exp", "iat", "iss", "aud", "sub"]);
-        validation.leeway = CLOCK_SKEW;
-        let claims = decode::<Claims>(token, &key, &validation)
-            .map_err(|_| IdentityError::Unverifiable)?
-            .claims;
-
-        // An assertion issued in the future is not a clock problem this service
-        // can absorb; `leeway` already covers ordinary disagreement.
-        let now = unix_now()?;
-        if claims.iat > now.saturating_add(CLOCK_SKEW) || claims.exp <= claims.iat {
-            return Err(IdentityError::Unverifiable);
-        }
-        PrincipalId::parse(&claims.sub).map_err(|_| IdentityError::Unverifiable)
     }
 
     /// The key a token names, fetching if the cache cannot answer.
@@ -384,20 +284,20 @@ impl IdentityVerifier {
         let now = Instant::now();
         let cache = self.keys.read().await;
         match cache.lookup(key_id, now) {
-            // What the cache can already answer, it answers. A gateway that is
+            // What the cache can already answer, it answers. An issuer that is
             // down does not make the keys it published before it went down any
             // less valid, and refusing work this service can still verify would
             // let a caller naming one key that does not exist decide that
-            // everybody else's assertions stop working too.
+            // everybody else's tokens stop working too.
             Lookup::Found(jwk) => Some(Ok(jwk.clone())),
             // A key that is missing from a fresh set is missing. Fetching again
             // immediately would let unknown key identifiers drive traffic at
-            // the gateway.
+            // the issuer.
             Lookup::Missing { may_refetch: false } => Some(Err(IdentityError::UnknownKey)),
             // Only where the answer would have to come from a fetch does a key
             // set that just failed to answer matter: the caller is refused
             // either way, and the difference is whether being refused costs the
-            // gateway another request.
+            // issuer another request.
             Lookup::Missing { may_refetch: true } | Lookup::Stale => cache
                 .unavailable_until
                 .is_some_and(|until| until > now)
@@ -464,27 +364,19 @@ enum Lookup<'a> {
     Stale,
 }
 
-/// The gateway's assertion about who a request is for.
-#[derive(Debug, Deserialize)]
-struct Claims {
-    sub: String,
-    iat: u64,
-    exp: u64,
-}
-
 /// Which Authentik access tokens are accepted.
 #[derive(Clone, Debug)]
 pub struct AuthentikSettings {
-    pub keys: IdentitySettings,
+    pub keys: IssuerSettings,
     /// What `aud` must contain.
     pub audience: String,
     /// The gateway that exchanged the caller's token, as the outermost `act.sub`.
     pub actor: String,
 }
 
-/// Verifies Authentik access tokens, with a key cache separate from the gateway's.
+/// Verifies Authentik access tokens.
 pub struct AuthentikVerifier {
-    keys: IdentityVerifier,
+    keys: IssuerKeys,
     audience: String,
     actor: String,
 }
@@ -506,7 +398,7 @@ struct Actor {
 impl AuthentikVerifier {
     pub fn new(settings: AuthentikSettings) -> Result<Self, IngressError> {
         Ok(Self {
-            keys: IdentityVerifier::new(settings.keys)?,
+            keys: IssuerKeys::new(settings.keys)?,
             audience: settings.audience,
             actor: settings.actor,
         })
@@ -544,26 +436,11 @@ impl AuthentikVerifier {
     }
 }
 
-fn check_jwk(jwk: &Jwk) -> Result<(), IdentityError> {
-    check_key_purpose(jwk, KeyAlgorithm::EdDSA)?;
-    // The curve is checked as well as the algorithm: a set that advertises
-    // EdDSA over some other curve is not a key this service can verify, and
-    // accepting it would depend on the JWT library refusing it later.
-    if !matches!(
-        &jwk.algorithm,
-        AlgorithmParameters::OctetKeyPair(parameters)
-            if parameters.curve == EllipticCurve::Ed25519
-    ) {
-        return Err(IdentityError::Unverifiable);
-    }
-    Ok(())
-}
-
 fn check_key_purpose(jwk: &Jwk, algorithm: KeyAlgorithm) -> Result<(), IdentityError> {
     if jwk.common.key_algorithm != Some(algorithm) {
         return Err(IdentityError::Unverifiable);
     }
-    // A key the gateway published for encryption is not a key it signs with,
+    // A key the issuer published for encryption is not a key it signs with,
     // and using one for the other is the kind of confusion key metadata exists
     // to prevent. A key that declares no use is left alone: saying nothing is
     // not the same as saying the wrong thing.
@@ -590,13 +467,6 @@ fn check_key_purpose(jwk: &Jwk, algorithm: KeyAlgorithm) -> Result<(), IdentityE
     Ok(())
 }
 
-fn unix_now() -> Result<u64, IdentityError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_secs())
-        .map_err(|_| IdentityError::Unverifiable)
-}
-
 /// The service cannot start with the ingress it was given.
 #[derive(Debug, thiserror::Error)]
 pub enum IngressError {
@@ -621,9 +491,9 @@ pub enum IngressError {
 /// A request did not carry an identity this service could verify.
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum IdentityError {
-    #[error("the identity assertion did not verify")]
+    #[error("the token did not verify")]
     Unverifiable,
-    #[error("the identity assertion names a key its issuer does not publish")]
+    #[error("the token names a key its issuer does not publish")]
     UnknownKey,
     #[error("the issuer's keys could not be read")]
     KeysUnavailable,
@@ -639,17 +509,16 @@ pub struct Ingress {
 
 #[derive(Clone)]
 enum IdentitySource {
-    Gateway(Option<Arc<IdentityVerifier>>),
+    Gateway,
     Standalone(PrincipalId),
 }
 
 impl Ingress {
-    /// Without a verifier, a request carrying a signed assertion is refused.
     #[must_use]
-    pub const fn new(bearers: Arc<SharedBearer>, verifier: Option<Arc<IdentityVerifier>>) -> Self {
+    pub const fn new(bearers: Arc<SharedBearer>) -> Self {
         Self {
             bearers,
-            identity: IdentitySource::Gateway(verifier),
+            identity: IdentitySource::Gateway,
             authentik: None,
         }
     }
@@ -716,34 +585,12 @@ pub async fn require_mcp(
         return next.run(request).await;
     }
     let principal = match &ingress.identity {
-        IdentitySource::Standalone(principal) => {
-            if request.headers().contains_key(IDENTITY_HEADER) {
-                return unauthorized();
-            }
-            principal.clone()
-        }
-        IdentitySource::Gateway(_) if !request.headers().contains_key(IDENTITY_HEADER) => {
+        IdentitySource::Standalone(principal) => principal.clone(),
+        IdentitySource::Gateway => {
             let Ok(principal) = PrincipalId::parse(SHARED_KEY_CALLER) else {
                 return unauthorized();
             };
             principal
-        }
-        IdentitySource::Gateway(verifier) => {
-            let Some(verifier) = verifier else {
-                tracing::warn!("refused an identity assertion; no gateway identity is configured");
-                return unauthorized();
-            };
-            let Some(assertion) = single_header(request.headers(), IDENTITY_HEADER) else {
-                tracing::warn!("refused a request with no single identity assertion");
-                return unauthorized();
-            };
-            match verifier.verify(assertion).await {
-                Ok(principal) => principal,
-                Err(why) => {
-                    tracing::warn!(%why, "refused a request whose identity did not verify");
-                    return unauthorized();
-                }
-            }
         }
     };
     request
@@ -801,43 +648,45 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use axum::routing::get;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use jsonwebtoken::{EncodingKey, Header};
-    use serde::Serialize;
+    use std::sync::LazyLock;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use tower::ServiceExt as _;
 
-    /// The Ed25519 key from RFC 8037 § A, as PKCS#8 and as the JWK the gateway
-    /// would publish for it. Fixed rather than generated so the test needs no
-    /// key generation and the two halves cannot drift apart.
-    const SIGNING_KEY_PKCS8: [u8; 48] = [
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-        0x20, 0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
-        0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c,
-        0xae, 0x7f, 0x60,
-    ];
-    const PUBLIC_KEY_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
-    const KEY_ID: &str = "gateway-1";
-    const ISSUER: &str = "https://gateway.example";
-    const BEARER: &str = "0123456789abcdef0123456789abcdef";
+    /// One generated RSA key: its private half as PKCS#1, and its modulus the
+    /// way a key set publishes it.
+    static SIGNING_KEY: LazyLock<(Vec<u8>, String)> = LazyLock::new(|| {
+        use ::rsa::pkcs1::EncodeRsaPrivateKey as _;
 
-    #[derive(Serialize)]
-    struct TestClaims {
-        sub: String,
-        iss: String,
-        aud: String,
-        iat: u64,
-        exp: u64,
-    }
+        let keypair =
+            russh::keys::ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
+        let private = ::rsa::PrivateKey::try_from(&keypair)
+            .unwrap()
+            .to_pkcs1_der()
+            .unwrap();
+        (
+            private.as_bytes().to_vec(),
+            URL_SAFE_NO_PAD.encode(keypair.public().n().as_positive_bytes().unwrap()),
+        )
+    });
+    const KEY_ID: &str = "authentik-1";
+    const ISSUER: &str = "https://auth.example/application/o/ssh/";
+    const AUDIENCE: &str = "ssh";
+    const ACTOR: &str = "gateway";
+    const BEARER: &str = "0123456789abcdef0123456789abcdef";
 
     /// A key set whose entry declares only the given operations, and no `use`.
     fn keys_published_only_for(key_id: &str, operations: &[&str]) -> String {
         serde_json::json!({
             "keys": [{
-                "kty": "OKP",
-                "crv": "Ed25519",
+                "kty": "RSA",
                 "key_ops": operations,
-                "alg": "EdDSA",
+                "alg": "RS256",
                 "kid": key_id,
-                "x": PUBLIC_KEY_X,
+                "n": SIGNING_KEY.1,
+                "e": "AQAB",
             }]
         })
         .to_string()
@@ -850,19 +699,19 @@ mod tests {
     fn keys_published_for(key_id: &str, declared_use: &str) -> String {
         serde_json::json!({
             "keys": [{
-                "kty": "OKP",
-                "crv": "Ed25519",
+                "kty": "RSA",
                 "use": declared_use,
-                "alg": "EdDSA",
+                "alg": "RS256",
                 "kid": key_id,
-                "x": PUBLIC_KEY_X,
+                "n": SIGNING_KEY.1,
+                "e": "AQAB",
             }]
         })
         .to_string()
     }
 
     /// Serves a key set on loopback and counts how often it was asked for, so
-    /// a test can say what the gateway would have seen.
+    /// a test can say what the issuer would have seen.
     async fn serve_counted_keys(body: String) -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
         let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&fetches);
@@ -888,7 +737,7 @@ mod tests {
         )
     }
 
-    /// Serves a key set on loopback, the way the gateway does.
+    /// Serves a key set on loopback, the way the issuer does.
     async fn serve_keys(body: String) -> Url {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -905,49 +754,71 @@ mod tests {
         Url::parse(&format!("http://{address}/.well-known/jwks.json")).unwrap()
     }
 
-    fn token(subject: &str, issuer: &str, audience: &str, iat: u64, exp: u64) -> String {
-        token_naming(KEY_ID, subject, issuer, audience, iat, exp)
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn token(issuer: &str, audience: &str, act: &serde_json::Value, exp: u64) -> String {
+        token_naming(KEY_ID, issuer, audience, act, exp)
     }
 
     fn token_naming(
         key_id: &str,
-        subject: &str,
         issuer: &str,
         audience: &str,
-        iat: u64,
+        act: &serde_json::Value,
         exp: u64,
     ) -> String {
-        let mut header = Header::new(Algorithm::EdDSA);
+        let mut header = Header::new(Algorithm::RS256);
         header.kid = Some(key_id.to_owned());
         jsonwebtoken::encode(
             &header,
-            &TestClaims {
-                sub: subject.to_owned(),
-                iss: issuer.to_owned(),
-                aud: audience.to_owned(),
-                iat,
-                exp,
-            },
-            &EncodingKey::from_ed_der(&SIGNING_KEY_PKCS8),
+            &serde_json::json!({
+                "iss": issuer, "sub": "person", "aud": ["other", audience], "exp": exp, "act": act,
+            }),
+            &EncodingKey::from_rsa_der(&SIGNING_KEY.0),
         )
         .unwrap()
     }
 
-    fn now() -> u64 {
-        unix_now().unwrap()
+    /// The `act` of a token the gateway obtained for a program.
+    fn through_gateway() -> serde_json::Value {
+        serde_json::json!({ "sub": ACTOR, "act": { "sub": "harness" } })
     }
 
-    async fn ingress_over(jwks: Url) -> Ingress {
-        Ingress::new(
-            Arc::new(SharedBearer::new(BEARER.to_owned(), None).unwrap()),
-            Some(Arc::new(
-                IdentityVerifier::new(IdentitySettings {
-                    jwks_url: jwks,
-                    issuer: ISSUER.to_owned(),
-                })
-                .unwrap(),
-            )),
+    fn valid_token() -> String {
+        token(
+            ISSUER,
+            AUDIENCE,
+            &through_gateway(),
+            now().saturating_add(60),
         )
+    }
+
+    fn sending(bearer: &str) -> Vec<(&'static str, String)> {
+        vec![("authorization", format!("Bearer {bearer}"))]
+    }
+
+    fn verifier(jwks_url: Url) -> AuthentikVerifier {
+        AuthentikVerifier::new(AuthentikSettings {
+            keys: IssuerSettings {
+                jwks_url,
+                issuer: ISSUER.to_owned(),
+            },
+            audience: AUDIENCE.to_owned(),
+            actor: ACTOR.to_owned(),
+        })
+        .unwrap()
+    }
+
+    fn ingress_over(jwks: Url) -> Ingress {
+        Ingress::new(Arc::new(
+            SharedBearer::new(BEARER.to_owned(), None).unwrap(),
+        ))
+        .with_authentik(verifier(jwks))
     }
 
     /// Echoes back the principal the layer admitted, so a test can tell "the
@@ -1032,11 +903,6 @@ mod tests {
                 ("authorization", format!("Bearer {BEARER}")),
                 ("authorization", format!("Bearer {BEARER}")),
             ],
-            [
-                authorized.clone(),
-                vec![(IDENTITY_HEADER, "forged-principal".to_owned())],
-            ]
-            .concat(),
             [authorized, vec![("origin", "http://localhost".to_owned())]].concat(),
         ] {
             assert_eq!(
@@ -1046,117 +912,78 @@ mod tests {
         }
     }
 
-    /// The property the layer exists for: a request the gateway signed for a
-    /// principal is served *as that principal*, and nothing downstream has to
-    /// trust a header for it.
     #[tokio::test]
-    async fn a_signed_request_is_served_as_the_principal_it_names() {
-        let ingress = ingress_over(serve_keys(jwks_body(KEY_ID)).await).await;
-        let now = now();
-        let answer = call(
-            &ingress,
-            vec![
-                ("authorization", format!("Bearer {BEARER}")),
-                (
-                    IDENTITY_HEADER,
-                    token("agent-clawde", ISSUER, AUDIENCE, now, now + 60),
-                ),
-            ],
-        )
-        .await;
-        assert_eq!(answer.status, StatusCode::OK);
-        assert_eq!(answer.body, "agent-clawde");
-    }
-
-    #[tokio::test]
-    async fn the_bearer_alone_is_one_fixed_caller_with_or_without_identity_settings() {
-        let configured = ingress_over(serve_keys(jwks_body(KEY_ID)).await).await;
+    async fn the_bearer_alone_is_one_fixed_caller_with_or_without_token_settings() {
         let bearers = Arc::new(SharedBearer::new(BEARER.to_owned(), None).unwrap());
-        let now = now();
-        let good = token("agent-clawde", ISSUER, AUDIENCE, now, now + 60);
-        for (ingress, identity_status) in [
-            (configured, StatusCode::OK),
-            (Ingress::new(bearers, None), StatusCode::UNAUTHORIZED),
+        for ingress in [
+            ingress_over(serve_keys(jwks_body(KEY_ID)).await),
+            Ingress::new(bearers),
         ] {
-            let mut headers = vec![("authorization", format!("Bearer {BEARER}"))];
-            let answer = call(&ingress, headers.clone()).await;
+            let answer = call(&ingress, sending(BEARER)).await;
             assert_eq!(answer.status, StatusCode::OK);
             assert_eq!(answer.body, SHARED_KEY_CALLER);
-
-            headers.push((IDENTITY_HEADER, good.clone()));
-            assert_eq!(call(&ingress, headers).await.status, identity_status);
         }
     }
 
-    /// Each of these is a different way of not being the gateway, and every one
-    /// of them must produce the same refusal.
+    /// Each of these is a different way of not being an accepted caller, and
+    /// every one of them must produce the same refusal.
     #[tokio::test]
-    async fn nothing_short_of_a_signed_gateway_request_is_admitted() {
-        let ingress = ingress_over(serve_keys(jwks_body(KEY_ID)).await).await;
-        let now = now();
-        let good = token("agent-clawde", ISSUER, AUDIENCE, now, now + 60);
+    async fn nothing_short_of_an_accepted_bearer_is_admitted() {
+        let ingress = ingress_over(serve_keys(jwks_body(KEY_ID)).await);
+        let act = through_gateway();
+        let nested = serde_json::json!({ "sub": "harness", "act": { "sub": ACTOR } });
+        let (valid, other) = (
+            token(ISSUER, AUDIENCE, &act, now() + 60),
+            token(ISSUER, AUDIENCE, &act, now() + 61),
+        );
+        let (claims, _) = valid.rsplit_once('.').unwrap();
+        let (_, signature) = other.rsplit_once('.').unwrap();
 
-        let cases: Vec<(&str, Vec<(&'static str, String)>)> = vec![
+        let cases = [
             ("nothing at all", vec![]),
+            ("the wrong bearer", sending(&"f".repeat(32))),
             (
-                "a valid identity but no bearer",
-                vec![(IDENTITY_HEADER, good.clone())],
+                "another issuer",
+                sending(&token("https://auth.example/", AUDIENCE, &act, now() + 60)),
             ),
             (
-                "the wrong bearer",
-                vec![
-                    (
-                        "authorization",
-                        "Bearer ffffffffffffffffffffffffffffffff".to_owned(),
-                    ),
-                    (IDENTITY_HEADER, good.clone()),
-                ],
+                "another audience",
+                sending(&token(ISSUER, "elsewhere", &act, now() + 60)),
             ),
             (
-                "an identity signed for another service",
-                vec![
-                    ("authorization", format!("Bearer {BEARER}")),
-                    (
-                        IDENTITY_HEADER,
-                        token("agent-clawde", ISSUER, "some-other-service", now, now + 60),
-                    ),
-                ],
+                "an expired token",
+                sending(&token(ISSUER, AUDIENCE, &act, now() - 60)),
             ),
             (
-                "an identity from another issuer",
-                vec![
-                    ("authorization", format!("Bearer {BEARER}")),
-                    (
-                        IDENTITY_HEADER,
-                        token(
-                            "agent-clawde",
-                            "https://impostor.invalid",
-                            AUDIENCE,
-                            now,
-                            now + 60,
-                        ),
-                    ),
-                ],
+                "another outermost actor",
+                sending(&token(ISSUER, AUDIENCE, &nested, now() + 60)),
             ),
             (
-                "an expired identity",
-                vec![
-                    ("authorization", format!("Bearer {BEARER}")),
-                    (
-                        IDENTITY_HEADER,
-                        token("agent-clawde", ISSUER, AUDIENCE, now - 600, now - 300),
-                    ),
-                ],
+                "no actor",
+                sending(&token(
+                    ISSUER,
+                    AUDIENCE,
+                    &serde_json::Value::Null,
+                    now() + 60,
+                )),
             ),
             (
-                "an unsigned identity",
-                vec![
-                    ("authorization", format!("Bearer {BEARER}")),
-                    (
-                        IDENTITY_HEADER,
-                        "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZ2VudC1jbGF3ZGUifQ.".to_owned(),
-                    ),
-                ],
+                "a key the issuer does not publish",
+                sending(&token_naming(
+                    "some-other-key",
+                    ISSUER,
+                    AUDIENCE,
+                    &act,
+                    now() + 60,
+                )),
+            ),
+            (
+                "claims another token's signature covers",
+                sending(&format!("{claims}.{signature}")),
+            ),
+            (
+                "an unsigned token",
+                sending("eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZ2VudC1jbGF3ZGUifQ."),
             ),
         ];
 
@@ -1177,33 +1004,12 @@ mod tests {
         }
     }
 
-    /// A token signed by a key the gateway does not publish must not be
-    /// admitted, even though it is a structurally perfect assertion.
-    #[tokio::test]
-    async fn an_identity_signed_by_an_unpublished_key_is_refused() {
-        let ingress = ingress_over(serve_keys(jwks_body("some-other-key")).await).await;
-        let now = now();
-        let answer = call(
-            &ingress,
-            vec![
-                ("authorization", format!("Bearer {BEARER}")),
-                (
-                    IDENTITY_HEADER,
-                    token("agent-clawde", ISSUER, AUDIENCE, now, now + 60),
-                ),
-            ],
-        )
-        .await;
-        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
-    }
-
-    /// A key the gateway publishes for encryption is not one it signs with.
+    /// A key the issuer publishes for encryption is not one it signs with.
     /// Verifying a signature against it would be exactly the key confusion the
     /// `use` field exists to prevent, and the signature itself would verify —
     /// this is the same key material wearing the wrong label.
     #[tokio::test]
     async fn a_key_published_for_encryption_does_not_verify_signatures() {
-        let now = now();
         // Both ways a key set says a key is not for verifying signatures: the
         // older `use`, and `key_ops`, which an entry may carry on its own — so
         // a set that says only the latter is not silently accepted.
@@ -1211,18 +1017,8 @@ mod tests {
             keys_published_for(KEY_ID, "enc"),
             keys_published_only_for(KEY_ID, &["sign"]),
         ] {
-            let ingress = ingress_over(serve_keys(published).await).await;
-            let answer = call(
-                &ingress,
-                vec![
-                    ("authorization", format!("Bearer {BEARER}")),
-                    (
-                        IDENTITY_HEADER,
-                        token("agent-clawde", ISSUER, AUDIENCE, now, now + 60),
-                    ),
-                ],
-            )
-            .await;
+            let ingress = ingress_over(serve_keys(published).await);
+            let answer = call(&ingress, sending(&valid_token())).await;
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
         }
     }
@@ -1231,29 +1027,18 @@ mod tests {
     /// at all under load: every request in a burst reads the cache before any
     /// of them has written a result, so all of them go. A caller holding the
     /// bearer could then turn one burst here into the same burst against the
-    /// gateway, by naming a key that does not exist.
+    /// issuer, by naming a key that does not exist.
     #[tokio::test]
-    async fn a_burst_naming_an_unknown_key_asks_the_gateway_once() {
+    async fn a_burst_naming_an_unknown_key_asks_the_issuer_once() {
         let (jwks, fetches) = serve_counted_keys(jwks_body("some-other-key")).await;
-        let ingress = ingress_over(jwks).await;
-        let now = now();
-        let assertion = token("agent-clawde", ISSUER, AUDIENCE, now, now + 60);
+        let ingress = ingress_over(jwks);
+        let token = valid_token();
 
         let mut burst = tokio::task::JoinSet::new();
         for _ in 0..16 {
             let ingress = ingress.clone();
-            let assertion = assertion.clone();
-            burst.spawn(async move {
-                call(
-                    &ingress,
-                    vec![
-                        ("authorization", format!("Bearer {BEARER}")),
-                        (IDENTITY_HEADER, assertion),
-                    ],
-                )
-                .await
-                .status
-            });
+            let token = token.clone();
+            burst.spawn(async move { call(&ingress, sending(&token)).await.status });
         }
         while let Some(refused) = burst.join_next().await {
             assert_eq!(refused.unwrap(), StatusCode::UNAUTHORIZED);
@@ -1262,12 +1047,12 @@ mod tests {
         assert_eq!(
             fetches.load(std::sync::atomic::Ordering::SeqCst),
             1,
-            "a burst naming one unknown key was passed on to the gateway more than once"
+            "a burst naming one unknown key was passed on to the issuer more than once"
         );
     }
 
     /// A key set that cannot answer is a reason not to ask it again yet, the
-    /// same as one that answered without the key. Otherwise a gateway having a
+    /// same as one that answered without the key. Otherwise an issuer having a
     /// bad minute is asked once per request by everything queued behind it,
     /// which is when it can least afford the traffic.
     #[tokio::test]
@@ -1290,20 +1075,11 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         let ingress =
-            ingress_over(Url::parse(&format!("http://{address}/.well-known/jwks.json")).unwrap())
-                .await;
+            ingress_over(Url::parse(&format!("http://{address}/.well-known/jwks.json")).unwrap());
 
-        let now = now();
-        let assertion = token("agent-clawde", ISSUER, AUDIENCE, now, now + 60);
+        let token = valid_token();
         for _ in 0..8 {
-            let answer = call(
-                &ingress,
-                vec![
-                    ("authorization", format!("Bearer {BEARER}")),
-                    (IDENTITY_HEADER, assertion.clone()),
-                ],
-            )
-            .await;
+            let answer = call(&ingress, sending(&token)).await;
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
         }
 
@@ -1314,13 +1090,13 @@ mod tests {
         );
     }
 
-    /// A gateway that has gone down does not invalidate the keys it published
+    /// An issuer that has gone down does not invalidate the keys it published
     /// before it went down. Refusing work this service can still verify would
     /// also hand a caller a lever: name one key that does not exist, and
-    /// everybody else's assertions stop working for as long as the outage
+    /// everybody else's tokens stop working for as long as the outage
     /// lasts.
     #[tokio::test]
-    async fn keys_already_held_keep_working_while_the_gateway_is_down() {
+    async fn keys_already_held_keep_working_while_the_issuer_is_down() {
         let answering = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let serving = Arc::clone(&answering);
         let body = jwks_body(KEY_ID);
@@ -1344,65 +1120,48 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         let ingress =
-            ingress_over(Url::parse(&format!("http://{address}/.well-known/jwks.json")).unwrap())
-                .await;
+            ingress_over(Url::parse(&format!("http://{address}/.well-known/jwks.json")).unwrap());
 
-        let now = now();
-        let good = |assertion: String| {
-            vec![
-                ("authorization", format!("Bearer {BEARER}")),
-                (IDENTITY_HEADER, assertion),
-            ]
-        };
-        let assertion = token("agent-clawde", ISSUER, AUDIENCE, now, now + 60);
+        let token = valid_token();
 
         // The key set is read once and held.
-        assert_eq!(
-            call(&ingress, good(assertion.clone())).await.status,
-            StatusCode::OK
-        );
+        assert_eq!(call(&ingress, sending(&token)).await.status, StatusCode::OK);
 
-        // The gateway goes down, and somebody names a key that does not exist,
+        // The issuer goes down, and somebody names a key that does not exist,
         // which is what puts the fetch path into its cooldown.
         answering.store(false, std::sync::atomic::Ordering::SeqCst);
         let unknown = token_naming(
             "no-such-key",
-            "agent-clawde",
             ISSUER,
             AUDIENCE,
-            now,
-            now + 60,
+            &through_gateway(),
+            now() + 60,
         );
         assert_eq!(
-            call(&ingress, good(unknown)).await.status,
+            call(&ingress, sending(&unknown)).await.status,
             StatusCode::UNAUTHORIZED
         );
 
         // Work this service can still verify is still verified.
-        let answer = call(&ingress, good(assertion)).await;
+        let answer = call(&ingress, sending(&token)).await;
         assert_eq!(
             answer.status,
             StatusCode::OK,
-            "a held key stopped working because the gateway was unreachable"
+            "a held key stopped working because the issuer was unreachable"
         );
-        assert_eq!(answer.body, "agent-clawde");
+        assert_eq!(answer.body, "person");
     }
 
     /// A browser cannot be a legitimate caller, so carrying an `Origin` at all
     /// is disqualifying — this is what closes DNS rebinding.
     #[tokio::test]
     async fn a_request_that_looks_like_a_browsers_is_refused() {
-        let ingress = ingress_over(serve_keys(jwks_body(KEY_ID)).await).await;
-        let now = now();
+        let ingress = ingress_over(serve_keys(jwks_body(KEY_ID)).await);
         let answer = call(
             &ingress,
             vec![
                 ("origin", "https://evil.example".to_owned()),
                 ("authorization", format!("Bearer {BEARER}")),
-                (
-                    IDENTITY_HEADER,
-                    token("agent-clawde", ISSUER, AUDIENCE, now, now + 60),
-                ),
             ],
         )
         .await;
@@ -1456,176 +1215,51 @@ mod tests {
     /// every request; it is refused while the reason is still obvious.
     #[test]
     fn an_unusable_key_set_url_is_refused_at_startup() {
-        let settings = |url: &str| IdentitySettings {
+        let settings = |url: &str| IssuerSettings {
             jwks_url: Url::parse(url).unwrap(),
             issuer: ISSUER.to_owned(),
         };
         assert!(matches!(
-            IdentityVerifier::new(settings("ftp://gateway.invalid/jwks.json")),
+            IssuerKeys::new(settings("ftp://auth.invalid/jwks.json")),
             Err(IngressError::JwksNotHttp)
         ));
         // Both halves of userinfo, because a URL carrying a password and no
         // user name is still a URL with a credential in it.
         for with_credentials in [
-            "http://user@gateway.invalid/jwks.json",
-            "http://:secret@gateway.invalid/jwks.json",
-            "http://user:secret@gateway.invalid/jwks.json",
+            "http://user@auth.invalid/jwks.json",
+            "http://:secret@auth.invalid/jwks.json",
+            "http://user:secret@auth.invalid/jwks.json",
         ] {
             assert!(
                 matches!(
-                    IdentityVerifier::new(settings(with_credentials)),
+                    IssuerKeys::new(settings(with_credentials)),
                     Err(IngressError::JwksUrlUnusable)
                 ),
                 "accepted {with_credentials}"
             );
         }
-        assert!(
-            IdentityVerifier::new(settings("http://mcp-gateway:8080/.well-known/jwks.json"))
-                .is_ok()
-        );
+        assert!(IssuerKeys::new(settings("http://auth.invalid:8080/jwks.json")).is_ok());
     }
 
-    /// An Authentik token is served as its subject, one that is not for this
-    /// service or not from the gateway is refused, and the shared bearer with a
-    /// signed assertion works beside it.
+    /// An Authentik token is served as its subject, and the program it names is
+    /// reported for the log.
     #[tokio::test]
-    async fn an_authentik_token_names_the_caller_beside_the_gateway_path() {
-        use ::rsa::pkcs1::EncodeRsaPrivateKey as _;
-        use base64::Engine as _;
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-
-        let keypair =
-            russh::keys::ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
-        let private = ::rsa::PrivateKey::try_from(&keypair)
-            .unwrap()
-            .to_pkcs1_der()
-            .unwrap();
-        let jwks = |declared_use| {
-            serde_json::json!({
-                "keys": [{
-                    "kty": "RSA",
-                    "use": declared_use,
-                    "alg": "RS256",
-                    "kid": "authentik-1",
-                    "n": URL_SAFE_NO_PAD.encode(keypair.public().n().as_positive_bytes().unwrap()),
-                    "e": "AQAB",
-                }]
-            })
-            .to_string()
-        };
-        let issuer = "https://auth.example/application/o/ssh/";
-        let verifier = |jwks_url| {
-            AuthentikVerifier::new(AuthentikSettings {
-                keys: IdentitySettings {
-                    jwks_url,
-                    issuer: issuer.to_owned(),
-                },
-                audience: "ssh".to_owned(),
-                actor: "gateway".to_owned(),
-            })
-            .unwrap()
-        };
-        let ingress = ingress_over(serve_keys(jwks_body(KEY_ID)).await)
-            .await
-            .with_authentik(verifier(serve_keys(jwks("sig")).await));
-        let now = now();
-        let bearer_for = |iss: &str, aud: &str, act: serde_json::Value, exp: u64| {
-            let mut header = Header::new(Algorithm::RS256);
-            header.kid = Some("authentik-1".to_owned());
-            let token = jsonwebtoken::encode(
-                &header,
-                &serde_json::json!({
-                    "iss": iss, "sub": "person", "aud": ["other", aud], "exp": exp, "act": act,
-                }),
-                &EncodingKey::from_rsa_der(private.as_bytes()),
-            )
-            .unwrap();
-            vec![("authorization", format!("Bearer {token}"))]
-        };
-        let gateway = serde_json::json!({ "sub": "gateway", "act": { "sub": "harness" } });
-
-        let answer = call(
-            &ingress,
-            bearer_for(issuer, "ssh", gateway.clone(), now + 60),
-        )
-        .await;
-        assert_eq!(answer.status, StatusCode::OK);
-        assert_eq!(answer.body, "person");
-
-        let (_, bearer) = bearer_for(issuer, "ssh", gateway.clone(), now + 60).remove(0);
-        let (principal, program) = verifier(serve_keys(jwks("sig")).await)
-            .verify(bearer.trim_start_matches("Bearer "))
-            .await
-            .unwrap();
-        assert_eq!(principal.as_str(), "person");
-        assert_eq!(program.as_deref(), Some("harness"));
-        let direct = serde_json::json!({ "sub": "gateway" });
-        let answer = call(&ingress, bearer_for(issuer, "ssh", direct, now + 60)).await;
-        assert_eq!(answer.body, "person", "a token that names no program");
-
-        let nested = serde_json::json!({ "sub": "harness", "act": { "sub": "gateway" } });
-        let signed = |exp| {
-            let (_, bearer) = bearer_for(issuer, "ssh", gateway.clone(), exp).remove(0);
-            let (unsigned, signature) = bearer.rsplit_once('.').unwrap();
-            (unsigned.to_owned(), signature.to_owned())
-        };
-        let (unsigned, _) = signed(now + 60);
-        let (_, signature) = signed(now + 61);
-
-        let token_only = format!("{unsigned}.{}", signed(now + 60).1);
-        assert_eq!(
-            verifier(serve_keys(jwks("enc")).await)
-                .verify(token_only.trim_start_matches("Bearer "))
-                .await,
-            Err(IdentityError::Unverifiable),
-            "a key published for encryption"
+    async fn an_authentik_token_names_the_caller_and_the_program() {
+        let jwks = serve_keys(jwks_body(KEY_ID)).await;
+        let direct = token(
+            ISSUER,
+            AUDIENCE,
+            &serde_json::json!({ "sub": ACTOR }),
+            now() + 60,
         );
-        for (what, headers) in [
-            (
-                "another issuer",
-                bearer_for("https://auth.example/", "ssh", gateway.clone(), now + 60),
-            ),
-            (
-                "another audience",
-                bearer_for(issuer, "elsewhere", gateway.clone(), now + 60),
-            ),
-            (
-                "an expired token",
-                bearer_for(issuer, "ssh", gateway.clone(), now - 60),
-            ),
-            (
-                "another outermost actor",
-                bearer_for(issuer, "ssh", nested, now + 60),
-            ),
-            (
-                "no actor",
-                bearer_for(issuer, "ssh", serde_json::Value::Null, now + 60),
-            ),
-            (
-                "claims another token's signature covers",
-                vec![("authorization", format!("{unsigned}.{signature}"))],
-            ),
-            ("no token", vec![]),
-        ] {
-            assert_eq!(
-                call(&ingress, headers).await.status,
-                StatusCode::UNAUTHORIZED,
-                "admitted {what}"
-            );
-        }
+        for (token, named) in [(valid_token(), Some("harness")), (direct, None)] {
+            let answer = call(&ingress_over(jwks.clone()), sending(&token)).await;
+            assert_eq!(answer.status, StatusCode::OK);
+            assert_eq!(answer.body, "person");
 
-        let answer = call(
-            &ingress,
-            vec![
-                ("authorization", format!("Bearer {BEARER}")),
-                (
-                    IDENTITY_HEADER,
-                    token("agent-clawde", ISSUER, AUDIENCE, now, now + 60),
-                ),
-            ],
-        )
-        .await;
-        assert_eq!(answer.body, "agent-clawde");
+            let (_, program) = verifier(jwks.clone()).verify(&token).await.unwrap();
+            assert_eq!(program.as_deref(), named);
+        }
     }
 
     /// The bearer is a credential, and the most likely way one escapes is a

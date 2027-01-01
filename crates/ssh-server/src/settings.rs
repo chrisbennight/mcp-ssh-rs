@@ -18,12 +18,11 @@ use ssh_core::run::Limits;
 use ssh_core::session::Lifetime;
 use url::Url;
 
-use crate::ingress::{AuthentikSettings, IdentitySettings, IngressError, SharedBearer};
+use crate::ingress::{AuthentikSettings, IngressError, IssuerSettings, SharedBearer};
 
 #[derive(Clone, Debug)]
 pub enum Authentication {
-    /// Keys for the gateway's separate identity assertion, when it sends one.
-    Gateway(Option<IdentitySettings>),
+    Gateway,
     Stdio {
         principal: PrincipalId,
         operator: String,
@@ -175,8 +174,6 @@ impl Settings {
     pub const AUDIT_QUERY_VAR: &'static str = "MCP_SSH_AUDIT_QUERY_URL";
     pub const NOTIFY_VAR: &'static str = "MCP_SSH_NOTIFY_URL";
     pub const DASHBOARD_VAR: &'static str = "MCP_SSH_DASHBOARD_URL";
-    pub const JWKS_VAR: &'static str = "MCP_SSH_IDENTITY_JWKS_URL";
-    pub const ISSUER_VAR: &'static str = "MCP_SSH_IDENTITY_ISSUER";
     pub const AUTHENTIK_ISSUER_VAR: &'static str = "MCP_SSH_AUTHENTIK_ISSUER";
     pub const AUTHENTIK_JWKS_VAR: &'static str = "MCP_SSH_AUTHENTIK_JWKS_URL";
     pub const AUTHENTIK_AUDIENCE_VAR: &'static str = "MCP_SSH_AUTHENTIK_AUDIENCE";
@@ -225,8 +222,6 @@ impl Settings {
                 Self::PREVIOUS_BEARER_VAR,
                 Self::PROXY_BEARER_VAR,
                 Self::PREVIOUS_PROXY_BEARER_VAR,
-                Self::JWKS_VAR,
-                Self::ISSUER_VAR,
                 Self::AUTHENTIK_ISSUER_VAR,
                 Self::AUTHENTIK_JWKS_VAR,
                 Self::AUTHENTIK_AUDIENCE_VAR,
@@ -399,13 +394,7 @@ impl Settings {
             }
         };
         let identity = if gateway {
-            let configured = optional(&lookup, Self::JWKS_VAR)?.is_some()
-                || optional(&lookup, Self::ISSUER_VAR)?.is_some();
-            Authentication::Gateway(
-                configured
-                    .then(|| identity_settings(&lookup, Self::JWKS_VAR, Self::ISSUER_VAR))
-                    .transpose()?,
-            )
+            Authentication::Gateway
         } else {
             let principal =
                 optional(&lookup, Self::PRINCIPAL_VAR)?.unwrap_or_else(|| "local".to_owned());
@@ -478,7 +467,7 @@ impl Settings {
         })?;
         if matches!(
             operator_header.as_str(),
-            "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-mcp-identity"
+            "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
         ) {
             return Err(SettingsError::Unusable {
                 var: Self::OPERATOR_HEADER_VAR,
@@ -612,32 +601,6 @@ impl Settings {
     }
 }
 
-fn identity_settings<F>(
-    lookup: &F,
-    jwks_var: &'static str,
-    issuer_var: &'static str,
-) -> Result<IdentitySettings, SettingsError>
-where
-    F: Fn(&'static str) -> Result<String, VarError>,
-{
-    let identity = IdentitySettings {
-        jwks_url: Url::parse(&required(lookup, jwks_var)?)
-            .map_err(|_| SettingsError::Unusable { var: jwks_var })?,
-        issuer: required(lookup, issuer_var)?,
-    };
-    identity
-        .validate()
-        .map_err(|source| SettingsError::Invalid {
-            var: if matches!(source, IngressError::IssuerBlank) {
-                issuer_var
-            } else {
-                jwks_var
-            },
-            source,
-        })?;
-    Ok(identity)
-}
-
 /// The Authentik token settings: all four, or none.
 fn authentik<F>(lookup: &F) -> Result<Option<AuthentikSettings>, SettingsError>
 where
@@ -655,12 +618,24 @@ where
     if !configured {
         return Ok(None);
     }
+    let keys = IssuerSettings {
+        jwks_url: Url::parse(&required(lookup, Settings::AUTHENTIK_JWKS_VAR)?).map_err(|_| {
+            SettingsError::Unusable {
+                var: Settings::AUTHENTIK_JWKS_VAR,
+            }
+        })?,
+        issuer: required(lookup, Settings::AUTHENTIK_ISSUER_VAR)?,
+    };
+    keys.validate().map_err(|source| SettingsError::Invalid {
+        var: if matches!(source, IngressError::IssuerBlank) {
+            Settings::AUTHENTIK_ISSUER_VAR
+        } else {
+            Settings::AUTHENTIK_JWKS_VAR
+        },
+        source,
+    })?;
     Ok(Some(AuthentikSettings {
-        keys: identity_settings(
-            lookup,
-            Settings::AUTHENTIK_JWKS_VAR,
-            Settings::AUTHENTIK_ISSUER_VAR,
-        )?,
+        keys,
         audience: required(lookup, Settings::AUTHENTIK_AUDIENCE_VAR)?,
         actor: required(lookup, Settings::AUTHENTIK_ACTOR_VAR)?,
     }))
@@ -1116,7 +1091,7 @@ mod tests {
         for (var, value) in [
             (Settings::AUTH_MODE_VAR, "automatic"),
             (Settings::BEARER_VAR, BEARER),
-            (Settings::JWKS_VAR, "http://gateway.invalid/keys"),
+            (Settings::AUTHENTIK_JWKS_VAR, "http://auth.invalid/keys"),
             (Settings::OPERATOR_PASSWORD_VAR, BEARER),
             (Settings::OPERATOR_NAME_VAR, "name:with:colon"),
             (Settings::PRINCIPAL_VAR, BEARER),
@@ -1140,12 +1115,20 @@ mod tests {
             ),
             (Settings::BEARER_VAR, BEARER.to_owned()),
             (Settings::PROXY_BEARER_VAR, PROXY_BEARER.to_owned()),
-            (
-                Settings::JWKS_VAR,
-                "http://mcp-gateway:8080/.well-known/jwks.json".to_owned(),
-            ),
-            (Settings::ISSUER_VAR, "https://gateway.example".to_owned()),
         ])
+    }
+
+    const AUTHENTIK: [(&str, &str); 4] = [
+        (Settings::AUTHENTIK_ISSUER_VAR, "https://auth.example/ssh/"),
+        (Settings::AUTHENTIK_JWKS_VAR, "https://auth.example/jwks/"),
+        (Settings::AUTHENTIK_AUDIENCE_VAR, "ssh"),
+        (Settings::AUTHENTIK_ACTOR_VAR, "gateway"),
+    ];
+
+    fn with_authentik() -> HashMap<&'static str, String> {
+        let mut vars = complete();
+        vars.extend(AUTHENTIK.map(|(var, value)| (var, value.to_owned())));
+        vars
     }
 
     fn read<'a>(
@@ -1169,43 +1152,26 @@ mod tests {
                 .unwrap()
                 .accepts(BEARER.as_bytes())
         );
-        assert!(
-            matches!(settings.identity, Authentication::Gateway(Some(identity)) if identity.issuer == "https://gateway.example")
-        );
-    }
-
-    #[test]
-    fn gateway_identity_needs_both_settings_or_none() {
-        let mut vars = complete();
-        vars.remove(Settings::JWKS_VAR);
-        vars.remove(Settings::ISSUER_VAR);
-        let settings = Settings::from_lookup(read(&vars)).unwrap();
-        assert!(matches!(settings.identity, Authentication::Gateway(None)));
+        assert!(matches!(settings.identity, Authentication::Gateway));
     }
 
     #[test]
     fn authentik_tokens_need_all_four_settings_or_none() {
-        let authentik = [
-            (Settings::AUTHENTIK_ISSUER_VAR, "https://auth.example/ssh/"),
-            (Settings::AUTHENTIK_JWKS_VAR, "https://auth.example/jwks/"),
-            (Settings::AUTHENTIK_AUDIENCE_VAR, "ssh"),
-            (Settings::AUTHENTIK_ACTOR_VAR, "gateway"),
-        ];
-        let mut vars = complete();
+        let vars = complete();
         assert!(
             Settings::from_lookup(read(&vars))
                 .unwrap()
                 .authentik
                 .is_none()
         );
-        vars.extend(authentik.map(|(var, value)| (var, value.to_owned())));
+        let vars = with_authentik();
         assert!(
             Settings::from_lookup(read(&vars))
                 .unwrap()
                 .authentik
                 .is_some()
         );
-        for (missing, _) in authentik {
+        for (missing, _) in AUTHENTIK {
             let mut partial = vars.clone();
             partial.remove(missing);
             assert!(matches!(
@@ -1221,12 +1187,7 @@ mod tests {
     /// "failed to start" is not an answer an operator can act on.
     #[test]
     fn every_setting_the_service_cannot_work_without_is_named_when_it_is_missing() {
-        for var in [
-            Settings::REGISTRY_VAR,
-            Settings::BEARER_VAR,
-            Settings::JWKS_VAR,
-            Settings::ISSUER_VAR,
-        ] {
+        for var in [Settings::REGISTRY_VAR, Settings::BEARER_VAR] {
             let mut vars = complete();
             vars.remove(var);
             let err = Settings::from_lookup(read(&vars)).unwrap_err();
@@ -1361,7 +1322,7 @@ mod tests {
                 .as_str(),
             "x-test-operator"
         );
-        for invalid in ["Authorization", "cookie", "x-mcp-identity", "bad header"] {
+        for invalid in ["Authorization", "cookie", "bad header"] {
             vars.insert(Settings::OPERATOR_HEADER_VAR, invalid.to_owned());
             assert!(Settings::from_lookup(read(&vars)).is_err());
         }
@@ -1505,11 +1466,7 @@ mod tests {
 
     #[test]
     fn outbound_integrations_accept_https() {
-        let mut vars = complete();
-        vars.insert(
-            Settings::JWKS_VAR,
-            "https://gateway.example/keys".to_owned(),
-        );
+        let mut vars = with_authentik();
         vars.insert(
             Settings::NOTIFY_VAR,
             "https://notify.example/hook".to_owned(),
@@ -1523,9 +1480,7 @@ mod tests {
             r#"{"service":"ssh"}"#.to_owned(),
         );
         let settings = Settings::from_lookup(read(&vars)).unwrap();
-        assert!(
-            matches!(settings.identity, Authentication::Gateway(Some(identity)) if identity.jwks_url.scheme() == "https")
-        );
+        assert_eq!(settings.authentik.unwrap().keys.jwks_url.scheme(), "https");
         assert_eq!(settings.notify.unwrap().scheme(), "https");
         assert_eq!(settings.audit_query.unwrap().scheme(), "https");
     }
@@ -1558,14 +1513,15 @@ mod tests {
 
     #[test]
     fn surrounding_whitespace_is_not_part_of_a_setting() {
-        let mut vars = complete();
+        let mut vars = with_authentik();
         vars.insert(
-            Settings::ISSUER_VAR,
-            "  https://gateway.example  ".to_owned(),
+            Settings::AUTHENTIK_ISSUER_VAR,
+            "  https://auth.example/ssh/  ".to_owned(),
         );
         let settings = Settings::from_lookup(read(&vars)).unwrap();
-        assert!(
-            matches!(settings.identity, Authentication::Gateway(Some(identity)) if identity.issuer == "https://gateway.example")
+        assert_eq!(
+            settings.authentik.unwrap().keys.issuer,
+            "https://auth.example/ssh/"
         );
     }
 
@@ -1588,13 +1544,13 @@ mod tests {
                 BEARER.to_owned(),
             ),
             (
-                Settings::JWKS_VAR,
-                Settings::JWKS_VAR,
-                "ftp://mcp-gateway.invalid/jwks.json".to_owned(),
+                Settings::AUTHENTIK_JWKS_VAR,
+                Settings::AUTHENTIK_JWKS_VAR,
+                "ftp://auth.invalid/jwks.json".to_owned(),
             ),
         ];
         for (changed, expected, value) in cases {
-            let mut vars = complete();
+            let mut vars = with_authentik();
             vars.insert(changed, value);
             let error = Settings::from_lookup(read(&vars)).unwrap_err();
             assert!(
@@ -1606,12 +1562,12 @@ mod tests {
 
     #[test]
     fn an_unparseable_key_set_url_is_refused_by_name() {
-        let mut vars = complete();
-        vars.insert(Settings::JWKS_VAR, "not a url".to_owned());
+        let mut vars = with_authentik();
+        vars.insert(Settings::AUTHENTIK_JWKS_VAR, "not a url".to_owned());
         assert!(matches!(
             Settings::from_lookup(read(&vars)).unwrap_err(),
             SettingsError::Unusable {
-                var: Settings::JWKS_VAR
+                var: Settings::AUTHENTIK_JWKS_VAR
             }
         ));
     }
