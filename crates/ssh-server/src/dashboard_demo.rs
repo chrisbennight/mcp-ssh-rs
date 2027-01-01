@@ -165,6 +165,12 @@ impl ReadsAudit for DemoHistory {
 }
 
 async fn populated() -> (Arc<DemoBastion>, SessionId) {
+    populated_recording_to(None).await
+}
+
+async fn populated_recording_to(
+    records: Option<Arc<dyn ssh_core::audit::Records>>,
+) -> (Arc<DemoBastion>, SessionId) {
     let host_key = keys::PrivateKey::random(&mut rand::rng(), keys::Algorithm::Ed25519).unwrap();
     let pinned = host_key.public_key().to_openssh().unwrap().to_string();
     let config = Arc::new(server::Config {
@@ -188,12 +194,13 @@ async fn populated() -> (Arc<DemoBastion>, SessionId) {
         .to_openssh(ssh_key::LineEnding::LF)
         .unwrap()
         .to_string();
-    let bastion = Arc::new(Bastion::new(
+    let bastion = Arc::new(Bastion::recording_to(
         Arc::new(SystemClock::new().unwrap()),
         registry,
         ssh_core::policy::Engine::new(ssh_core::policy::ReviewMode::Privileged),
         DemoKey(client_key),
         crate::settings::bounds(),
+        records,
     ));
     let principal = PrincipalId::parse("demo-agent").unwrap();
     let session = bastion
@@ -400,6 +407,62 @@ async fn get_html(app: Router, uri: &str) -> String {
             .to_vec(),
     )
     .unwrap()
+}
+
+/// Records everything until told to refuse.
+#[derive(Default)]
+struct RefusesWhenTold(std::sync::atomic::AtomicBool);
+
+impl ssh_core::audit::Records for RefusesWhenTold {
+    fn wrote(&self, _: &ssh_core::audit::Entry) -> Result<(), ssh_core::audit::NotRecorded> {
+        if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ssh_core::audit::NotRecorded("the disk is full".into()));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_operator_is_told_why_an_action_could_not_be_recorded() {
+    let records = Arc::new(RefusesWhenTold::default());
+    let (bastion, session) = populated_recording_to(Some(records.clone())).await;
+    let approval = bastion.standing_approvals().first().unwrap().0.id.clone();
+    let app = routes(bastion).layer(axum::Extension(Operator("demo-operator".into())));
+    records.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    for (uri, form) in [
+        (
+            format!("/approvals/standing/{}", approval.as_str()),
+            "decision=revoke",
+        ),
+        (
+            format!("/sessions/{}/terminate", session.as_str()),
+            "decision=terminate",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header(FETCH_SITE_HEADER, "same-origin")
+                    .body(axum::body::Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{uri}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4 << 20)
+            .await
+            .unwrap();
+        let shown = String::from_utf8_lossy(&body);
+        assert!(shown.contains("the disk is full"), "{uri}: {shown}");
+    }
 }
 
 #[tokio::test]

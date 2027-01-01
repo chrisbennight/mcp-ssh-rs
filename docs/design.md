@@ -115,7 +115,10 @@ and a local approval never overrides an upstream denial.
 ## Audit and evaluation
 
 An execution must cross the required recording boundary before it begins.
-Failure to write the required record prevents the effect. The record binds the
+Failure to write the required record prevents the effect. It does not stop the
+service: a slow write is waited for, and work resumes once records can be
+written again. No record is linked to one whose write is still undecided, and
+what a failed write left behind is never a valid record. The record binds the
 account and session, exact command and intent, local review decision, approval
 provenance when applicable, and observed outcome. A failed outcome write does
 not turn an operation that may have run into a safe retry.
@@ -154,7 +157,7 @@ permissions bound what can be read.
 Files and secret placement use authorized file references. Command output is
 returned inline as text, never as a file reference. Everything captured is
 returned; capture has a configurable bound and reports when it stopped early.
-The audit record has its own smaller bound. File contents have no inline text or
+The audit record has its own configurable bound. File contents have no inline text or
 base64 fallback. The native HTTP adapter uses upload/download authorization methods,
 `FileValue` metadata, and separate one-use byte credentials. Stdio can instead
 resolve local file URIs within a launch-configured shared directory.

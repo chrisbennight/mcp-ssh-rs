@@ -996,9 +996,8 @@ impl<C: Clock> Approvals<C> {
     /// until this says otherwise: between applying an answer and the record
     /// accepting it there is a window, and a retry landing inside it must not
     /// run a command whose approval the record has no entry for. When the
-    /// record refuses the entry, this is never called and the agreement
-    /// expires unredeemable at its own window. A refusal needs no such gate,
-    /// because a refusal grants nothing.
+    /// record refuses the entry, [`Self::withdraw_unrecorded`] is called
+    /// instead. A refusal needs no such gate, because a refusal grants nothing.
     ///
     /// Says whether there was an unrecorded agreement to mark; `false` means
     /// it lapsed or was never there, and there is nothing to unlock.
@@ -1013,6 +1012,23 @@ impl<C: Clock> Approvals<C> {
                 _ => false,
             },
             None => false,
+        }
+    }
+
+    /// Takes back an agreement the record refused, so the request can be
+    /// answered again. Says whether the request is waiting again.
+    ///
+    /// Anything other than that same agreement, still unrecorded, is left
+    /// alone: the request has moved on since.
+    pub(crate) fn withdraw_unrecorded(&self, answer: &Answer) -> bool {
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        match requests.get_mut(answer.asked.id.as_str()) {
+            Some(held) if matches!(&held.state, State::Approved { by, recorded: false } if *by == answer.approver) =>
+            {
+                held.state = State::Waiting;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1122,9 +1138,11 @@ impl Held {
         match self.state {
             State::Waiting => now >= self.asked.decide_by,
             State::Approved { recorded: true, .. } => false,
+            // It goes back to waiting if its record fails, so it is kept for as
+            // long as it could then be answered.
             State::Approved {
                 recorded: false, ..
-            } => now >= self.redeem_by,
+            } => now >= self.redeem_by.max(self.asked.decide_by),
             State::Refused { .. } => false,
             State::Redeemed => true,
         }
@@ -1336,6 +1354,25 @@ mod tests {
             Standing::Waiting(asked) => asked.into_asked(),
             other => panic!("expected a request, got {other:?}"),
         }
+    }
+
+    /// A record can take longer to fail than an agreement would have lasted.
+    /// The request is still there to be answered again.
+    #[test]
+    fn an_agreement_whose_record_fails_late_goes_back_to_waiting() {
+        let clock = std::sync::Arc::new(TestClock::at(1_000));
+        let approvals = Approvals::new(std::sync::Arc::clone(&clock), WINDOWS, 4);
+        let session = session("agent-a");
+        let command = command(&["docker", "restart", "traefik"]);
+        let Standing::Waiting(asked) = approvals.ask(&held(&session, &command)).unwrap() else {
+            panic!("expected a request");
+        };
+        let id = asked.into_asked().id;
+        let answer = approvals.decide(&id, human(), true, |_| true).unwrap();
+        clock.advance(WINDOWS.redeem_within);
+        approvals.sweep(|_| true);
+        assert!(approvals.withdraw_unrecorded(&answer));
+        approvals.decide(&id, human(), true, |_| true).unwrap();
     }
 
     /// Asking and collecting an answer are the same act, so an answer arriving
@@ -1749,7 +1786,7 @@ mod tests {
     ///
     /// Nothing can be redeemed against such an entry and nobody can be told a
     /// person gave it, so it is no agreement and must not outlive the window
-    /// it was collectable in. Kept, it would answer every later ask with the
+    /// the request could be answered in. Kept, it would answer every later ask with the
     /// same request nothing can act on, for the rest of the session.
     #[test]
     fn an_answer_the_record_never_took_does_not_strand_its_command() {
@@ -1764,7 +1801,7 @@ mod tests {
             .decide(&asked.id, human(), true, |_| true)
             .unwrap();
 
-        approvals.clock.advance(WINDOWS.redeem_within + 1);
+        approvals.clock.advance(WINDOWS.decide_within + 1);
         match approvals.ask(&held(&session, &subject)).unwrap() {
             Standing::Waiting(ask) => assert_ne!(
                 ask.asked().id,

@@ -739,20 +739,6 @@ impl<C: Clock> SessionStore<C> {
         }
     }
 
-    /// Record an operator's removal while the session cannot be swept or
-    /// removed by another caller. A failed record leaves the session intact.
-    pub fn remove_recorded<E: From<SessionError>>(
-        &self,
-        id: &SessionId,
-        record: impl FnOnce(&Session) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let session = sessions.get(id.as_str()).ok_or(SessionError::Unknown)?;
-        record(session)?;
-        sessions.remove(id.as_str());
-        Ok(())
-    }
-
     /// Number of sessions the store is holding.
     ///
     /// Deliberately does not sweep. If reading the count were what collected

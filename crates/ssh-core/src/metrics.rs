@@ -66,7 +66,7 @@ impl Default for Metrics {
         );
         registry.register(
             "ssh_audit_failures",
-            "Required audit sink failures",
+            "Records refused because the audit sink failed or stalled",
             audit_failures.clone(),
         );
         registry.register(

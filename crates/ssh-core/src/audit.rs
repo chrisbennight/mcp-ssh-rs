@@ -483,6 +483,11 @@ impl Authorization {
         &self.digest
     }
 
+    /// Whether the completion of what this authorized is in the record.
+    pub(crate) fn is_completed(&self) -> bool {
+        self.proof.completed.load(Ordering::Relaxed)
+    }
+
     #[must_use]
     pub const fn session(&self) -> &SessionId {
         &self.who.session
@@ -652,6 +657,21 @@ impl Receipt {
 /// boundary belongs to the supplied recorder; collector acknowledgement and
 /// external durability are not properties of this trait.
 pub trait Records: Send + Sync {
+    /// Whether a new record may be started.
+    ///
+    /// Asked before waiting for the ledger, so a caller arriving behind a write
+    /// that has stopped moving is told so instead of joining the wait.
+    ///
+    /// # Errors
+    ///
+    /// When an earlier entry has been waiting too long to be written.
+    fn ready(&self) -> Result<(), NotRecorded> {
+        Ok(())
+    }
+
+    /// Returns only once the entry is known to be written or not written, so
+    /// the next entry is never linked to an undecided one.
+    ///
     /// # Errors
     ///
     /// When the entry could not cross the required recording boundary.
@@ -660,12 +680,9 @@ pub trait Records: Send + Sync {
 
 /// An entry could not cross the required recording boundary.
 ///
-/// Carries no detail from the sink on purpose: what a caller does about it is
-/// the same whatever it was, and an entry's content has already been through
-/// the record's own rules about what may be repeated.
-#[derive(Debug, thiserror::Error)]
-#[error("the entry could not cross the recording boundary")]
-pub struct NotRecorded;
+/// Says why, for the caller whose work it stops. Never the entry's content.
+#[derive(Debug)]
+pub struct NotRecorded(pub String);
 
 pub struct Ledger<C: Clock> {
     metrics: Arc<crate::metrics::Metrics>,
@@ -750,6 +767,13 @@ impl<C: Clock> Ledger<C> {
         }
     }
 
+    /// Sets the most output text stored from each stream.
+    #[must_use]
+    pub fn storing_output(mut self, bytes: usize) -> Self {
+        self.limits.output_bytes = bytes;
+        self
+    }
+
     /// Records that a command is about to run, and what was decided about it.
     ///
     /// Returns the receipt the execution path needs. Recording the decision
@@ -774,7 +798,7 @@ impl<C: Clock> Ledger<C> {
         let recorded_agent_intent = agent_intent.as_str().to_owned();
         let purpose = session.purpose.as_str().to_owned();
         let access_class = session.access_class;
-        let mut state = self.recording_state();
+        let mut state = self.recording_state()?;
         let attribution = Attribution::of(session);
         let written = self.append_to(
             self.metrics.audit_prepare(),
@@ -955,7 +979,7 @@ impl<C: Clock> Ledger<C> {
         digest: &str,
         session: &SessionId,
     ) -> Result<(), AuditError> {
-        let state = self.recording_state();
+        let state = self.recording_state()?;
         let pinned = state
             .active_proof(decided)
             .map(|proof| Held::Intact(Arc::clone(&proof.entry)));
@@ -1064,8 +1088,14 @@ impl<C: Clock> Ledger<C> {
                 run: outcome.run().as_str().to_owned(),
             });
         }
-        let mut state = self.recording_state();
         let authorized = outcome.authorization();
+        // Already written, so a stalled output is no reason to say otherwise.
+        if authorized.proof.completed.load(Ordering::Relaxed) {
+            return Err(AuditError::AlreadyCompleted {
+                run: outcome.run().as_str().to_owned(),
+            });
+        }
+        let mut state = self.recording_state()?;
         this_records_decision(&state, authorized)?;
         if authorized.proof.completed.load(Ordering::Relaxed) {
             return Err(AuditError::AlreadyCompleted {
@@ -1081,8 +1111,8 @@ impl<C: Clock> Ledger<C> {
                 decided: authorized.sequence(),
                 state: format!("{:?}", outcome.state()),
                 outcome: outcome.state(),
-                stdout: record_output(outcome.stdout()),
-                stderr: record_output(outcome.stderr()),
+                stdout: record_output(outcome.stdout(), self.limits.output_bytes),
+                stderr: record_output(outcome.stderr(), self.limits.output_bytes),
                 // An upload's source is kept here even though callers are not
                 // offered it: this is the only record of which input was placed.
                 file: outcome.moved_file().cloned(),
@@ -1107,7 +1137,7 @@ impl<C: Clock> Ledger<C> {
     pub fn record_evaluation(&self, artifact: EvaluationArtifact) -> Result<Entry, AuditError> {
         let id = artifact.evaluation_id().to_owned();
         let decision_digest = artifact.decision_digest().to_owned();
-        let mut state = self.recording_state();
+        let mut state = self.recording_state()?;
         let preparation = self.metrics.audit_prepare();
         state.reclaim(self.clock.now(), self.limits)?;
         let evaluations = &state.evaluations;
@@ -1214,7 +1244,7 @@ impl<C: Clock> Ledger<C> {
         run: &RunId,
         authorization: &Authorization,
     ) -> Result<Entry, AuditError> {
-        let mut state = self.recording_state();
+        let mut state = self.recording_state()?;
         this_records_decision(&state, authorization)?;
         self.append_to(
             self.metrics.audit_prepare(),
@@ -1250,13 +1280,27 @@ impl<C: Clock> Ledger<C> {
             .map(|written| (*written.entry).clone())
     }
 
-    fn recording_state(&self) -> std::sync::MutexGuard<'_, State> {
+    fn recording_state(&self) -> Result<std::sync::MutexGuard<'_, State>, AuditError> {
+        self.ready()?;
         let _wait = self.metrics.audit_lock_wait();
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        Ok(self.state.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Whether a record may be started. Asked by callers before taking a lock
+    /// of their own that a stalled recording may be holding.
+    pub(crate) fn ready(&self) -> Result<(), AuditError> {
+        self.records_to.as_ref().map_or(Ok(()), |records_to| {
+            records_to.ready().map_err(|why| self.not_recorded(why))
+        })
+    }
+
+    fn not_recorded(&self, NotRecorded(reason): NotRecorded) -> AuditError {
+        self.metrics.audit_failed();
+        AuditError::NotRecorded { reason }
     }
 
     fn append_written(&self, who: Attribution, event: Event) -> Result<Written, AuditError> {
-        let mut state = self.recording_state();
+        let mut state = self.recording_state()?;
         self.append_to(self.metrics.audit_prepare(), &mut state, who, event)
     }
 
@@ -1304,10 +1348,9 @@ impl<C: Clock> Ledger<C> {
         // entry for it.
         if let Some(records_to) = &self.records_to {
             let _timer = self.metrics.audit_ack();
-            records_to.wrote(&entry).map_err(|_| {
-                self.metrics.audit_failed();
-                AuditError::NotRecorded
-            })?;
+            records_to
+                .wrote(&entry)
+                .map_err(|why| self.not_recorded(why))?;
         }
         state.commit(entry, prepared, pin)
     }
@@ -1700,11 +1743,11 @@ pub struct Verified {
     pub retired: u64,
 }
 
-/// Most output text stored from each stream.
+/// Most output text stored from each stream unless a deployment says otherwise.
 ///
 /// Separate from the execution path's bound, which a deployment can raise to
 /// return more to callers without making every audit entry as large.
-const RECORDED_OUTPUT_BYTES: usize = 1 << 20;
+pub const RECORDED_OUTPUT_BYTES: usize = 1 << 20;
 
 /// Whether the entry this authorization names belongs to this record.
 ///
@@ -1761,8 +1804,8 @@ fn this_records_decision(state: &State, authorized: &Authorization) -> Result<()
 }
 
 /// What the record keeps of one stream.
-fn record_output(stream: &Stream) -> Recorded {
-    let end = stream.text.floor_char_boundary(RECORDED_OUTPUT_BYTES);
+fn record_output(stream: &Stream, max: usize) -> Recorded {
+    let end = stream.text.floor_char_boundary(max);
     let text = stream.text.get(..end).unwrap_or_default().to_owned();
     Recorded::Kept {
         truncated: stream.truncated || text.len() < stream.text.len(),
@@ -1794,8 +1837,8 @@ fn digest_of(entry: &Entry) -> Result<Digest, AuditError> {
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AuditError {
-    #[error("the record could not cross the recording boundary")]
-    NotRecorded,
+    #[error("the audit record could not be written: {reason}")]
+    NotRecorded { reason: String },
     #[error("the record could not be serialized: {detail}")]
     Unserializable { detail: String },
     #[error("the record is full")]
@@ -2930,10 +2973,10 @@ mod tests {
             text,
             truncated,
             bytes,
-        } = record_output(&kept(&"x".repeat(RECORDED_OUTPUT_BYTES + 1)));
-        assert_eq!(text.len(), RECORDED_OUTPUT_BYTES);
+        } = record_output(&kept("12345"), 4);
+        assert_eq!(text, "1234");
         assert!(truncated);
-        assert_eq!(bytes, RECORDED_OUTPUT_BYTES as u64 + 1);
+        assert_eq!(bytes, 5);
     }
 
     #[test]

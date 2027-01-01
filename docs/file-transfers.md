@@ -276,9 +276,9 @@ Delivered results from all sessions share `MCP_SSH_DELIVERED_RESULTS_MAX_BYTES`
 reading one says so. A result larger than the whole budget is delivered once.
 Results nobody has read are never dropped to make room and do not count toward
 that budget, so size both settings with concurrent commands in mind. The audit
-record stores at most 1 MiB of text per stream and marks a shorter copy as
-truncated. Output is returned and recorded as produced; it is not checked for
-secrets.
+record stores at most `MCP_SSH_AUDIT_OUTPUT_MAX_BYTES` of text per stream, 1 MiB
+by default, and marks a shorter copy as truncated. Output is returned and
+recorded as produced; it is not checked for secrets.
 
 A gateway in front of this service must accept responses of this size. Results
 carry output as both text and structured content, and JSON escaping adds to it.
