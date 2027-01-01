@@ -130,7 +130,10 @@ before using that mode.
 
 Historical audit readers are optional and read-only. Source failures and
 missing evidence remain explicit; in-process state is not presented as durable
-history. All agent- and evaluator-written text is untrusted when rendered.
+history. A saved record that cannot be read is marked where it belongs and does
+not hide the others. Agent-, evaluator-, and target-written text is untrusted
+when rendered: it displays as written, except that control, invisible, and
+direction-changing characters are shown as codes.
 
 ## Data boundaries
 
