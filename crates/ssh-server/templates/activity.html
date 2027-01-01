@@ -120,7 +120,8 @@
 {% if row.kind != "execute" %}</details>{% endif %}
 {% endif %}
 {% for output in row.outputs %}
-{% if !output.preview.is_empty() %}<h3>{{ output.label }}</h3><pre class="output">{{ output.preview }}</pre>{% endif %}
+{% if !output.preview.is_empty() %}<h3>{{ output.label }}</h3><pre class="output">
+{{ output.preview }}</pre>{% endif %}
 <p class="muted">{{ output.label }} · {{ output.note }}</p>
 {% if !output.url.is_empty() %}<a href="{{ output.url }}">Inspect retained {{ output.label }}</a>{% endif %}
 {% endfor %}

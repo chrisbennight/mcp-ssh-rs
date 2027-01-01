@@ -4054,11 +4054,22 @@ mod tests {
                 "surprise".to_owned(),
                 format!("{}record-end", "x".repeat(4096)).into(),
             );
+        let mut assessment = decided(5, "", "e");
+        *assessment.pointer_mut("/event").unwrap() = serde_json::json!({
+            "event": "evaluated",
+            "artifact": {
+                "evaluation_id": "eval-1", "decision_digest": "b".repeat(64),
+                "evaluator": "reviewer", "model": "model", "prompt_version": "v1",
+                "verdict": "supports_intent", "confidence": 91,
+                "rationale": "readable assessment", "side_effects": []
+            }
+        });
         let values = [
             (40, decided(4, "newest", "d").to_string()),
             (30, changed.to_string()),
             (20, r#"{"event":{"broken <b>"#.to_owned()),
             (10, decided(1, "oldest", "a").to_string()),
+            (5, assessment.to_string()),
         ]
         .map(|(offset, line)| ((1_800_000_000_000_000_000_u64 + offset).to_string(), line));
         let app = Router::new().route(
@@ -4108,7 +4119,11 @@ mod tests {
             assert!(at("record-end") < at("broken &#60;b&#62;"), "{path}");
             at("Unreadable record");
             at("Identity could not be confirmed");
-            if path != "/evaluations" {
+            // HTML drops one line break after the tag, so the page supplies it.
+            at("<pre class=\"output\">\n{");
+            if path == "/evaluations" {
+                assert!(at("broken &#60;b&#62;") < at("readable assessment"));
+            } else {
                 assert!(at("newest") < at("surprise"), "{path}");
                 assert!(at("broken &#60;b&#62;") < at("oldest"), "{path}");
             }
