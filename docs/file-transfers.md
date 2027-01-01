@@ -16,9 +16,10 @@ File tools follow symbolic links, in any part of the path, as ordinary commands
 do. An upload with `overwrite=true` writes to the file a link points to and
 leaves the link in place. If that file is missing, it is created, as shell
 redirection would. With `overwrite=false`, a link counts as an existing file
-even if it points to nothing. When links lead an upload to a different path, the
-result's `stdout` names the file written. A loop of links fails. Review and the
-audit record's request show the path as requested, not where links lead.
+even if it points to nothing. When the target's path for an uploaded file
+differs from the one requested, the result's `stdout` names the file written. A
+loop of links fails. Review and the audit record's request show the path as
+requested, not where links lead.
 
 Optional human review applies by account, exactly as for commands. An upload
 approval binds the destination, byte count, SHA-256 content digest, replacement
@@ -152,8 +153,8 @@ remote modification is not a filesystem snapshot.
 ## Staged replacement
 
 For `ssh_upload`, supply `staging_path` and `overwrite: true` to request staged
-replacement. The temporary path must differ from the destination and share its
-directory. Both paths and the content identity are included in review. The
+replacement. The temporary path must differ from the destination and be on the
+same filesystem. Both paths and the content identity are included in review. The
 service checks for version 1 of
 [OpenSSH POSIX rename](https://github.com/openssh/openssh-portable/blob/HEAD/PROTOCOL)
 before creating the temporary file; an existing temporary path is refused.
