@@ -123,27 +123,40 @@ fn exhausted_admission_preserves_existing_completion_and_cancelled_receipts_rele
 
 #[test]
 fn failed_completion_write_does_not_consume_its_replay_guard() {
-    struct Sink(AtomicBool);
+    struct Sink(AtomicBool, AtomicBool);
     impl Records for Sink {
+        fn ready(&self) -> Result<(), NotRecorded> {
+            if self.1.load(Ordering::Relaxed) {
+                Err(NotRecorded("stalled".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
         fn wrote(&self, _: &Entry) -> Result<(), NotRecorded> {
             if self.0.load(Ordering::Relaxed) {
-                Err(NotRecorded)
+                Err(NotRecorded("disk full".to_owned()))
             } else {
                 Ok(())
             }
         }
     }
-    let sink = Arc::new(Sink(AtomicBool::new(false)));
+    let sink = Arc::new(Sink(AtomicBool::new(false), AtomicBool::new(false)));
     let ledger = Ledger::recording_to(TestClock::at(1000), sink.clone());
     let receipt = recorded_run(&ledger, &session(), &["true"]);
     let outcome = outcome_for(&receipt, "complete");
     sink.0.store(true, Ordering::Relaxed);
     assert!(matches!(
         ledger.record_outcome(outcome_for(&receipt, "complete")),
-        Err(AuditError::NotRecorded)
+        Err(AuditError::NotRecorded { .. })
     ));
     sink.0.store(false, Ordering::Relaxed);
     ledger.record_outcome(outcome).unwrap();
+    // A stalled output does not make a recorded completion look unrecorded.
+    sink.1.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        ledger.record_outcome(outcome_for(&receipt, "complete")),
+        Err(AuditError::AlreadyCompleted { .. })
+    ));
 }
 
 #[test]
@@ -324,7 +337,7 @@ fn failed_approval_recording_preserves_the_same_human_answer_for_retry() {
     impl Records for Sink {
         fn wrote(&self, _: &Entry) -> Result<(), NotRecorded> {
             if self.0.load(Ordering::Relaxed) {
-                Err(NotRecorded)
+                Err(NotRecorded("disk full".to_owned()))
             } else {
                 Ok(())
             }
@@ -420,7 +433,7 @@ fn failed_approval_recording_preserves_the_same_human_answer_for_retry() {
             assert!(matches!(
                 collect(&ledger, &approvals, &retry, &id, explicit),
                 Err(MediationError::Audit(
-                    AuditError::Full | AuditError::NotRecorded
+                    AuditError::Full | AuditError::NotRecorded { .. }
                 ))
             ));
             assert!(
@@ -548,7 +561,7 @@ fn recording_metrics_distinguish_wait_preparation_and_delivery() {
         Err(AuditError::AlreadyCompleted { .. })
     ));
     let metrics = ledger.metrics().encode().unwrap();
-    assert!(metrics.contains("ssh_audit_lock_wait_seconds_count 3"));
+    assert!(metrics.contains("ssh_audit_lock_wait_seconds_count 2"));
     assert!(metrics.contains("ssh_audit_prepare_seconds_count 2"));
     assert!(metrics.contains("ssh_audit_ack_seconds_count 2"));
 }
@@ -560,7 +573,8 @@ fn audit_contention_benchmark() {
     struct Sink;
     impl Records for Sink {
         fn wrote(&self, entry: &Entry) -> Result<(), NotRecorded> {
-            serde_json::to_writer(std::io::sink(), entry).map_err(|_| NotRecorded)
+            serde_json::to_writer(std::io::sink(), entry)
+                .map_err(|why| NotRecorded(why.to_string()))
         }
     }
     let mut ledger = Ledger::recording_to(TestClock::at(1000), Arc::new(Sink));

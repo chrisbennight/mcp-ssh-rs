@@ -257,8 +257,9 @@ more than that. Bytes that are not valid UTF-8 are replaced, so inline text is
 not an exact copy of binary output.
 
 Captured output is held in memory until the result is collected, so size this
-setting with concurrent commands in mind. The audit record stores at most 1 MiB
-of text per stream and marks a shorter copy as truncated. Output is returned and
+setting with concurrent commands in mind. The audit record stores at most
+`MCP_SSH_AUDIT_OUTPUT_MAX_BYTES` of text per stream, 1 MiB by default, and marks
+a shorter copy as truncated. Output is returned and
 recorded as produced; it is not checked for secrets.
 
 A gateway in front of this service must accept responses of this size. Results

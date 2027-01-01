@@ -110,6 +110,8 @@ pub struct Bounds {
     pub approval: Windows,
     /// Most commands one session may have waiting on a human at once.
     pub waiting_per_session: usize,
+    /// Most output text the audit record stores from each stream.
+    pub audit_output_bytes: usize,
 }
 
 impl Bounds {
@@ -294,10 +296,11 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         // Built before the run store, which is told about it: a command that
         // finishes must get its entry then, rather than when something later
         // happens to look. An idle service is exactly when nothing looks.
-        let ledger = Arc::new(match records_to {
+        let ledger = match records_to {
             Some(records_to) => Ledger::recording_to(Arc::clone(&clock), records_to),
             None => Ledger::new(Arc::clone(&clock)),
-        });
+        };
+        let ledger = Arc::new(ledger.storing_output(bounds.audit_output_bytes));
         let metrics = ledger.metrics();
         Self {
             standing_cap: bounds.standing_cap(),
@@ -364,7 +367,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         // credential rather than by anything passed alongside.
         let connection = self.connector.connect(&target).await?;
 
-        let session = self
+        let opened = self
             .blocking(move |state| -> Result<_, MediationError> {
                 // The session and its connection become visible together, so a
                 // reconciliation cannot catch the session existing without its
@@ -380,10 +383,22 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                         Arc::new(tokio::sync::Mutex::new(Arc::new(connection))),
                     );
                 drop(_publishing);
-                state.ledger.record_session_opened(&session)?;
+                if let Err(why) = state.ledger.record_session_opened(&session) {
+                    // Its caller never learns of it, so left behind it would
+                    // hold one of their slots for its whole lifetime.
+                    let _ = state.sessions.close(&session.id, &session.principal);
+                    return Err(why.into());
+                }
                 Ok(session)
             })
-            .await??;
+            .await?;
+        let session = match opened {
+            Ok(session) => session,
+            Err(why) => {
+                self.release_orphaned().await;
+                return Err(why);
+            }
+        };
 
         // After the store has changed, not before: opening can itself evict a
         // lapsed session to make room, and reconciling first would leave what
@@ -1611,18 +1626,16 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         self.runs.stop();
     }
 
-    /// Commands still running on their targets.
-    ///
-    /// What a caller waiting for work to finish needs, as against
-    /// `outstanding_runs`, which counts records too: a finished run is kept
-    /// until whoever asked collects it, and waiting for that is waiting for a
-    /// client, not for a command.
-    ///
-    /// Named rather than counted, because whatever gives up waiting has to be
-    /// able to say which commands it gave up on.
+    /// Commands whose completion is not in the record yet, still running or
+    /// finished, with the audit entries that authorized them.
     #[must_use]
-    pub fn runs_in_flight(&self) -> Vec<RunId> {
-        self.runs.unfinished()
+    pub fn runs_unrecorded(&self) -> Vec<(RunId, Authorization)> {
+        self.runs
+            .outstanding()
+            .into_iter()
+            .filter_map(|run| Some((run.clone(), self.runs.authorization(&run)?)))
+            .filter(|(_, authorized)| !authorized.is_completed())
+            .collect()
     }
 
     /// Commands still being read, with the audit entries that authorized them.
@@ -1690,7 +1703,7 @@ pub enum MediationError {
     Command(#[from] CommandError),
     #[error(transparent)]
     Policy(#[from] PolicyError),
-    #[error(transparent)]
+    #[error("{0}; nothing was started")]
     Audit(#[from] AuditError),
     #[error(transparent)]
     Run(#[from] RunError),
@@ -1951,6 +1964,7 @@ mod tests {
                     redeem_within: 60_000,
                 },
                 waiting_per_session: 4,
+                audit_output_bytes: crate::audit::RECORDED_OUTPUT_BYTES,
             },
             records_to,
         )
@@ -2037,7 +2051,7 @@ mod tests {
                         .lock()
                         .unwrap()
                         .recv_timeout(Duration::from_secs(3))
-                        .map_err(|_| crate::audit::NotRecorded)?;
+                        .map_err(|_| crate::audit::NotRecorded("not released".to_owned()))?;
                 }
                 Ok(())
             }
@@ -2199,7 +2213,7 @@ mod tests {
                         .lock()
                         .unwrap()
                         .recv_timeout(Duration::from_secs(3))
-                        .map_err(|_| crate::audit::NotRecorded)?;
+                        .map_err(|_| crate::audit::NotRecorded("not released".to_owned()))?;
                 }
                 Ok(())
             }
@@ -2417,7 +2431,7 @@ mod tests {
                     crate::audit::Event::CancellationRequested { .. }
                 ) && self.0.load(Ordering::SeqCst)
                 {
-                    return Err(crate::audit::NotRecorded);
+                    return Err(crate::audit::NotRecorded("disk full".to_owned()));
                 }
                 Ok(())
             }
@@ -2456,7 +2470,7 @@ mod tests {
         boundary.0.store(true, Ordering::SeqCst);
         assert!(matches!(
             bastion.cancel(&alice(), &session.id, id),
-            Err(MediationError::Audit(AuditError::NotRecorded))
+            Err(MediationError::Audit(AuditError::NotRecorded { .. }))
         ));
         assert_eq!(
             bastion
@@ -2778,7 +2792,7 @@ mod tests {
             "unexpected error: {refused:?}"
         );
         assert!(
-            bastion.runs_in_flight().is_empty(),
+            bastion.runs_unrecorded().is_empty(),
             "a stopping service started a command anyway"
         );
     }
@@ -4010,7 +4024,7 @@ mod tests {
             if self.0.load(std::sync::atomic::Ordering::SeqCst)
                 && matches!(entry.event, Event::SessionApprovalGranted { .. })
             {
-                Err(crate::audit::NotRecorded)
+                Err(crate::audit::NotRecorded("disk full".to_owned()))
             } else {
                 Ok(())
             }
@@ -4188,7 +4202,7 @@ mod tests {
     impl Records for FlakyBoundary {
         fn wrote(&self, _entry: &crate::audit::Entry) -> Result<(), crate::audit::NotRecorded> {
             if self.0.load(std::sync::atomic::Ordering::SeqCst) {
-                Err(crate::audit::NotRecorded)
+                Err(crate::audit::NotRecorded("disk full".to_owned()))
             } else {
                 Ok(())
             }
@@ -4245,6 +4259,66 @@ mod tests {
         assert!(
             matches!(&terminations[0].event, Event::SessionTerminated { operator: who } if who == &operator)
         );
+    }
+
+    /// While records are refused, callers are told why and nothing they asked
+    /// for is left behind. A command that finished meanwhile stays owed to the
+    /// record, so a stop can wait for it, and is recorded afterwards.
+    #[tokio::test]
+    async fn work_resumes_after_an_audit_outage_with_nothing_lost_or_left_behind() {
+        let boundary = FlakyBoundary::healthy();
+        let bastion = bastion_recording(
+            Arc::new(SystemClock::new().unwrap()),
+            Limits {
+                wait: Duration::from_millis(10),
+                ..Limits::default()
+            },
+            Some(Arc::clone(&boundary) as Arc<dyn Records>),
+        )
+        .await;
+        let session = session_for(&bastion, AccessClass::ReadOnly).await;
+        let Executed::Ran { outcome, .. } = bastion
+            .exec(&alice(), &session.id, argv(&["sleep", "0.3"]))
+            .await
+            .unwrap()
+        else {
+            panic!("run starts");
+        };
+        boundary.fail_now();
+        let refused = bastion
+            .exec(&alice(), &session.id, argv(&["true"]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "the audit record could not be written: disk full; nothing was started"
+        );
+        bastion
+            .open_session(
+                alice(),
+                HostId::parse("dns1").unwrap(),
+                RoleId::parse("readonly").unwrap(),
+                Purpose::parse("retry during the outage").unwrap(),
+                AccessClass::ReadOnly,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bastion.session_usage(&alice()), (1, 8));
+        assert_eq!(bastion.held_connections(), 1);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !bastion.runs.unfinished().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        bastion.reclaim().await;
+        assert!(matches!(bastion.runs_unrecorded().as_slice(), [(run, _)] if run == outcome.run()));
+
+        boundary.recover();
+        bastion.reclaim().await;
+        assert!(bastion.runs_unrecorded().is_empty());
+        assert!(bastion.verify_audit().is_ok());
     }
 
     /// A human's agreement is worth nothing until the record has accepted the

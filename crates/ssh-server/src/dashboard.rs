@@ -2941,7 +2941,9 @@ mod tests {
     #[test]
     fn a_refused_record_is_not_reported_as_a_stale_request() {
         let id = ssh_core::approval::RequestId::parse("0123456789abcdef0123456789abcdef").unwrap();
-        let refused_record = MediationError::Audit(ssh_core::audit::AuditError::NotRecorded);
+        let refused_record = MediationError::Audit(ssh_core::audit::AuditError::NotRecorded {
+            reason: "disk full".to_owned(),
+        });
         let never_acted_on = MediationError::Approval(ssh_core::approval::ApprovalError::Unknown);
         assert_eq!(
             decision_failure(&id, &refused_record).status(),

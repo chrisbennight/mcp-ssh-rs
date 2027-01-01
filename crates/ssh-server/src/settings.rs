@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use ssh_core::PrincipalId;
 use ssh_core::approval::Windows;
+use ssh_core::audit::RECORDED_OUTPUT_BYTES;
 use ssh_core::mediate::Bounds;
 use ssh_core::run::Limits;
 use ssh_core::session::Lifetime;
@@ -53,6 +54,7 @@ pub struct Settings {
     pub checksum_bytes: u64,
     /// Bytes captured from each command output stream.
     pub output_bytes: usize,
+    pub audit_output_bytes: usize,
     pub operator_header: axum::http::HeaderName,
     pub(crate) s3: Option<Arc<crate::transfer::s3::Storage>>,
     pub file_origin: Option<Url>,
@@ -122,6 +124,7 @@ impl std::fmt::Debug for Settings {
             .field("download_window", &self.download_window)
             .field("checksum_bytes", &self.checksum_bytes)
             .field("output_bytes", &self.output_bytes)
+            .field("audit_output_bytes", &self.audit_output_bytes)
             .field("registry", &self.registry)
             .field("bearers", &self.bearers)
             .field("proxy_bearers", &self.proxy_bearers)
@@ -147,6 +150,7 @@ impl Settings {
     pub const DEFAULT_SESSIONS_PER_PRINCIPAL: usize = 32;
     pub const CHECKSUM_BYTES_VAR: &'static str = "MCP_SSH_CHECKSUM_MAX_BYTES";
     pub const OUTPUT_BYTES_VAR: &'static str = "MCP_SSH_OUTPUT_MAX_BYTES";
+    pub const AUDIT_OUTPUT_BYTES_VAR: &'static str = "MCP_SSH_AUDIT_OUTPUT_MAX_BYTES";
     pub const SFTP_READ_AHEAD_VAR: &'static str = "MCP_SSH_SFTP_READ_AHEAD";
     pub const AUTH_MODE_VAR: &'static str = "MCP_SSH_AUTH_MODE";
     pub const STANDALONE_BEARER_VAR: &'static str = "MCP_SSH_BEARER";
@@ -537,9 +541,18 @@ impl Settings {
         .map_err(|_| SettingsError::Unusable {
             var: Self::OUTPUT_BYTES_VAR,
         })?;
+        let audit_output_bytes = usize::try_from(positive(
+            &lookup,
+            Self::AUDIT_OUTPUT_BYTES_VAR,
+            RECORDED_OUTPUT_BYTES as u64,
+        )?)
+        .map_err(|_| SettingsError::Unusable {
+            var: Self::AUDIT_OUTPUT_BYTES_VAR,
+        })?;
         Ok(Self {
             checksum_bytes,
             output_bytes,
+            audit_output_bytes,
             metrics_bearers,
             download_window,
             sessions_per_principal: usize::try_from(positive(
@@ -580,6 +593,7 @@ impl Settings {
         bounds.run.download_window = self.download_window;
         bounds.run.checksum_bytes = self.checksum_bytes;
         bounds.run.output_bytes = self.output_bytes;
+        bounds.audit_output_bytes = self.audit_output_bytes;
         bounds
     }
 }
@@ -735,6 +749,7 @@ pub fn bounds() -> Bounds {
         // A human-facing queue is the scarce resource. Keep one session from
         // burying the request that matters while allowing a few related steps.
         waiting_per_session: 4,
+        audit_output_bytes: RECORDED_OUTPUT_BYTES,
     }
 }
 
@@ -879,25 +894,27 @@ mod tests {
     }
 
     #[test]
-    fn output_limit_defaults_and_reaches_the_run_budget() {
-        for (configured, expected) in [(None, 16 << 20), (Some("4096"), 4096)] {
+    fn output_limits_default_and_reach_the_effective_bounds() {
+        let configured = |var: &'static str, value: &str| {
             let mut vars = standalone();
-            if let Some(value) = configured {
-                vars.insert(Settings::OUTPUT_BYTES_VAR, value.to_owned());
+            vars.insert(var, value.to_owned());
+            Settings::from_lookup(read(&vars)).map(|settings| {
+                let bounds = settings.bounds();
+                (bounds.run.output_bytes, bounds.audit_output_bytes)
+            })
+        };
+        assert_eq!(
+            configured(Settings::OUTPUT_BYTES_VAR, "4096").unwrap(),
+            (4096, 1 << 20)
+        );
+        assert_eq!(
+            configured(Settings::AUDIT_OUTPUT_BYTES_VAR, "4096").unwrap(),
+            (16 << 20, 4096)
+        );
+        for var in [Settings::OUTPUT_BYTES_VAR, Settings::AUDIT_OUTPUT_BYTES_VAR] {
+            for invalid in ["0", "-1", "16MB", ""] {
+                assert!(configured(var, invalid).is_err());
             }
-            assert_eq!(
-                Settings::from_lookup(read(&vars))
-                    .unwrap()
-                    .bounds()
-                    .run
-                    .output_bytes,
-                expected
-            );
-        }
-        for invalid in ["0", "-1", "16MB", ""] {
-            let mut vars = standalone();
-            vars.insert(Settings::OUTPUT_BYTES_VAR, invalid.to_owned());
-            assert!(Settings::from_lookup(read(&vars)).is_err());
         }
     }
 

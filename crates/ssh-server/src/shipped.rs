@@ -1,40 +1,39 @@
 //! Required audit recording, independent of diagnostic logging.
 //!
-//! A bounded writer acknowledges a complete JSON line only after write and
-//! flush succeed. Failure or backpressure prevents new effects. A file flush
-//! does not promise disk synchronization, remote collection, or retention;
-//! those remain deployment responsibilities.
+//! One writer acknowledges a complete JSON line only after write and flush
+//! succeed. A slow write is waited for and a failed one prevents only the
+//! effect it was for: the next record is attempted as usual. A file flush does
+//! not promise disk synchronization, remote collection, or retention; those
+//! remain deployment responsibilities.
 
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::Duration;
 
 use ssh_core::audit::{Entry, NotRecorded, Records};
 
-/// Most complete entries waiting for the output writer.
-///
-/// Memory stays bounded under a burst, and a full queue fails closed rather
-/// than turning audit pressure into unbounded process growth.
-const OUTPUT_QUEUE: usize = 8;
-/// Long enough for an ordinary write, short enough that output
-/// backpressure cannot consume the service's shutdown window.
-const WRITE_WITHIN: Duration = Duration::from_millis(250);
+/// How long a write may take before operators are warned and new work is told
+/// why it cannot start. The write itself is still waited for.
+const STALLED_AFTER: Duration = Duration::from_secs(10);
+
+/// Ends a line whose record was refused partway through. No record followed by
+/// this parses as JSON, however much of the record was written.
+const INCOMPLETE: &[u8] = b" <incomplete audit record>\n";
 
 struct Line {
-    bytes: Vec<u8>,
-    answered: SyncSender<bool>,
+    record: Vec<u8>,
+    answered: SyncSender<io::Result<()>>,
 }
 
-/// Writes complete audit lines through one bounded process-scoped worker.
+/// Writes complete audit lines through one process-scoped worker.
 ///
-/// The worker exclusively owns its sink. A caller receives success only after
-/// its complete line was written and flushed, and never waits indefinitely for
-/// a pipe or logging consumer that stopped draining.
+/// The worker exclusively owns its sink. A caller is answered only once its
+/// line is written and flushed, or can no longer become a valid record.
 pub struct ToAuditOutput {
     to: SyncSender<Line>,
-    within: Duration,
-    poisoned: AtomicBool,
+    stalled_after: Duration,
+    stalled: AtomicBool,
 }
 
 impl ToAuditOutput {
@@ -42,21 +41,22 @@ impl ToAuditOutput {
     where
         W: Write + Send + 'static,
     {
-        Self::to_within(sink, WRITE_WITHIN)
+        Self::to_within(sink, STALLED_AFTER)
     }
 
-    fn to_within<W>(sink: W, within: Duration) -> io::Result<Self>
+    fn to_within<W>(sink: W, stalled_after: Duration) -> io::Result<Self>
     where
         W: Write + Send + 'static,
     {
-        let (to, from) = sync_channel(OUTPUT_QUEUE);
+        // The ledger offers one entry at a time, so one slot never fills.
+        let (to, from) = sync_channel(1);
         std::thread::Builder::new()
             .name("audit-output".to_owned())
             .spawn(move || write_lines(sink, from))?;
         Ok(Self {
             to,
-            within,
-            poisoned: AtomicBool::new(false),
+            stalled_after,
+            stalled: AtomicBool::new(false),
         })
     }
 }
@@ -65,56 +65,91 @@ fn write_lines<W>(mut sink: W, from: Receiver<Line>)
 where
     W: Write,
 {
+    let mut unfinished = false;
     while let Ok(line) = from.recv() {
-        let written = sink
-            .write_all(&line.bytes)
-            .and_then(|()| sink.flush())
-            .is_ok();
-        // The caller may already have reached its deadline. That only means
-        // this answer has nobody left to receive it.
-        let _ = line.answered.send(written);
+        let _ = line
+            .answered
+            .send(write_line(&mut sink, &line.record, &mut unfinished));
     }
 }
 
+/// Writes one record, first ending any line an earlier failure left unfinished.
+///
+/// The newline goes last and alone, after everything before it was flushed. It
+/// is one byte, so it is either accepted, completing the record, or refused,
+/// leaving a line that is still marked incomplete before anything follows it.
+fn write_line(sink: &mut impl Write, record: &[u8], unfinished: &mut bool) -> io::Result<()> {
+    if *unfinished {
+        sink.write_all(INCOMPLETE)?;
+        sink.flush()?;
+        *unfinished = false;
+    }
+    let accepted = loop {
+        match sink.write(record) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            written => break written?,
+        }
+    };
+    *unfinished = true;
+    sink.write_all(record.get(accepted..).unwrap_or_default())?;
+    sink.flush()?;
+    sink.write_all(b"\n")?;
+    *unfinished = false;
+    sink.flush()
+}
+
 impl Records for ToAuditOutput {
+    fn ready(&self) -> Result<(), NotRecorded> {
+        if self.stalled.load(Ordering::Acquire) {
+            return Err(NotRecorded(format!(
+                "the audit output has not finished an earlier record after {} seconds",
+                self.stalled_after.as_secs()
+            )));
+        }
+        Ok(())
+    }
+
     fn wrote(&self, entry: &Entry) -> Result<(), NotRecorded> {
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(NotRecorded);
-        }
-
-        // Build the newline into the same buffer. The worker owns the output,
-        // so neither another audit entry nor a diagnostic event can split it.
-        let mut bytes = serde_json::to_vec(entry).map_err(|_| NotRecorded)?;
-        bytes.push(b'\n');
-
-        let (answered, answer) = sync_channel(0);
-        if self.to.try_send(Line { bytes, answered }).is_err() {
-            self.poisoned.store(true, Ordering::Release);
-            return Err(NotRecorded);
-        }
-        if matches!(answer.recv_timeout(self.within), Ok(true)) {
-            return Ok(());
-        }
-
-        // A timed-out write may finish later. Refuse the rest of this process's
-        // entries so that late line can only be the terminal link, never a link
-        // followed by a second entry built from the same predecessor.
-        self.poisoned.store(true, Ordering::Release);
-        Err(NotRecorded)
+        let stopped = || NotRecorded("the audit writer has stopped".to_owned());
+        let record = serde_json::to_vec(entry).map_err(|why| NotRecorded(why.to_string()))?;
+        let (answered, answer) = sync_channel(1);
+        self.to
+            .send(Line { record, answered })
+            .map_err(|_| stopped())?;
+        let written = match answer.recv_timeout(self.stalled_after) {
+            Ok(written) => written,
+            Err(RecvTimeoutError::Disconnected) => return Err(stopped()),
+            Err(RecvTimeoutError::Timeout) => {
+                self.stalled.store(true, Ordering::Release);
+                tracing::warn!("the audit output is stalled; new work is refused until it moves");
+                let written = answer.recv();
+                self.stalled.store(false, Ordering::Release);
+                tracing::info!("the audit output is no longer stalled");
+                written.map_err(|_| stopped())?
+            }
+        };
+        written.map_err(|why| {
+            tracing::error!(%why, "an audit record could not be written");
+            NotRecorded(why.to_string())
+        })
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 mod tests {
     use super::*;
     use ssh_core::audit::Ledger;
     use ssh_core::clock::TestClock;
     use ssh_core::session::{Lifetime, Purpose, Session, SessionStore};
     use ssh_core::{AccessClass, HostId, PrincipalId, RoleId};
-    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
 
     /// A sink that fails on demand, so a test can say what happens when the
     /// record cannot leave.
@@ -142,20 +177,6 @@ mod tests {
         }
     }
 
-    struct BlocksOutput(Arc<AtomicUsize>);
-
-    impl Write for BlocksOutput {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.fetch_add(1, Ordering::Release);
-            std::thread::sleep(Duration::from_millis(100));
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// Shared so a test can read what the adapter wrote.
     #[derive(Clone, Default)]
     struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -169,6 +190,61 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Accepts this many more bytes and then reports a full disk.
+    struct Fills {
+        room: Arc<Mutex<usize>>,
+        to: Captured,
+    }
+
+    impl Write for Fills {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let mut room = self.room.lock().unwrap();
+            let taken = bytes.len().min(*room);
+            if taken == 0 {
+                return Err(ErrorKind::StorageFull.into());
+            }
+            *room -= taken;
+            self.to.write(&bytes[..taken])
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Holds each write until the test lets it go.
+    struct Held {
+        entered: SyncSender<()>,
+        release: Receiver<()>,
+        to: Captured,
+    }
+
+    impl Write for Held {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.entered.send(()).is_ok() {
+                let _ = self.release.recv();
+            }
+            self.to.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The valid records in an output, which must form one unbroken chain.
+    fn chained(captured: &Captured) -> Vec<serde_json::Value> {
+        let written = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let records: Vec<serde_json::Value> = written
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        for (at, pair) in records.windows(2).enumerate() {
+            assert_eq!(pair[1]["previous"], pair[0]["digest"], "after {at}");
+        }
+        records
     }
 
     fn a_session() -> Session {
@@ -231,7 +307,7 @@ mod tests {
 
         let refused = ledger.record_session_opened(&a_session()).unwrap_err();
         assert!(
-            matches!(refused, ssh_core::audit::AuditError::NotRecorded),
+            matches!(refused, ssh_core::audit::AuditError::NotRecorded { .. }),
             "unexpected error: {refused:?}"
         );
         assert!(
@@ -255,7 +331,7 @@ mod tests {
 
         let refused = ledger.record_session_opened(&a_session()).unwrap_err();
         assert!(
-            matches!(refused, ssh_core::audit::AuditError::NotRecorded),
+            matches!(refused, ssh_core::audit::AuditError::NotRecorded { .. }),
             "unexpected error: {refused:?}"
         );
         assert!(
@@ -268,48 +344,100 @@ mod tests {
         );
     }
 
-    /// A stopped stdout consumer may refuse an effect, but may not hang the
-    /// service until the container's shutdown deadline expires or let a late
-    /// write fork the process-local chain.
+    /// A slow write is only slow. Its caller waits and is recorded, callers
+    /// behind it are told why they cannot start, and work then carries on.
     #[test]
-    fn output_backpressure_is_bounded_and_fails_closed() {
-        let writes = Arc::new(AtomicUsize::new(0));
-        let ledger = Ledger::recording_to(
-            TestClock::at(1_000),
-            Arc::new(
-                ToAuditOutput::to_within(
-                    BlocksOutput(Arc::clone(&writes)),
-                    Duration::from_millis(10),
-                )
-                .unwrap(),
-            ),
+    fn a_stalled_write_is_waited_for_and_refuses_new_work_until_it_lands() {
+        let captured = Captured::default();
+        let (entered, writing) = sync_channel(0);
+        let (release, released) = sync_channel(0);
+        let output = Arc::new(
+            ToAuditOutput::to_within(
+                Held {
+                    entered,
+                    release: released,
+                    to: captured.clone(),
+                },
+                Duration::from_millis(10),
+            )
+            .unwrap(),
         );
+        let ledger = Ledger::recording_to(TestClock::at(1_000), output.clone());
 
-        let started = Instant::now();
-        let refused = ledger.record_session_opened(&a_session()).unwrap_err();
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| ledger.record_session_opened(&a_session()));
+            writing.recv().unwrap();
+            while output.ready().is_ok() {
+                std::thread::yield_now();
+            }
+            let refused = ledger.record_session_opened(&a_session()).unwrap_err();
+            assert!(
+                refused.to_string().contains("has not finished"),
+                "the caller was not told why: {refused}"
+            );
+            // Later writes go straight through.
+            drop(writing);
+            release.send(()).unwrap();
+            slow.join().unwrap().unwrap();
+        });
 
-        assert!(
-            matches!(refused, ssh_core::audit::AuditError::NotRecorded),
-            "unexpected error: {refused:?}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "output backpressure exceeded the bounded recording deadline"
-        );
-        assert!(ledger.entries().is_empty());
+        ledger.record_session_opened(&a_session()).unwrap();
+        assert_eq!(chained(&captured).len(), 2);
         assert!(ledger.verify().is_ok());
+    }
 
-        std::thread::sleep(Duration::from_millis(150));
-        let refused_again = ledger.record_session_opened(&a_session()).unwrap_err();
-        assert!(matches!(
-            refused_again,
-            ssh_core::audit::AuditError::NotRecorded
-        ));
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(
-            writes.load(Ordering::Acquire),
-            1,
-            "a timed-out writer accepted another entry and forked the chain"
-        );
+    /// A full disk stops work only while it is full. However much of the
+    /// refused record got out, it never reads as a record, and the one written
+    /// after it takes its place in the chain.
+    #[test]
+    fn recording_resumes_after_a_failed_write_without_a_false_record() {
+        let whole_record_without_its_newline = {
+            let captured = Captured::default();
+            let ledger = Ledger::recording_to(
+                TestClock::at(1_000),
+                Arc::new(ToAuditOutput::to(captured.clone()).unwrap()),
+            );
+            ledger.record_session_opened(&a_session()).unwrap();
+            captured.0.lock().unwrap().len() - 1
+        };
+        for accepted in [0, 10, whole_record_without_its_newline] {
+            let captured = Captured::default();
+            let room = Arc::new(Mutex::new(usize::MAX));
+            let ledger = Ledger::recording_to(
+                TestClock::at(1_000),
+                Arc::new(
+                    ToAuditOutput::to(Fills {
+                        room: Arc::clone(&room),
+                        to: captured.clone(),
+                    })
+                    .unwrap(),
+                ),
+            );
+            ledger.record_session_opened(&a_session()).unwrap();
+
+            *room.lock().unwrap() = accepted;
+            for _ in 0..2 {
+                let refused = ledger.record_session_opened(&a_session()).unwrap_err();
+                assert!(
+                    refused.to_string().contains("no storage space"),
+                    "the caller was not told why: {refused}"
+                );
+            }
+
+            *room.lock().unwrap() = usize::MAX;
+            ledger.record_session_opened(&a_session()).unwrap();
+            assert_eq!(chained(&captured).len(), 2, "{accepted} bytes accepted");
+            assert_eq!(
+                captured
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|b| **b == b'\n')
+                    .count(),
+                if accepted == 0 { 2 } else { 3 },
+                "a refused record left more than its own unfinished line"
+            );
+        }
     }
 }
