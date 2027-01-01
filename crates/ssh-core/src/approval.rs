@@ -996,9 +996,8 @@ impl<C: Clock> Approvals<C> {
     /// until this says otherwise: between applying an answer and the record
     /// accepting it there is a window, and a retry landing inside it must not
     /// run a command whose approval the record has no entry for. When the
-    /// record refuses the entry, this is never called and the agreement
-    /// expires unredeemable at its own window. A refusal needs no such gate,
-    /// because a refusal grants nothing.
+    /// record refuses the entry, [`Self::withdraw_unrecorded`] is called
+    /// instead. A refusal needs no such gate, because a refusal grants nothing.
     ///
     /// Says whether there was an unrecorded agreement to mark; `false` means
     /// it lapsed or was never there, and there is nothing to unlock.
@@ -1013,6 +1012,23 @@ impl<C: Clock> Approvals<C> {
                 _ => false,
             },
             None => false,
+        }
+    }
+
+    /// Takes back an agreement the record refused, so the request can be
+    /// answered again. Says whether the request is waiting again.
+    ///
+    /// Anything other than that same agreement, still unrecorded, is left
+    /// alone: the request has moved on since.
+    pub(crate) fn withdraw_unrecorded(&self, answer: &Answer) -> bool {
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        match requests.get_mut(answer.asked.id.as_str()) {
+            Some(held) if matches!(&held.state, State::Approved { by, recorded: false } if *by == answer.approver) =>
+            {
+                held.state = State::Waiting;
+                true
+            }
+            _ => false,
         }
     }
 

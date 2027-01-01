@@ -396,7 +396,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
             Ok(session) => session,
             Err(why) => {
                 self.release_orphaned().await;
-                return Err(why);
+                return Err(why.before_starting());
             }
         };
 
@@ -471,7 +471,8 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                     Command::new(argv).map(crate::action::Action::execute)
                 })
             })
-            .await??;
+            .await?
+            .map_err(MediationError::before_starting)?;
         match admission {
             Admission::Held(executed) => Ok(executed),
             Admission::Ready {
@@ -674,7 +675,8 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                     crate::action::Action::download(path)
                 })
             })
-            .await??;
+            .await?
+            .map_err(MediationError::before_starting)?;
         self.transfer_admitted(session, admission, crate::transfer::Payload::Download(sink))
             .await
     }
@@ -695,7 +697,8 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                     crate::action::Action::file_info(path, operation)
                 })
             })
-            .await??;
+            .await?
+            .map_err(MediationError::before_starting)?;
         self.transfer_admitted(session, admission, crate::transfer::Payload::FileInfo)
             .await
     }
@@ -753,7 +756,8 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                     .map_err(MediationError::from)
                 })
             })
-            .await??;
+            .await?
+            .map_err(MediationError::before_starting)?;
         self.transfer_admitted(session, admission, crate::transfer::Payload::Upload(input))
             .await
     }
@@ -1068,7 +1072,8 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
     /// is worse than one that is a moment behind. The agreement this may
     /// apply is born unrecorded, so nothing can collect it during the
     /// write; it becomes collectable only below, once the record has
-    /// accepted the answer - and never does if the record refuses it.
+    /// accepted the answer. If the record refuses it, the request goes back to
+    /// waiting, so the person can answer again. A refusal stands either way.
     fn apply_answer(
         &self,
         request: &RequestId,
@@ -1098,12 +1103,13 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                 Ok(answer)
             }
             Err(why) => {
-                tracing::error!(
-                    %why,
-                    request = request.as_str(),
-                    agreed,
-                    "a decision could not be recorded; an agreement stays unredeemable, a refusal stands"
-                );
+                if self.approvals.withdraw_unrecorded(&answer) {
+                    tracing::error!(%why, request = request.as_str(), "an approval could not be recorded and was not applied; the request is waiting again");
+                } else if agreed {
+                    tracing::error!(%why, request = request.as_str(), "an approval could not be recorded and was not applied; the request is no longer held");
+                } else {
+                    tracing::error!(%why, request = request.as_str(), "a refusal stands but could not be recorded");
+                }
                 Err(why.into())
             }
         }
@@ -1250,7 +1256,9 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
             .ok_or_else(|| RunError::Unknown {
                 run: run.as_str().to_owned(),
             })?;
-        self.ledger.record_cancellation(run, &authorization)?;
+        self.ledger
+            .record_cancellation(run, &authorization)
+            .map_err(MediationError::CancellationNotSent)?;
         self.sessions.use_session(session, principal)?;
         Ok(self.runs.cancel(run)?)
     }
@@ -1668,6 +1676,16 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
     }
 }
 
+impl MediationError {
+    /// Says that nothing was started, where a record failure is why.
+    fn before_starting(self) -> Self {
+        match self {
+            Self::Audit(why) => Self::NotStarted(why),
+            other => other,
+        }
+    }
+}
+
 /// Own state removal and network cleanup together across caller cancellation.
 async fn own_operation<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, MediationError>> + Send + 'static,
@@ -1703,8 +1721,13 @@ pub enum MediationError {
     Command(#[from] CommandError),
     #[error(transparent)]
     Policy(#[from] PolicyError),
-    #[error("{0}; nothing was started")]
+    #[error(transparent)]
     Audit(#[from] AuditError),
+    /// An execution, transfer or session open refused for want of its record.
+    #[error("{0}; nothing was started")]
+    NotStarted(#[source] AuditError),
+    #[error("{0}; no cancellation was sent and the command may still be running")]
+    CancellationNotSent(#[source] AuditError),
     #[error(transparent)]
     Run(#[from] RunError),
     #[error(transparent)]
@@ -2385,7 +2408,7 @@ mod tests {
             }
             assert!(matches!(
                 bastion.exec(&alice(), &session.id, command.clone()).await,
-                Err(MediationError::Audit(AuditError::Full))
+                Err(MediationError::NotStarted(AuditError::Full))
             ));
             assert!(bastion.outstanding_runs().is_empty());
             let answers_before = bastion
@@ -2468,10 +2491,14 @@ mod tests {
             crate::run::Cancellation::NotRequested
         );
         boundary.0.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            bastion.cancel(&alice(), &session.id, id),
-            Err(MediationError::Audit(AuditError::NotRecorded { .. }))
-        ));
+        assert_eq!(
+            bastion
+                .cancel(&alice(), &session.id, id)
+                .unwrap_err()
+                .to_string(),
+            "the audit record could not be written: disk full; \
+             no cancellation was sent and the command may still be running"
+        );
         assert_eq!(
             bastion
                 .progress(&alice(), &session.id, id)
@@ -4325,9 +4352,10 @@ mod tests {
     /// answer. When the recording boundary refuses it, the decision reports
     /// the audit failure, the agent's retry keeps waiting rather than
     /// collecting the agreement, and nothing reaches the target on the
-    /// strength of an approval the record has no entry for.
+    /// strength of an approval the record has no entry for. The request can
+    /// then be approved again, and runs once.
     #[tokio::test]
-    async fn an_agreement_the_record_refused_never_runs_anything() {
+    async fn an_agreement_the_record_refused_runs_nothing_and_can_be_given_again() {
         let boundary = FlakyBoundary::healthy();
         let bastion = bastion_recording(
             Arc::new(SystemClock::new().expect("a boot clock")),
@@ -4372,10 +4400,13 @@ mod tests {
             "the refused record was reported as something else: {refused:?}"
         );
 
-        // The boundary recovers, but the unrecorded agreement stays worthless:
+        // The boundary recovers, but the unrecorded agreement is worthless:
         // the retry is told to keep waiting, and nothing has run.
         boundary.recover();
-        let retry = bastion.exec(&alice(), &session.id, argv).await.unwrap();
+        let retry = bastion
+            .exec(&alice(), &session.id, argv.clone())
+            .await
+            .unwrap();
         assert!(
             matches!(retry, Executed::AwaitingApproval { .. }),
             "a retry collected an agreement the record refused: {retry:?}"
@@ -4391,6 +4422,28 @@ mod tests {
                 .iter()
                 .all(|entry| !matches!(entry.event, Event::Answered { .. })),
             "the record holds an answer it refused"
+        );
+
+        bastion
+            .decide(
+                &asked.asked().id,
+                Approver::Human {
+                    who: "chris".to_owned(),
+                },
+                true,
+            )
+            .expect("the same request can be approved again");
+        let ran = bastion
+            .exec(&alice(), &session.id, argv.clone())
+            .await
+            .unwrap();
+        assert!(matches!(ran, Executed::Ran { .. }), "did not run: {ran:?}");
+        assert!(probe.exists());
+        std::fs::remove_file(&probe).unwrap();
+        let again = bastion.exec(&alice(), &session.id, argv).await.unwrap();
+        assert!(
+            matches!(again, Executed::AwaitingApproval { .. }) && !probe.exists(),
+            "one approval ran the command twice: {again:?}"
         );
     }
 
