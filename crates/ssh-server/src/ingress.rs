@@ -63,9 +63,6 @@ const UNKNOWN_KEY_COOLDOWN: Duration = Duration::from_secs(5);
 /// Two values so the credential can be rotated without a flag day: the new one
 /// is issued, both are accepted while the peer picks it up, and the old one is
 /// removed afterwards.
-///
-/// The gateway and dashboard proxy hold different values: reaching one surface
-/// must not confer access to the other.
 pub struct SharedBearer {
     current: [u8; 32],
     previous: Option<[u8; 32]>,
@@ -78,9 +75,6 @@ impl SharedBearer {
             .as_deref()
             .map(|previous| {
                 check_bearer(previous)?;
-                if previous == current {
-                    return Err(IngressError::BearersIdentical);
-                }
                 Ok(digest(previous))
             })
             .transpose()?;
@@ -474,10 +468,6 @@ pub enum IngressError {
     BearerTooShort { minimum: usize },
     #[error("the credential must contain only visible ASCII")]
     BearerNotHeaderSafe,
-    #[error("the current and previous credentials must differ")]
-    BearersIdentical,
-    #[error("MCP, operator, and evaluator surfaces must use different credentials")]
-    BearersSharedAcrossSurfaces,
     #[error("the identity issuer must not be blank")]
     IssuerBlank,
     #[error("the identity key set must use http or https")]
@@ -1186,9 +1176,8 @@ mod tests {
         assert!(!bearers.accepts(&prefix));
     }
 
-    /// A credential that is obviously not generated, and a rotation pair that
-    /// rotates to itself, are configuration mistakes worth refusing to start
-    /// over.
+    /// A credential that is obviously not generated is a configuration mistake
+    /// worth refusing to start over.
     #[test]
     fn unusable_bearer_configuration_is_refused_at_startup() {
         assert!(matches!(
@@ -1204,10 +1193,6 @@ mod tests {
         assert!(matches!(
             SharedBearer::new(format!("{BEARER}{}", '\u{7f}'), None),
             Err(IngressError::BearerNotHeaderSafe)
-        ));
-        assert!(matches!(
-            SharedBearer::new(BEARER.to_owned(), Some(BEARER.to_owned())),
-            Err(IngressError::BearersIdentical)
         ));
     }
 

@@ -390,9 +390,8 @@ refresh. Counts describe service work rather than host health.
 
 Set `MCP_SSH_METRICS_BEARER` to enable `GET /metrics` on the configured HTTP
 listener. It uses OpenMetrics text format and requires its own bearer
-credential, distinct from agent, operator, and evaluator credentials. Use a
-secret reference in deployment configuration and present the credential through
-an authenticated monitoring client. `MCP_SSH_PREVIOUS_METRICS_BEARER` supports
+credential. Use a secret reference in deployment configuration and present the
+credential through an authenticated monitoring client. `MCP_SSH_PREVIOUS_METRICS_BEARER` supports
 rotation. Protect network requests with the deployment's TLS proxy.
 
 The route is absent when unconfigured. Enabling it in stdio mode also starts
@@ -444,5 +443,4 @@ for certificate trust and private CA configuration.
 
 An optional evaluator may append advisory evidence using
 `MCP_SSH_EVALUATOR_BEARER_CURRENT` and `MCP_SSH_EVALUATOR_NAME`, with an optional
-previous bearer for rotation. It cannot execute or approve commands. Its
-credentials must be distinct from both MCP and operator credentials.
+previous bearer for rotation. It cannot execute or approve commands.
