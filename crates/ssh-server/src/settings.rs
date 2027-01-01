@@ -21,7 +21,8 @@ use crate::ingress::{AuthentikSettings, IdentitySettings, IngressError, SharedBe
 
 #[derive(Clone, Debug)]
 pub enum Authentication {
-    Gateway(IdentitySettings),
+    /// Keys for the gateway's separate identity assertion, when it sends one.
+    Gateway(Option<IdentitySettings>),
     Stdio {
         principal: PrincipalId,
         operator: String,
@@ -386,11 +387,13 @@ impl Settings {
             }
         };
         let identity = if gateway {
-            Authentication::Gateway(identity_settings(
-                &lookup,
-                Self::JWKS_VAR,
-                Self::ISSUER_VAR,
-            )?)
+            let configured = optional(&lookup, Self::JWKS_VAR)?.is_some()
+                || optional(&lookup, Self::ISSUER_VAR)?.is_some();
+            Authentication::Gateway(
+                configured
+                    .then(|| identity_settings(&lookup, Self::JWKS_VAR, Self::ISSUER_VAR))
+                    .transpose()?,
+            )
         } else {
             let principal =
                 optional(&lookup, Self::PRINCIPAL_VAR)?.unwrap_or_else(|| "local".to_owned());
@@ -1091,8 +1094,17 @@ mod tests {
                 .accepts(BEARER.as_bytes())
         );
         assert!(
-            matches!(settings.identity, Authentication::Gateway(identity) if identity.issuer == "https://gateway.example")
+            matches!(settings.identity, Authentication::Gateway(Some(identity)) if identity.issuer == "https://gateway.example")
         );
+    }
+
+    #[test]
+    fn gateway_identity_needs_both_settings_or_none() {
+        let mut vars = complete();
+        vars.remove(Settings::JWKS_VAR);
+        vars.remove(Settings::ISSUER_VAR);
+        let settings = Settings::from_lookup(read(&vars)).unwrap();
+        assert!(matches!(settings.identity, Authentication::Gateway(None)));
     }
 
     #[test]
@@ -1436,7 +1448,7 @@ mod tests {
         );
         let settings = Settings::from_lookup(read(&vars)).unwrap();
         assert!(
-            matches!(settings.identity, Authentication::Gateway(identity) if identity.jwks_url.scheme() == "https")
+            matches!(settings.identity, Authentication::Gateway(Some(identity)) if identity.jwks_url.scheme() == "https")
         );
         assert_eq!(settings.notify.unwrap().scheme(), "https");
         assert_eq!(settings.audit_query.unwrap().scheme(), "https");
@@ -1477,7 +1489,7 @@ mod tests {
         );
         let settings = Settings::from_lookup(read(&vars)).unwrap();
         assert!(
-            matches!(settings.identity, Authentication::Gateway(identity) if identity.issuer == "https://gateway.example")
+            matches!(settings.identity, Authentication::Gateway(Some(identity)) if identity.issuer == "https://gateway.example")
         );
     }
 

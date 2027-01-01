@@ -229,9 +229,15 @@ pub async fn serve(
     ));
     let (ingress, proxy, launch_principal) = match settings.identity {
         Authentication::Gateway(identity) => {
-            let verifier =
-                Arc::new(IdentityVerifier::new(identity).context("configuring identity")?);
-            verifier.warm().await;
+            let verifier = match identity {
+                Some(identity) => {
+                    let verifier =
+                        IdentityVerifier::new(identity).context("configuring identity")?;
+                    verifier.warm().await;
+                    Some(Arc::new(verifier))
+                }
+                None => None,
+            };
             let bearers = settings
                 .bearers
                 .context("HTTP authentication requires a bearer")?;
@@ -634,14 +640,14 @@ mod tests {
                 )
                 .unwrap(),
             ),
-            Arc::new(
+            Some(Arc::new(
                 IdentityVerifier::new(crate::ingress::IdentitySettings {
                     jwks_url: url::Url::parse("http://mcp-gateway:8080/.well-known/jwks.json")
                         .unwrap(),
                     issuer: "https://gateway.example".to_owned(),
                 })
                 .unwrap(),
-            ),
+            )),
         );
         let proxy = Proxy::new(Arc::new(
             crate::ingress::SharedBearer::new("89abcdef0123456789abcdef01234567".to_owned(), None)
@@ -1004,13 +1010,13 @@ mod tests {
         ));
         let ingress = Ingress::new(
             Arc::new(crate::ingress::SharedBearer::new(BEARER.to_owned(), None).unwrap()),
-            Arc::new(
+            Some(Arc::new(
                 IdentityVerifier::new(crate::ingress::IdentitySettings {
                     jwks_url: jwks,
                     issuer: ISSUER.to_owned(),
                 })
                 .unwrap(),
-            ),
+            )),
         );
         let proxy = Proxy::new(Arc::new(
             crate::ingress::SharedBearer::new("89abcdef0123456789abcdef01234567".to_owned(), None)

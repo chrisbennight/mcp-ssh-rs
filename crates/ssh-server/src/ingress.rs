@@ -1,13 +1,14 @@
 //! Who is allowed to reach the service, and who they are acting for.
 //!
-//! Gateway mode verifies a service credential and a signed principal assertion.
+//! Gateway mode verifies a service credential and, when one is sent, a signed
+//! principal assertion.
 //! Standalone mode maps its configured bearer to a fixed local principal.
 //! See the design's front-door contract for the deployment boundaries.
 //!
-//! In gateway mode, two separate facts have to hold before a request reaches a tool:
+//! In gateway mode, two separate facts are checked before a request reaches a tool:
 //!
-//! - **The caller is the gateway.** A shared bearer establishes that, and it
-//!   rotates, so replacing it does not require a synchronised restart.
+//! - **The caller holds the shared bearer.** It rotates, so replacing it does
+//!   not require a synchronised restart.
 //! - **The gateway says who it is acting for.** That arrives as a signed
 //!   assertion the gateway mints and this service verifies against the
 //!   gateway's published keys. It is not taken on trust from a header, because
@@ -16,7 +17,8 @@
 //!
 //! The two are deliberately not the same check. A leaked bearer alone lets an
 //! attacker reach the service; it does not let them name a principal, because
-//! they cannot sign for one.
+//! they cannot sign for one. Every caller that sends the bearer without an
+//! assertion is the same fixed principal, [`SHARED_KEY_CALLER`].
 //!
 //! When configured, gateway mode also accepts an Authentik access token as the
 //! bearer. It proves both facts at once: Authentik signed it for this service,
@@ -44,6 +46,9 @@ use crate::mcp::AuthenticatedPrincipal;
 
 /// Header the gateway puts its signed identity assertion in.
 const IDENTITY_HEADER: &str = "x-mcp-identity";
+
+/// The one principal for every request that sends only the shared bearer.
+const SHARED_KEY_CALLER: &str = "shared-key";
 
 /// Audience the gateway must mint identity assertions for.
 ///
@@ -493,6 +498,9 @@ struct AuthentikClaims {
 #[derive(Debug, Deserialize)]
 struct Actor {
     sub: String,
+    /// Earlier actor. Only logged, so any shape is accepted.
+    #[serde(default)]
+    act: serde_json::Value,
 }
 
 impl AuthentikVerifier {
@@ -504,8 +512,12 @@ impl AuthentikVerifier {
         })
     }
 
-    /// Reads a token and returns the principal it names.
-    pub async fn verify(&self, token: &str) -> Result<PrincipalId, IdentityError> {
+    /// Reads a token and returns the principal it names, and the program that
+    /// made the call when the token names one.
+    pub async fn verify(
+        &self,
+        token: &str,
+    ) -> Result<(PrincipalId, Option<String>), IdentityError> {
         let header = decode_header(token).map_err(|_| IdentityError::Unverifiable)?;
         if header.alg != Algorithm::RS256 {
             return Err(IdentityError::Unverifiable);
@@ -526,7 +538,9 @@ impl AuthentikVerifier {
         if claims.act.sub != self.actor {
             return Err(IdentityError::Unverifiable);
         }
-        PrincipalId::parse(&claims.sub).map_err(|_| IdentityError::Unverifiable)
+        let principal = PrincipalId::parse(&claims.sub).map_err(|_| IdentityError::Unverifiable)?;
+        let program = claims.act.act.get("sub").and_then(|sub| sub.as_str());
+        Ok((principal, program.map(str::to_owned)))
     }
 }
 
@@ -625,13 +639,14 @@ pub struct Ingress {
 
 #[derive(Clone)]
 enum IdentitySource {
-    Gateway(Arc<IdentityVerifier>),
+    Gateway(Option<Arc<IdentityVerifier>>),
     Standalone(PrincipalId),
 }
 
 impl Ingress {
+    /// Without a verifier, a request carrying a signed assertion is refused.
     #[must_use]
-    pub const fn new(bearers: Arc<SharedBearer>, verifier: Arc<IdentityVerifier>) -> Self {
+    pub const fn new(bearers: Arc<SharedBearer>, verifier: Option<Arc<IdentityVerifier>>) -> Self {
         Self {
             bearers,
             identity: IdentitySource::Gateway(verifier),
@@ -687,13 +702,14 @@ pub async fn require_mcp(
             tracing::warn!("refused a request presenting a bearer that is not configured");
             return unauthorized();
         };
-        let principal = match authentik.verify(presented).await {
-            Ok(principal) => principal,
+        let (principal, program) = match authentik.verify(presented).await {
+            Ok(caller) => caller,
             Err(why) => {
                 tracing::warn!(%why, "refused a request whose bearer is neither configured nor a valid Authentik token");
                 return unauthorized();
             }
         };
+        tracing::info!(user = principal.as_str(), program, "gateway login accepted");
         request
             .extensions_mut()
             .insert(AuthenticatedPrincipal::new(principal));
@@ -706,7 +722,17 @@ pub async fn require_mcp(
             }
             principal.clone()
         }
+        IdentitySource::Gateway(_) if !request.headers().contains_key(IDENTITY_HEADER) => {
+            let Ok(principal) = PrincipalId::parse(SHARED_KEY_CALLER) else {
+                return unauthorized();
+            };
+            principal
+        }
         IdentitySource::Gateway(verifier) => {
+            let Some(verifier) = verifier else {
+                tracing::warn!("refused an identity assertion; no gateway identity is configured");
+                return unauthorized();
+            };
             let Some(assertion) = single_header(request.headers(), IDENTITY_HEADER) else {
                 tracing::warn!("refused a request with no single identity assertion");
                 return unauthorized();
@@ -914,13 +940,13 @@ mod tests {
     async fn ingress_over(jwks: Url) -> Ingress {
         Ingress::new(
             Arc::new(SharedBearer::new(BEARER.to_owned(), None).unwrap()),
-            Arc::new(
+            Some(Arc::new(
                 IdentityVerifier::new(IdentitySettings {
                     jwks_url: jwks,
                     issuer: ISSUER.to_owned(),
                 })
                 .unwrap(),
-            ),
+            )),
         )
     }
 
@@ -1042,6 +1068,26 @@ mod tests {
         assert_eq!(answer.body, "agent-clawde");
     }
 
+    #[tokio::test]
+    async fn the_bearer_alone_is_one_fixed_caller_with_or_without_identity_settings() {
+        let configured = ingress_over(serve_keys(jwks_body(KEY_ID)).await).await;
+        let bearers = Arc::new(SharedBearer::new(BEARER.to_owned(), None).unwrap());
+        let now = now();
+        let good = token("agent-clawde", ISSUER, AUDIENCE, now, now + 60);
+        for (ingress, identity_status) in [
+            (configured, StatusCode::OK),
+            (Ingress::new(bearers, None), StatusCode::UNAUTHORIZED),
+        ] {
+            let mut headers = vec![("authorization", format!("Bearer {BEARER}"))];
+            let answer = call(&ingress, headers.clone()).await;
+            assert_eq!(answer.status, StatusCode::OK);
+            assert_eq!(answer.body, SHARED_KEY_CALLER);
+
+            headers.push((IDENTITY_HEADER, good.clone()));
+            assert_eq!(call(&ingress, headers).await.status, identity_status);
+        }
+    }
+
     /// Each of these is a different way of not being the gateway, and every one
     /// of them must produce the same refusal.
     #[tokio::test]
@@ -1065,10 +1111,6 @@ mod tests {
                     ),
                     (IDENTITY_HEADER, good.clone()),
                 ],
-            ),
-            (
-                "a bearer but no identity",
-                vec![("authorization", format!("Bearer {BEARER}"))],
             ),
             (
                 "an identity signed for another service",
@@ -1509,6 +1551,17 @@ mod tests {
         .await;
         assert_eq!(answer.status, StatusCode::OK);
         assert_eq!(answer.body, "person");
+
+        let (_, bearer) = bearer_for(issuer, "ssh", gateway.clone(), now + 60).remove(0);
+        let (principal, program) = verifier(serve_keys(jwks("sig")).await)
+            .verify(bearer.trim_start_matches("Bearer "))
+            .await
+            .unwrap();
+        assert_eq!(principal.as_str(), "person");
+        assert_eq!(program.as_deref(), Some("harness"));
+        let direct = serde_json::json!({ "sub": "gateway" });
+        let answer = call(&ingress, bearer_for(issuer, "ssh", direct, now + 60)).await;
+        assert_eq!(answer.body, "person", "a token that names no program");
 
         let nested = serde_json::json!({ "sub": "harness", "act": { "sub": "gateway" } });
         let signed = |exp| {

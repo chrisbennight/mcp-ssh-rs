@@ -7,7 +7,7 @@ This does not add TLS termination to the service's incoming HTTP listener.
 
 | Setting | Endpoint |
 | --- | --- |
-| `MCP_SSH_IDENTITY_JWKS_URL` | The gateway's JSON Web Key Set. Requires a host; credentials, query strings, and fragments are rejected. |
+| `MCP_SSH_IDENTITY_JWKS_URL` | Optional: the gateway's JSON Web Key Set. Requires a host; credentials, query strings, and fragments are rejected. |
 | `MCP_SSH_AUTHENTIK_JWKS_URL` | Optional: Authentik's JSON Web Key Set, under the same URL rules. |
 | `MCP_SSH_NOTIFY_URL` | An optional webhook that accepts the service's notification JSON. |
 | `MCP_SSH_AUDIT_QUERY_URL` | An optional Loki base URL, such as `https://logs.example/`. Paths, credentials, query strings, and fragments are rejected. |
@@ -40,8 +40,8 @@ covered by the container checks.
 ## Failed connections
 
 An unavailable or untrusted gateway key endpoint leaves identity verification
-unavailable; it does not admit unsigned callers. Startup can continue while the
-gateway recovers. Failed notifications leave the request in the dashboard and
+unavailable, so requests carrying a signed identity are refused. Startup can
+continue while the gateway recovers. Failed notifications leave the request in the dashboard and
 write a delivery warning without logging the endpoint URL. An unavailable Loki
 endpoint makes the history page report its source unavailable.
 
