@@ -53,7 +53,9 @@ storage bounds, and interrupted-write recovery.
 ## Command output
 
 Set `MCP_SSH_OUTPUT_MAX_BYTES` to change how much is captured and returned from
-each output stream (default 16777216 bytes). See
+each output stream (default 16777216 bytes). Set
+`MCP_SSH_DELIVERED_RESULTS_MAX_BYTES` to change how much memory holds delivered
+results for reading again (default 67108864 bytes). See
 [command output](file-transfers.md#command-output) for memory use.
 `MCP_SSH_AUDIT_OUTPUT_MAX_BYTES` sets how much of each stream the audit record
 stores (default 1048576 bytes).
@@ -246,11 +248,13 @@ Use a session purpose that tells the operator what work is intended. A held
 command returns an approval URL if configured. Review the actual arguments and
 target before approving. After approval, resubmit that held command once to
 collect the decision. If execution is still running, use `ssh_poll` with the
-returned run identifier. A completed poll result is consumed, so retain it.
+returned run identifier. It shows the output so far, and a finished result can
+be read again. If a response is lost, call `ssh_progress` without `run` to list
+the session's runs instead of executing again.
 
 `ssh_progress` returns immediately with run state, time since registration, stream byte
-counts, transfer bytes read, and cancellation status. It does not release the
-result or expose output; use `ssh_poll` to collect it. Transfer bytes count
+counts, transfer bytes read, and cancellation status. It does not show output;
+use `ssh_poll` to read it. Transfer bytes count
 source reads, not confirmed remote writes.
 
 `ssh_cancel` records an explicit cancellation request for an owned run. For a

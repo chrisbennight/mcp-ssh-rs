@@ -18,7 +18,7 @@ use crate::command::{Command, CommandError, CommandIntent};
 use crate::connect::{ConnectError, Connection, Connector, CredentialSource};
 use crate::policy::{Decision, Engine, PolicyError, Verdict};
 use crate::registry::{Registry, ResolveError};
-use crate::run::{Limits, Outcome, RunError, RunId, RunState, Runs, Settled};
+use crate::run::{Limits, Outcome, Progress, Report, RunError, RunId, RunState, Runs, Settled};
 use crate::session::{
     Lifetime, Purpose, Session, SessionError, SessionId, SessionSnapshot, SessionStore,
     TooManySessions,
@@ -39,7 +39,7 @@ pub enum Executed {
     /// Permitted, and here is what happened.
     Ran {
         decision: Decision,
-        outcome: Box<Outcome>,
+        outcome: Arc<Report>,
         /// Who agreed, when a human's agreement is what allowed this.
         ///
         /// The approver rather than the grant: the grant was spent recording
@@ -484,7 +484,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                 let outcome = self.run_it(&session, *receipt).await?;
                 Ok(Executed::Ran {
                     decision,
-                    outcome: Box::new(self.account_for_async(outcome).await?),
+                    outcome: self.account_for_async(outcome).await?,
                     approved_by,
                 })
             }
@@ -781,7 +781,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                 let outcome = self.runs.transfer(connection, *receipt, payload).await?;
                 Ok(Executed::Ran {
                     decision,
-                    outcome: Box::new(self.account_for_async(outcome).await?),
+                    outcome: self.account_for_async(outcome).await?,
                     approved_by,
                 })
             }
@@ -1222,13 +1222,24 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         Ok(true)
     }
 
+    /// The runs of an owned session, newest first, for a caller that never
+    /// received a run's identifier.
+    pub fn session_runs(
+        &self,
+        principal: &PrincipalId,
+        session: &SessionId,
+    ) -> Result<Vec<Progress>, MediationError> {
+        let session = self.sessions.use_session(session, principal)?;
+        Ok(self.runs.of_session(&session.id))
+    }
+
     /// Inspects an owned run without collecting its output.
     pub fn progress(
         &self,
         principal: &PrincipalId,
         session: &SessionId,
         run: &RunId,
-    ) -> Result<crate::run::Progress, MediationError> {
+    ) -> Result<Progress, MediationError> {
         let session = self.sessions.use_session(session, principal)?;
         if !self.runs.belongs_to(run, &session.id) {
             return Err(RunError::Unknown {
@@ -1243,7 +1254,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
     /// Unlike an agent operation, observation does not touch session idleness
     /// or collect its result. The HTTP adapter authenticates the operator.
     #[must_use]
-    pub fn observe_progress(&self, run: &RunId) -> Option<crate::run::Progress> {
+    pub fn observe_progress(&self, run: &RunId) -> Option<Progress> {
         self.runs.progress(run).ok()
     }
 
@@ -1253,14 +1264,12 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         principal: &PrincipalId,
         session: &SessionId,
         run: &RunId,
-    ) -> Result<crate::run::Progress, MediationError> {
+    ) -> Result<Progress, MediationError> {
         self.progress(principal, session, run)?;
-        let authorization = self
-            .runs
-            .authorization(run)
-            .ok_or_else(|| RunError::Unknown {
-                run: run.as_str().to_owned(),
-            })?;
+        // A delivered run is over, so there is nothing left to cancel.
+        let Some(authorization) = self.runs.authorization(run) else {
+            return Ok(self.runs.progress(run)?);
+        };
         self.ledger
             .record_cancellation(run, &authorization)
             .map_err(MediationError::CancellationNotSent)?;
@@ -1268,14 +1277,14 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         Ok(self.runs.cancel(run)?)
     }
 
-    /// Asks again about a command that outlived its caller's wait.
+    /// Reads a run: its output so far, or its result as often as asked.
     pub async fn poll(
         &self,
         principal: &PrincipalId,
         session: &SessionId,
         run: &RunId,
         wait: std::time::Duration,
-    ) -> Result<Outcome, MediationError> {
+    ) -> Result<Arc<Report>, MediationError> {
         // Claimed again: a run belongs to the session that started it, and the
         // session belongs to a principal.
         let principal = principal.clone();
@@ -1302,8 +1311,11 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
             }));
         }
 
-        let outcome = self.runs.wait(run, wait).await?;
-        self.account_for_async(outcome).await
+        match self.runs.wait(run, wait).await {
+            Ok(outcome) => self.account_for_async(outcome).await,
+            // No longer waited on, so delivered: read what was kept.
+            Err(_) => Ok(self.runs.delivered(run)?),
+        }
     }
 
     /// Accounts for and lets go of what sessions that no longer exist left
@@ -1344,6 +1356,8 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
 
     fn reclaim_records(&self) {
         self.approvals.sweep(|session| self.sessions.holds(session));
+        self.runs
+            .retain_sessions(|session| self.sessions.holds(session));
 
         // Driven from what the run store actually holds rather than from this
         // service's index of it. A command can be registered and sent and its
@@ -1380,7 +1394,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
             // go stale: a session that is gone now cannot return, because an
             // identifier names one session and is never reissued.
             if recorded && !self.sessions.holds(authorized.session()) {
-                self.release(&run);
+                self.runs.forget(&run);
             }
         }
         if let Err(error) = self.ledger.reclaim() {
@@ -1457,23 +1471,28 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
     ///
     /// A run that outlived the caller's wait has not finished and has nothing
     /// to record yet; it is handed back so the caller can ask again. One that
-    /// has finished is recorded and then released — its output has reached the
-    /// record, and holding it a second time would mean the service kept every
-    /// command any caller ever ran.
-    async fn account_for_async(&self, outcome: Outcome) -> Result<Outcome, MediationError> {
+    /// has finished is recorded once, and its result is then kept apart from
+    /// the record so that it can be read again.
+    async fn account_for_async(&self, outcome: Outcome) -> Result<Arc<Report>, MediationError> {
         if outcome.still_running() {
-            return Ok(outcome);
+            return Ok(Arc::new(outcome.into_report()));
         }
         // Work may already have changed the target. Wait for bounded worker
         // capacity rather than returning an admission refusal after the effect.
-        self.blocking_wait(move |state| state.account_for(outcome))
-            .await?
+        let run = outcome.run().clone();
+        let recorded = self
+            .blocking_wait(move |state| state.account_for(outcome))
+            .await??;
+        // Here rather than in the worker, which finishes even when the caller
+        // has gone: a result nobody is waiting for is still unread.
+        match recorded {
+            Some(outcome) => Ok(self.runs.deliver(outcome)),
+            None => Ok(self.runs.delivered(&run)?),
+        }
     }
 
-    fn account_for(&self, outcome: Outcome) -> Result<Outcome, MediationError> {
-        if outcome.still_running() {
-            return Ok(outcome);
-        }
+    /// Nothing comes back for a run another caller has just been given.
+    fn account_for(&self, outcome: Outcome) -> Result<Option<Outcome>, MediationError> {
         let run = outcome.run().clone();
         // Read before the record takes the outcome, because what the run did is
         // half of what a failure to record it has to say.
@@ -1484,17 +1503,12 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
             // it, which is the whole point of recording a finished command
             // promptly. The caller is owed its output all the same: the entry
             // it would have written is already there, and the store still holds
-            // what the command did until this releases it. Handing back an
-            // error here would turn doing the right thing early into a
-            // continuation that fails.
+            // what the command did, or another caller has just been given it.
+            // Handing back an error here would turn doing the right thing early
+            // into a continuation that fails.
             Err(AuditError::AlreadyCompleted { .. }) => match self.runs.finished(&run) {
                 Some(outcome) => outcome,
-                None => {
-                    return Err(AuditError::AlreadyCompleted {
-                        run: run.as_str().to_owned(),
-                    }
-                    .into());
-                }
+                None => return Ok(None),
             },
             // The run settled and the record would not take what it did. What
             // it did is carried with the failure rather than flattened into the
@@ -1509,13 +1523,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                 });
             }
         };
-        self.release(&run);
-        Ok(outcome)
-    }
-
-    /// Lets go of a run.
-    fn release(&self, run: &RunId) {
-        self.runs.forget(run);
+        Ok(Some(outcome))
     }
 
     /// Writes a finished run's completion, if it is not already written.
@@ -3678,9 +3686,9 @@ mod tests {
         );
     }
 
-    /// Output reaches the record and is then let go. Holding it a second time
-    /// would mean the service kept every command any caller ever ran, which a
-    /// caller can turn into memory exhaustion by running permitted work.
+    /// A run is let go once it is recorded and delivered. Its authorization
+    /// occupies one of the record's limited active proofs, so holding it while
+    /// the result stays readable would end in refusing new commands.
     #[tokio::test]
     async fn a_finished_run_is_released_once_it_is_recorded() {
         let bastion = bastion().await;
@@ -3702,6 +3710,121 @@ mod tests {
             "finished runs are still held: {:?}",
             bastion.outstanding_runs()
         );
+    }
+
+    /// A command approved once must not have to run again because a response
+    /// was lost, so its result is readable until the budget or session ends it.
+    #[tokio::test]
+    async fn a_result_can_be_found_and_read_again_until_dropped_for_room() {
+        let bastion = bastion_running(Limits {
+            wait: Duration::from_secs(5),
+            delivered_bytes: 10,
+            ..Limits::default()
+        })
+        .await;
+        let session = session_for(&bastion, AccessClass::ReadOnly).await;
+        let (who, no_wait) = (alice(), Duration::ZERO);
+
+        // Its caller never learns the identifier, and the output is larger
+        // than the whole budget.
+        let lost = bastion.exec(
+            &who,
+            &session.id,
+            argv(&["sh", "-c", "sleep 0.3; printf unread-output"]),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), lost)
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let mut delivered = Vec::new();
+        for output in ["first", "second"] {
+            let Executed::Ran { outcome, .. } = bastion
+                .exec(&who, &session.id, argv(&["printf", output]))
+                .await
+                .unwrap()
+            else {
+                panic!("expected a run");
+            };
+            for _ in 0..2 {
+                let again = bastion
+                    .poll(&who, &session.id, outcome.run(), no_wait)
+                    .await
+                    .unwrap();
+                assert_eq!(again, outcome);
+            }
+            delivered.push(outcome.run().clone());
+        }
+
+        let dropped = bastion
+            .poll(&who, &session.id, &delivered[0], no_wait)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(dropped, MediationError::Run(RunError::Dropped { .. })),
+            "got {dropped:?}"
+        );
+
+        // Too late to cancel, which is not the same as never having run.
+        assert!(bastion.cancel(&who, &session.id, &delivered[0]).is_ok());
+
+        let listed = bastion.session_runs(&who, &session.id).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].run, delivered[1]);
+        assert_eq!(listed[1].run, delivered[0]);
+        assert!(listed[2].command.contains("unread-output"));
+        let found = bastion
+            .poll(&who, &session.id, &listed[2].run, no_wait)
+            .await
+            .unwrap();
+        assert_eq!(found.stdout().text, "unread-output");
+        // Too large to keep, so it must not push out what does fit.
+        assert!(
+            bastion
+                .poll(&who, &session.id, &delivered[1], no_wait)
+                .await
+                .is_ok()
+        );
+
+        let completions = bastion
+            .ledger()
+            .entries()
+            .into_iter()
+            .filter(|entry| matches!(entry.event, Event::Completed { .. }))
+            .count();
+        assert_eq!(completions, 3, "reading again recorded another completion");
+
+        bastion.close_session(&who, &session.id).await.unwrap();
+        assert!(bastion.runs.of_session(&session.id).is_empty());
+    }
+
+    /// The worker that records an outcome outlives a caller that gave up, and
+    /// must not count the result as read by somebody who never got it.
+    #[tokio::test]
+    async fn a_caller_gone_while_the_outcome_is_recorded_leaves_it_unread() {
+        struct Slow;
+        impl Records for Slow {
+            fn wrote(&self, entry: &Entry) -> Result<(), crate::audit::NotRecorded> {
+                if matches!(entry.event, Event::Completed { .. }) {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Ok(())
+            }
+        }
+        let clock = Arc::new(SystemClock::new().unwrap());
+        let bastion = bastion_recording(clock, Limits::default(), Some(Arc::new(Slow))).await;
+        let session = session_for(&bastion, AccessClass::ReadOnly).await;
+        let who = alice();
+        let gone = bastion.exec(&who, &session.id, argv(&["printf", "kept"]));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), gone)
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(bastion.outstanding_runs().len(), 1);
     }
 
     /// The whole promise, end to end: an agent names a host, a role and a
@@ -4438,11 +4561,20 @@ mod tests {
         .await
         .unwrap();
         bastion.reclaim().await;
+        bastion
+            .poll(&alice(), &session.id, outcome.run(), Duration::ZERO)
+            .await
+            .unwrap_err();
         assert!(matches!(bastion.runs_unrecorded().as_slice(), [(run, _)] if run == outcome.run()));
 
         boundary.recover();
         bastion.reclaim().await;
         assert!(bastion.runs_unrecorded().is_empty());
+        let result = bastion
+            .poll(&alice(), &session.id, outcome.run(), Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(!result.still_running());
         assert!(bastion.verify_audit().is_ok());
     }
 

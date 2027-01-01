@@ -128,17 +128,47 @@ pub struct PollArgs {
     /// The session the command was run in, exactly as `ssh_open_session`
     /// returned it.
     pub session: String,
-    /// The run identifier from an earlier `ssh_exec` that had not finished,
-    /// exactly as it was returned. Identifiers are issued by this service and
+    /// The run identifier from `ssh_exec` or `ssh_progress`, exactly as it was
+    /// returned. Identifiers are issued by this service and
     /// are not constructed by a caller.
     pub run: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressArgs {
+    /// The host bound to the session.
+    pub host: String,
+    /// The configured account bound to the session.
+    pub role: String,
+    /// The configured account class; this argument does not grant access.
+    pub access_class: AccessClassArg,
+    /// The session, exactly as `ssh_open_session` returned it.
+    pub session: String,
+    /// The run to inspect. Omit it to list the session's runs, newest first.
+    pub run: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(extend("type" = "object"))]
+pub enum ProgressAnswer {
+    Run(ProgressResult),
+    /// Every run of the session, newest first.
+    Session {
+        runs: Vec<ProgressResult>,
+    },
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ProgressResult {
     pub run: String,
+    /// The start of the command line.
+    pub command: String,
     pub status: String,
     pub exit: Option<u32>,
+    /// The signal that killed the command, such as TERM.
+    pub signal: Option<String>,
     pub cancellation: String,
     pub elapsed_ms: u64,
     pub stdout_bytes: u64,
@@ -152,6 +182,7 @@ impl From<ssh_core::run::Progress> for ProgressResult {
         use ssh_core::run::{Cancellation, RunState};
         let (status, exit, partial) = match progress.state {
             RunState::Running => ("running", None, false),
+            RunState::Signaled { .. } => ("signaled", None, false),
             RunState::Exited { code } => ("exited", Some(code), false),
             RunState::Ended => ("ended", None, false),
             RunState::Refused => ("refused", None, false),
@@ -163,8 +194,10 @@ impl From<ssh_core::run::Progress> for ProgressResult {
         };
         Self {
             run: progress.run.as_str().to_owned(),
+            command: progress.command,
             status: status.to_owned(),
             exit,
+            signal: signal_of(progress.state),
             cancellation: match progress.cancellation {
                 Cancellation::NotRequested => "not_requested",
                 Cancellation::Requested => "requested",
@@ -203,37 +236,27 @@ pub struct SessionOpened {
     pub access_class: AccessClassArg,
 }
 
-/// What an agent is told about one of a command's streams.
-#[derive(Debug, Serialize, JsonSchema)]
-#[serde(tag = "kept", rename_all = "snake_case")]
-#[schemars(description = "Command output, or its size so far while the command runs.")]
-pub enum StreamOut {
-    /// Everything captured from the target. Bytes that are not UTF-8 are
-    /// replaced.
-    Text {
-        text: String,
-        /// True when the target produced more than the capture limit.
-        truncated: bool,
-        /// How much the target produced, including anything not captured.
-        bytes: u64,
-    },
-    /// Still arriving. How much so far, and nothing else yet: output is
-    /// delivered once, whole, when the command is over.
-    #[schemars(description = "Bytes produced so far. Output is released only after completion.")]
-    Pending { bytes: u64 },
+fn signal_of(state: ssh_core::run::RunState) -> Option<String> {
+    match state {
+        ssh_core::run::RunState::Signaled { signal } => Some(signal.to_string()),
+        _ => None,
+    }
 }
 
-impl StreamOut {
-    /// A stream from a command still going: how much, and nothing else.
-    const fn pending(stream: &ssh_core::run::Stream) -> Self {
-        Self::Pending {
-            bytes: stream.bytes,
-        }
-    }
+/// Everything captured from one of a command's streams. Bytes that are not
+/// UTF-8 are replaced.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StreamOut {
+    pub text: String,
+    /// True when the target produced more than the capture limit.
+    pub truncated: bool,
+    /// How much the target produced, including anything not captured.
+    pub bytes: u64,
+}
 
-    /// A stream from a run that has settled, with everything captured from it.
-    fn released(stream: &ssh_core::run::Stream) -> Self {
-        Self::Text {
+impl From<&ssh_core::run::Stream> for StreamOut {
+    fn from(stream: &ssh_core::run::Stream) -> Self {
+        Self {
             text: stream.text.clone(),
             truncated: stream.truncated,
             bytes: stream.bytes,
@@ -251,16 +274,18 @@ pub enum ExecResult {
     /// Only a command the target took and finished with is reported this way,
     /// so `ran` can be read as meaning what it says.
     #[schemars(
-        description = "Finished. Inspect exit: zero means success; null means no exit status was reported."
+        description = "Finished. Inspect exit: zero means success; null means no exit status was reported. signal names the signal that killed it."
     )]
     Ran {
         #[serde(skip_serializing_if = "Option::is_none")]
         file: Option<crate::transfer::Reference>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        info: Option<ssh_core::files::FileInfo>,
+        info: Option<Box<ssh_core::files::FileInfo>>,
         run: String,
         /// Absent when the command ended without the target reporting one.
         exit: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signal: Option<String>,
         stdout: StreamOut,
         stderr: StreamOut,
         why: String,
@@ -272,10 +297,9 @@ pub enum ExecResult {
     /// instruction — ask again, and do not send it a second time — so they are
     /// the same answer, and neither is `ran`.
     ///
-    /// Output is not released while a command is going; it is delivered once,
-    /// whole, at the end.
+    /// The output is what has arrived so far, and more may follow.
     #[schemars(
-        description = "Poll this run with ssh_poll. Do not repeat execution; output is not yet released."
+        description = "Poll this run with ssh_poll; do not repeat execution. Output is incomplete: it is what has arrived so far."
     )]
     StillRunning {
         run: String,
@@ -290,19 +314,25 @@ pub enum ExecResult {
     /// permitted this one — the target declined it.
     #[schemars(description = "The target explicitly declined to start the operation; nothing ran.")]
     NotStarted { run: String, why: String },
-    /// Nobody said whether it ran.
+    /// Nobody said how it ended, or whether it ran.
     ///
-    /// The connection ended without the target answering, producing output, or
-    /// reporting a status. The command may have run and may not have.
+    /// The connection was lost, or the channel closed, before the target said.
+    /// The command may have finished, failed, still be running, or never have
+    /// started. Output captured first is included.
     ///
     /// **Do not simply send it again.** Look at what it would have changed, or
     /// ask a human, before repeating anything that is not safe to do twice.
     /// This is reported rather than guessed at because both guesses are wrong
     /// in ways a caller cannot see.
     #[schemars(
-        description = "Execution is uncertain. Investigate the target or ask a human before repeating a consequential operation."
+        description = "The channel closed or the connection was lost before the target reported an ending. Output is what arrived first. Investigate the target or ask a human before repeating a consequential operation."
     )]
-    Unknown { run: String, why: String },
+    Unknown {
+        run: String,
+        stdout: StreamOut,
+        stderr: StreamOut,
+        why: String,
+    },
     /// Transfer failed with a bounded cause; uncertain remote writes must not be replayed.
     TransferFailed {
         run: String,
@@ -444,7 +474,8 @@ pub fn catalog() -> ListToolsResult {
                 "Execute an argument vector in the session account with agent-supplied intent. \
                  For awaiting_approval, present decide_at and resubmit the unchanged command and \
                  intent to collect the decision. For still_running, use ssh_poll. Inspect exit \
-                 after completion; investigate unknown outcomes before repeating execution.",
+                 and signal after completion; investigate unknown outcomes before repeating \
+                 execution. If a response is lost, find the run with ssh_progress.",
                 ToolAnnotations::new()
                     .read_only(false)
                     .destructive(true)
@@ -453,23 +484,14 @@ pub fn catalog() -> ListToolsResult {
             ),
             tool::<PollArgs, ExecResult>(
                 POLL,
-                "Ask again about a command that had not finished. Waits briefly \
-                 and returns the same shape as ssh_exec. A finished command is \
-                 delivered once: its result is recorded and released, so asking \
-                 again about a run you have already collected says it is \
-                 unknown. Keep what you were given.",
+                "Read a run without executing it again. Waits briefly for a running command, then \
+                 returns its output so far as still_running. A finished result can be read again \
+                 until the session ends or newer results need its memory; a dropped result says so. \
+                 One larger than the service's whole memory budget for results is returned only once. \
+                 Returns the same shape as ssh_exec.",
                 ToolAnnotations::new()
-                    // Nothing on the target changes, but the service does: this
-                    // is what hands a finished run's output over, and what then
-                    // lets go of it. Claiming idempotence would tell a client
-                    // the second call answers like the first, and it does not.
-                    .read_only(false)
-                    // Destructive of the one thing a caller came for. The
-                    // target is untouched, but the result exists once and this
-                    // is what spends it — a client that treats the call as free
-                    // to repeat after a lost response loses the output.
-                    .destructive(true)
-                    .idempotent(false)
+                    .read_only(true)
+                    .idempotent(true)
                     // What it reports is a command running on somebody else's
                     // machine. The bytes are held here by the time they are
                     // handed over, but they are not this service's news.
@@ -484,9 +506,9 @@ pub fn catalog() -> ListToolsResult {
                     .idempotent(false)
                     .open_world(true),
             ),
-            tool::<PollArgs, ProgressResult>(
+            tool::<ProgressArgs, ProgressAnswer>(
                 PROGRESS,
-                "Inspect an owned run immediately without collecting output. Counters do not expose stream contents. Collect the final result with ssh_poll.",
+                "Inspect a run immediately, or omit run to list the session's runs, newest first, after losing a response. Shows status and byte counts; read output with ssh_poll.",
                 ToolAnnotations::new()
                     .read_only(true)
                     .idempotent(true)
@@ -921,7 +943,44 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 Err(error) => without_an_outcome(&error),
             }
         }
-        PROGRESS | CANCEL => {
+        PROGRESS => {
+            let args: ProgressArgs = parse(arguments)?;
+            let session = session_named(&args.session)?;
+            check_session_account(
+                bastion,
+                principal,
+                &session,
+                &args.host,
+                &args.role,
+                args.access_class,
+            )
+            .await?;
+            let run = args
+                .run
+                .as_deref()
+                .map(RunId::parse)
+                .transpose()
+                .map_err(bad_request)?;
+            let principal = principal.clone();
+            let result = bastion
+                .blocking(move |state| match run {
+                    Some(run) => state
+                        .progress(&principal, &session, &run)
+                        .map(|progress| ProgressAnswer::Run(progress.into())),
+                    None => state.session_runs(&principal, &session).map(|runs| {
+                        ProgressAnswer::Session {
+                            runs: runs.into_iter().map(Into::into).collect(),
+                        }
+                    }),
+                })
+                .await
+                .and_then(|result| result);
+            match result {
+                Ok(answer) => ok(&answer),
+                Err(error) => without_an_outcome(&error),
+            }
+        }
+        CANCEL => {
             let args: PollArgs = parse(arguments)?;
             let session = session_named(&args.session)?;
             check_session_account(
@@ -934,16 +993,9 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
             )
             .await?;
             let run = RunId::parse(&args.run).map_err(bad_request)?;
-            let cancel = params.name.as_ref() == CANCEL;
             let principal = principal.clone();
             let result = bastion
-                .blocking(move |state| {
-                    if cancel {
-                        state.cancel(&principal, &session, &run)
-                    } else {
-                        state.progress(&principal, &session, &run)
-                    }
-                })
+                .blocking(move |state| state.cancel(&principal, &session, &run))
                 .await
                 .and_then(|result| result);
             match result {
@@ -1164,7 +1216,7 @@ pub(crate) fn download_reference(
     }
 }
 
-fn ran(outcome: &ssh_core::run::Outcome, why: String) -> ExecResult {
+fn ran(outcome: &ssh_core::run::Report, why: String) -> ExecResult {
     let mut result = reported(
         outcome.run(),
         outcome.state(),
@@ -1173,7 +1225,7 @@ fn ran(outcome: &ssh_core::run::Outcome, why: String) -> ExecResult {
         why,
     );
     if let ExecResult::Ran { file, info, .. } = &mut result {
-        *info = outcome.info().cloned();
+        *info = outcome.info().cloned().map(Box::new);
         *file = outcome.file().map(download_reference);
     }
     result
@@ -1230,7 +1282,12 @@ fn reported(
         RunState::Indeterminate => {
             return ExecResult::Unknown {
                 run: run.as_str().to_owned(),
-                why,
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                why: format!(
+                    "{why}; the channel closed or the connection was lost before the target said how the command ended, \
+                     so it may have finished, failed, still be running, or never have started"
+                ),
             };
         }
         // Not over, so not `ran`: a run still going may be producing output, or
@@ -1239,12 +1296,12 @@ fn reported(
         RunState::Running => {
             return ExecResult::StillRunning {
                 run: run.as_str().to_owned(),
-                stdout: StreamOut::pending(stdout),
-                stderr: StreamOut::pending(stderr),
-                why,
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                why: format!("{why}; still running, and this is only the output so far"),
             };
         }
-        RunState::Ended | RunState::Exited { .. } => {}
+        RunState::Ended | RunState::Exited { .. } | RunState::Signaled { .. } => {}
     }
     ExecResult::Ran {
         file: None,
@@ -1252,14 +1309,11 @@ fn reported(
         run: run.as_str().to_owned(),
         exit: match state {
             RunState::Exited { code } => Some(code),
-            RunState::Running
-            | RunState::Ended
-            | RunState::Refused
-            | RunState::Indeterminate
-            | RunState::TransferFailed { .. } => None,
+            _ => None,
         },
-        stdout: StreamOut::released(stdout),
-        stderr: StreamOut::released(stderr),
+        signal: signal_of(state),
+        stdout: stdout.into(),
+        stderr: stderr.into(),
         why,
     }
 }
@@ -1635,49 +1689,51 @@ mod tests {
             "grep: PRIVATE KEY",
             "aws_secret_access_key",
         ] {
-            let StreamOut::Text { text, .. } = StreamOut::released(&produced(output)) else {
-                panic!("output was not returned: {output}");
-            };
-            assert_eq!(text, output);
+            assert_eq!(StreamOut::from(&produced(output)).text, output);
         }
     }
 
-    /// Output is delivered once, whole. A command still running reports only how
-    /// much it has produced, so part of a stream is never mistaken for all of it.
+    /// Output is returned whatever became of the command, and an ending the
+    /// target did not report is never passed off as a completed run.
     #[test]
-    fn nothing_is_released_from_a_command_that_is_still_running() {
+    fn output_comes_with_every_ending_and_says_which_one_it_was() {
         use ssh_core::run::RunState;
-        let so_far = produced("first lines");
-
-        let rendered = serde_json::to_string(&reported(
-            &RunId::parse(MINTED_RUN).unwrap(),
-            RunState::Running,
-            &so_far,
-            &produced(""),
-            "permitted".to_owned(),
-        ))
-        .unwrap();
-
-        assert!(
-            !rendered.contains("first lines"),
-            "output was handed over before the stream was complete: {rendered}"
-        );
-        assert!(
-            rendered.contains("pending"),
-            "the caller was not told the output is still arriving: {rendered}"
-        );
-        // And a command still going is not reported as one that ran: the target
-        // may not have taken it at all, and `ran` has to keep meaning ran.
-        assert!(
-            rendered.contains("still_running") && !rendered.contains("\"outcome\":\"ran\""),
-            "a command still going was reported as one that ran: {rendered}"
-        );
-
-        // The same stream, once its run has settled, is released as it stands.
-        assert!(matches!(
-            StreamOut::released(&so_far),
-            StreamOut::Text { .. }
-        ));
+        let answer = |state| {
+            serde_json::to_value(reported(
+                &RunId::parse(MINTED_RUN).unwrap(),
+                state,
+                &produced("first lines"),
+                &produced(""),
+                "polled".to_owned(),
+            ))
+            .unwrap()
+        };
+        // As an audit record carries it, which is also how history reads it back.
+        let signaled =
+            serde_json::from_value(serde_json::json!({"state": "signaled", "signal": "KILL"}))
+                .unwrap();
+        for (state, outcome, signal, said) in [
+            (
+                RunState::Running,
+                "still_running",
+                None,
+                "only the output so far",
+            ),
+            (
+                RunState::Indeterminate,
+                "unknown",
+                None,
+                "the connection was lost",
+            ),
+            (signaled, "ran", Some("KILL"), ""),
+        ] {
+            let told = answer(state);
+            let text = |path| told.pointer(path).and_then(serde_json::Value::as_str);
+            assert_eq!(text("/outcome"), Some(outcome));
+            assert_eq!(text("/stdout/text"), Some("first lines"));
+            assert_eq!(text("/signal"), signal);
+            assert!(text("/why").unwrap().contains(said), "{told}");
+        }
     }
 
     /// A session identifier arrives as a string a caller typed, and the shape
@@ -1812,39 +1868,27 @@ mod tests {
     #[test]
     fn all_captured_output_is_returned_inline() {
         let captured = "line\n".repeat(ssh_core::run::Limits::default().output_bytes / 5);
-        let StreamOut::Text {
+        let StreamOut {
             text,
             truncated,
             bytes,
-        } = StreamOut::released(&produced(&captured))
-        else {
-            panic!("captured output was not returned");
-        };
+        } = StreamOut::from(&produced(&captured));
         assert_eq!(text, captured);
         assert!(!truncated);
         assert_eq!(bytes, captured.len() as u64);
     }
 
-    /// Polling hands over a finished command's result and then lets go of it,
-    /// so the second call does not answer like the first. A client told this is
-    /// idempotent would treat a lost response as safe to re-request, and get an
-    /// unknown-run error where the output used to be.
+    /// A client has to know that it may ask again after losing a response.
     #[test]
-    fn polling_is_annotated_as_delivering_once() {
+    fn polling_is_annotated_as_safe_to_repeat() {
         let poll = catalog()
             .tools
             .into_iter()
             .find(|tool| tool.name == POLL)
             .expect("ssh_poll is published");
         let annotations = poll.annotations.as_ref().expect("annotated");
-        assert_eq!(annotations.idempotent_hint, Some(false));
-        assert_eq!(annotations.read_only_hint, Some(false));
-        assert!(
-            poll.description
-                .as_ref()
-                .is_some_and(|said| said.contains("once")),
-            "the description does not say the result is delivered once"
-        );
+        assert_eq!(annotations.idempotent_hint, Some(true));
+        assert_eq!(annotations.read_only_hint, Some(true));
     }
 
     #[tokio::test]
@@ -1938,6 +1982,8 @@ mod tests {
         );
         let result = ok(&ExecResult::Unknown {
             run: "retained-run".to_owned(),
+            stdout: (&produced("")).into(),
+            stderr: (&produced("")).into(),
             why: "Investigate before repeating".to_owned(),
         })
         .unwrap();

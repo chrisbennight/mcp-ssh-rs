@@ -225,10 +225,9 @@ output directory belonging to that stopped process. Do not remove another live
 process's directory or user input files.
 
 SFTP work uses the existing run tracker, survives a cancelled MCP call, and can
-be polled with `ssh_poll`. Use `ssh_progress` for counters without collecting
-the result, or `ssh_cancel` to request cancellation. Cancelled uploads may have
-partial remote writes; inspect the outcome before retrying. File operations
-have a bounded runtime. Failure or
+be polled with `ssh_poll`. Use `ssh_progress` for counters, or `ssh_cancel` to
+request cancellation. Cancelled uploads may have partial remote writes; inspect
+the outcome before retrying. File operations have a bounded runtime. Failure or
 interruption can leave a direct remote upload partial. Staged replacement
 has the explicit behavior described above. An unknown result must be investigated before repeating an
 upload. The service never automatically replays a mutation.
@@ -244,22 +243,27 @@ order, including short reads; a slow consumer stops further requests once that
 window is occupied. Protocol framing and SSH have separate bounded buffers.
 Direct uploads retain the dependency writer's acknowledgement pipelining.
 Staged replacement uses bounded acknowledged writes before rename.
-See [local performance measurements](performance.md) for repeatable scheduling,
-backpressure, and polling fixtures.
+See [local performance measurements](performance.md) for repeatable scheduling
+and backpressure fixtures.
 
 ## Command output
 
-Completed command output is returned inline as text and does not use a byte
+Command output is returned inline as text and does not use a byte
 channel. Everything captured is returned. `MCP_SSH_OUTPUT_MAX_BYTES` sets how
 much is captured from each stream and defaults to 16 MiB (16777216). The result
 reports the total bytes produced and sets `truncated` when a command produced
 more than that. Bytes that are not valid UTF-8 are replaced, so inline text is
 not an exact copy of binary output.
 
-Captured output is held in memory until the result is collected, so size this
-setting with concurrent commands in mind. The audit record stores at most
-`MCP_SSH_AUDIT_OUTPUT_MAX_BYTES` of text per stream, 1 MiB by default, and marks
-a shorter copy as truncated. Output is returned and
+While a command runs, `ssh_poll` returns the output so far with the outcome
+`still_running`. A finished result can be read again until its session ends.
+Delivered results from all sessions share `MCP_SSH_DELIVERED_RESULTS_MAX_BYTES`
+(default 67108864 bytes); when they exceed it, the oldest are dropped and
+reading one says so. A result larger than the whole budget is delivered once.
+Results nobody has read are never dropped to make room and do not count toward
+that budget, so size both settings with concurrent commands in mind. The audit
+record stores at most `MCP_SSH_AUDIT_OUTPUT_MAX_BYTES` of text per stream, 1 MiB
+by default, and marks a shorter copy as truncated. Output is returned and
 recorded as produced; it is not checked for secrets.
 
 A gateway in front of this service must accept responses of this size. Results
