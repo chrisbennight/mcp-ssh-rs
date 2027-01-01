@@ -382,7 +382,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maximum_escaped_command_fits_the_control_envelope() {
+    async fn maximum_escaped_command_and_intent_fit_the_control_envelope() {
         // This reaches the command byte bound with JSON's longest byte escape.
         let largest = ssh_core::command::LINUX_COMMAND_BYTES;
         let args = vec!["\u{1}".repeat(largest - 2)];
@@ -395,7 +395,7 @@ mod tests {
             "params": {"name": "ssh_exec", "_meta": {"progressToken": "p".repeat(16 * 1024)}, "arguments": {
                 "host": "h".repeat(128), "role": "r".repeat(128),
                 "access_class": "privileged", "session": "s".repeat(256),
-                "intent": "\u{1}".repeat(512), "command": args,
+                "intent": "\u{1}".repeat(8192), "command": args,
             }},
         });
         let body = Body::from(serde_json::to_vec(&json).unwrap());

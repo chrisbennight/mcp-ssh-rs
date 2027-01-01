@@ -64,6 +64,7 @@ pub struct OpenSessionArgs {
     ///
     /// A human may be asked to approve work in this session, and this is what
     /// they are shown. "Investigating" is not a purpose.
+    /// At most 8192 bytes.
     pub purpose: String,
 }
 
@@ -107,6 +108,7 @@ pub struct ExecArgs {
     ///
     /// Written by the calling agent, shown to reviewers, and recorded for
     /// audit and advisory evaluation. It is not trusted user intent.
+    /// At most 8192 bytes.
     pub intent: String,
     /// The command, as a program followed by its arguments.
     ///
@@ -411,7 +413,7 @@ pub struct AccountEntry {
     pub access_class: AccessClassArg,
 }
 
-async fn check_session_account<C: Clock + 'static, S: CredentialSource>(
+fn check_session_account<C: Clock + 'static, S: CredentialSource>(
     bastion: &Bastion<C, S>,
     principal: &ssh_core::PrincipalId,
     session: &SessionId,
@@ -421,14 +423,8 @@ async fn check_session_account<C: Clock + 'static, S: CredentialSource>(
 ) -> Result<(), McpError> {
     let host = HostId::parse(host).map_err(bad_request)?;
     let role = RoleId::parse(role).map_err(bad_request)?;
-    let principal = principal.clone();
-    let session = session.clone();
     bastion
-        .blocking(move |state| {
-            state.check_session_account(&principal, &session, &host, &role, access_class.into())
-        })
-        .await
-        .map_err(bad_request)?
+        .check_session_account(principal, session, &host, &role, access_class.into())
         .map_err(bad_request)
 }
 
@@ -500,7 +496,7 @@ pub fn catalog() -> ListToolsResult {
             ),
             tool::<FileInfoArgs, ExecResult>(
                 FILE_INFO,
-                "Inspect remote metadata, list a directory, or compute a size-limited SHA-256 checksum without returning file contents. Follows symbolic links, as reading a file does; a listing shows links inside the directory as symlink. A listing too large for the output limit sets truncated. Uses session review and run tracking; poll still-running operations.",
+                "Inspect remote metadata, list a directory, or compute a SHA-256 checksum without returning file contents. Follows symbolic links, as reading a file does; a listing shows links inside the directory as symlink. A listing too large for the output limit sets truncated. Uses session review and run tracking; poll still-running operations.",
                 ToolAnnotations::new()
                     .read_only(false)
                     .destructive(false)
@@ -517,7 +513,7 @@ pub fn catalog() -> ListToolsResult {
             ),
             tool::<PollArgs, ProgressResult>(
                 CANCEL,
-                "Record an owned run cancellation request. Commands receive a TERM signal request; peer support and termination are not guaranteed. Transfers stop locally and remote writes may be partial. Inspect progress and collect with ssh_poll; do not repeat execution automatically.",
+                "Request cancellation of an owned run. Commands receive a TERM signal request; peer support and termination are not guaranteed. Transfers stop locally and remote writes may be partial. Inspect progress and collect with ssh_poll; do not repeat execution automatically.",
                 ToolAnnotations::new()
                     .read_only(false)
                     .destructive(true)
@@ -598,7 +594,7 @@ pub struct DownloadArgs {
     pub role: String,
     pub access_class: AccessClassArg,
     pub session: String,
-    /// Agent-supplied reason for accessing this file.
+    /// Agent-supplied reason for accessing this file. At most 8192 bytes.
     pub intent: String,
     /// Absolute path on the SSH target.
     pub path: String,
@@ -611,6 +607,7 @@ pub struct FileInfoArgs {
     pub role: String,
     pub access_class: AccessClassArg,
     pub session: String,
+    /// Agent-supplied reason for this request. At most 8192 bytes.
     pub intent: String,
     pub path: String,
     pub operation: ssh_core::files::InfoOperation,
@@ -623,7 +620,7 @@ pub struct UploadArgs<T = String> {
     pub role: String,
     pub access_class: AccessClassArg,
     pub session: String,
-    /// Agent-supplied reason for placing this file.
+    /// Agent-supplied reason for placing this file. At most 8192 bytes.
     pub intent: String,
     /// Absolute destination path on the SSH target.
     pub path: String,
@@ -768,8 +765,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let path = ssh_core::files::RemotePath::parse(&args.path).map_err(bad_request)?;
             let intent = CommandIntent::parse(&args.intent).map_err(bad_request)?;
             match bastion
@@ -793,8 +789,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let path = ssh_core::files::RemotePath::parse(&args.path).map_err(bad_request)?;
             let intent = CommandIntent::parse(&args.intent).map_err(bad_request)?;
             let store = files.ok_or_else(|| {
@@ -825,8 +820,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let path = ssh_core::files::RemotePath::parse(&args.path).map_err(bad_request)?;
             let intent = CommandIntent::parse(&args.intent).map_err(bad_request)?;
             let store = files.ok_or_else(|| {
@@ -943,8 +937,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let intent = CommandIntent::parse(&args.intent).map_err(bad_request)?;
             match bastion
                 .exec_intended(
@@ -972,8 +965,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let run = args
                 .run
                 .as_deref()
@@ -1009,15 +1001,9 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let run = RunId::parse(&args.run).map_err(bad_request)?;
-            let principal = principal.clone();
-            let result = bastion
-                .blocking(move |state| state.cancel(&principal, &session, &run))
-                .await
-                .and_then(|result| result);
-            match result {
+            match bastion.cancel(principal, &session, &run).await {
                 Ok(progress) => ok(&ProgressResult::from(progress)),
                 Err(error) => without_an_outcome(&error),
             }
@@ -1031,8 +1017,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             match bastion
                 .poll(
                     principal,
@@ -1055,8 +1040,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             match bastion
                 .close_session(principal, &session_named(&args.session)?)
                 .await
@@ -2155,6 +2139,26 @@ mod tests {
             .and_then(serde_json::Value::as_str)
             .expect("intent provenance is documented");
         assert!(intent_description.contains("not trusted user intent"));
+    }
+
+    #[test]
+    fn every_intent_and_purpose_states_its_size_limit() {
+        let files = crate::transfer::Transfers::new(
+            Arc::new(ssh_core::clock::TestClock::at(0)),
+            "https://ssh.example",
+        )
+        .unwrap();
+        let mut stated = 0;
+        for tool in catalog_with_files(Some(&files)).tools {
+            let schema = serde_json::to_value(&tool.input_schema).unwrap();
+            for field in ["intent", "purpose"] {
+                if let Some(field) = schema.pointer(&format!("/properties/{field}")) {
+                    assert!(field.to_string().contains("At most 8192 bytes"), "{field}");
+                    stated += 1;
+                }
+            }
+        }
+        assert_eq!(stated, 5);
     }
 
     /// A held answer points the caller's human at the page - when the

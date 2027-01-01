@@ -114,7 +114,6 @@ pub struct Limits {
     pub transfer_timeout: Duration,
     /// Bounded read-ahead for each SFTP download.
     pub download_window: crate::files::DownloadWindow,
-    pub checksum_bytes: u64,
     /// How long a caller waits before a run is handed back as still running.
     pub wait: Duration,
 }
@@ -126,7 +125,6 @@ impl Default for Limits {
             delivered_bytes: 64 << 20,
             transfer_timeout: Duration::from_secs(1800),
             download_window: crate::files::DownloadWindow::default(),
-            checksum_bytes: 64 << 20,
             wait: Duration::from_secs(30),
         }
     }
@@ -716,7 +714,6 @@ impl Runs {
         let transfer_timeout = self.limits.transfer_timeout;
         let download_window = self.limits.download_window;
         let transfer_bytes = Arc::clone(&live.transfer_bytes);
-        let checksum_bytes = self.limits.checksum_bytes;
         let listing_bytes = self.limits.output_bytes;
         let metrics = Arc::clone(&self.metrics);
         tokio::spawn(async move {
@@ -763,7 +760,6 @@ impl Runs {
                             &connection,
                             &path,
                             operation,
-                            checksum_bytes,
                             listing_bytes,
                             download_window,
                             transfer_bytes,
@@ -1126,7 +1122,7 @@ impl Runs {
             })
     }
 
-    /// Called only after the owner check and required cancellation record.
+    /// Called only after the owner check.
     pub(crate) fn cancel(&self, id: &RunId) -> Result<Progress, RunError> {
         let live = self
             .records

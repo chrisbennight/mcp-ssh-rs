@@ -2239,6 +2239,23 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_intent_and_purpose_can_be_read_back() {
+        let longest = "x".repeat(8192);
+        for event in [
+            serde_json::json!({
+                "event": "session_opened", "purpose": longest, "access_class": "privileged"
+            }),
+            serde_json::json!({
+                "event": "decided", "operation": "execute", "agent_intent": longest,
+                "argv": ["true"], "program": "true", "access_class": "privileged",
+                "purpose": longest, "verdict": "permit", "policies": []
+            }),
+        ] {
+            assert!(validate_event(&event).is_ok());
+        }
+    }
+
+    #[test]
     fn lossy_output_expansion_within_the_bounded_response_is_valid() {
         let recorded = serde_json::json!({
             "kind": "kept",

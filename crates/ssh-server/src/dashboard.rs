@@ -1724,6 +1724,16 @@ where
             ),
         )
             .into_response(),
+        Err(MediationError::SessionEndNotRecorded(why)) => {
+            tracing::error!(%why, session = %id, "a session was ended without its audit record");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                message_html(&format!(
+                    "The session has ended, but this is not in the audit record, because {why}."
+                )),
+            )
+                .into_response()
+        }
         Err(why) => {
             tracing::error!(%why, session = %id, "operator session termination failed");
             (

@@ -99,7 +99,7 @@ fn new_identifier() -> String {
 pub struct Purpose(String);
 
 /// Longest purpose accepted.
-const PURPOSE_MAX: usize = 512;
+const PURPOSE_MAX: usize = 8 * 1024;
 
 impl Purpose {
     pub fn parse(raw: &str) -> Result<Self, PurposeError> {

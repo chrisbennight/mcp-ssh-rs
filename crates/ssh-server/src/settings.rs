@@ -57,7 +57,6 @@ pub struct Settings {
     pub approval: Windows,
     pub waiting_per_session: usize,
     pub download_window: ssh_core::files::DownloadWindow,
-    pub checksum_bytes: u64,
     /// Bytes captured from each command output stream.
     pub output_bytes: usize,
     pub audit_output_bytes: usize,
@@ -130,7 +129,6 @@ impl std::fmt::Debug for Settings {
         f.debug_struct("Settings")
             .field("sessions_per_principal", &self.sessions_per_principal)
             .field("download_window", &self.download_window)
-            .field("checksum_bytes", &self.checksum_bytes)
             .field("output_bytes", &self.output_bytes)
             .field("audit_output_bytes", &self.audit_output_bytes)
             .field("delivered_bytes", &self.delivered_bytes)
@@ -165,7 +163,6 @@ impl Settings {
     pub const REFERENCE_VAR: &'static str = "MCP_SSH_FILE_REFERENCE_SECONDS";
     pub const SLOTS_VAR: &'static str = "MCP_SSH_FILE_SLOTS";
     pub const SLOTS_PER_PRINCIPAL_VAR: &'static str = "MCP_SSH_FILE_SLOTS_PER_PRINCIPAL";
-    pub const CHECKSUM_BYTES_VAR: &'static str = "MCP_SSH_CHECKSUM_MAX_BYTES";
     pub const OUTPUT_BYTES_VAR: &'static str = "MCP_SSH_OUTPUT_MAX_BYTES";
     pub const AUDIT_OUTPUT_BYTES_VAR: &'static str = "MCP_SSH_AUDIT_OUTPUT_MAX_BYTES";
     pub const DELIVERED_BYTES_VAR: &'static str = "MCP_SSH_DELIVERED_RESULTS_MAX_BYTES";
@@ -497,12 +494,6 @@ impl Settings {
             .ok_or(SettingsError::Unusable {
                 var: Self::SFTP_READ_AHEAD_VAR,
             })?;
-        let checksum_bytes = positive(&lookup, Self::CHECKSUM_BYTES_VAR, 64 << 20)?;
-        if checksum_bytes > i64::MAX as u64 {
-            return Err(SettingsError::Unusable {
-                var: Self::CHECKSUM_BYTES_VAR,
-            });
-        }
         let output_bytes = usize::try_from(positive(
             &lookup,
             Self::OUTPUT_BYTES_VAR,
@@ -532,7 +523,6 @@ impl Settings {
             session_lifetime,
             approval,
             waiting_per_session: count(&lookup, Self::WAITING_VAR, defaults.waiting_per_session)?,
-            checksum_bytes,
             output_bytes,
             audit_output_bytes,
             delivered_bytes,
@@ -579,7 +569,6 @@ impl Settings {
         bounds.waiting_per_session = self.waiting_per_session;
         bounds.run.transfer_timeout = self.transfers.timeout;
         bounds.run.download_window = self.download_window;
-        bounds.run.checksum_bytes = self.checksum_bytes;
         bounds.run.output_bytes = self.output_bytes;
         bounds.audit_output_bytes = self.audit_output_bytes;
         bounds.run.delivered_bytes = self.delivered_bytes;
@@ -863,25 +852,11 @@ mod tests {
     }
 
     #[test]
-    fn checksum_limit_defaults_and_reaches_the_run_budget() {
-        for (configured, expected) in [(None, 64 << 20), (Some("16"), 16)] {
+    fn a_leftover_checksum_limit_does_not_stop_startup() {
+        for value in ["16", "0", "unlimited"] {
             let mut vars = standalone();
-            if let Some(value) = configured {
-                vars.insert(Settings::CHECKSUM_BYTES_VAR, value.to_owned());
-            }
-            assert_eq!(
-                Settings::from_lookup(read(&vars))
-                    .unwrap()
-                    .bounds()
-                    .run
-                    .checksum_bytes,
-                expected
-            );
-        }
-        for invalid in ["0", "-1", "18446744073709551615"] {
-            let mut vars = standalone();
-            vars.insert(Settings::CHECKSUM_BYTES_VAR, invalid.to_owned());
-            assert!(Settings::from_lookup(read(&vars)).is_err());
+            vars.insert("MCP_SSH_CHECKSUM_MAX_BYTES", value.to_owned());
+            assert!(Settings::from_lookup(read(&vars)).is_ok(), "{value}");
         }
     }
 

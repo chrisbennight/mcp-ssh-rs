@@ -1,7 +1,8 @@
 # Outbound connections
 
-Token signing-key discovery, approval notifications, and Loki history reads
-accept HTTP and HTTPS. Use HTTPS when a connection crosses an untrusted network.
+Token signing-key discovery, approval notifications, Loki history reads, and
+[S3 storage](file-transfers.md#temporary-s3-links) accept HTTP and HTTPS.
+Use HTTPS when a connection crosses an untrusted network.
 Plain HTTP remains available for a protected internal hop or local testing.
 This does not add TLS termination to the service's incoming HTTP listener.
 

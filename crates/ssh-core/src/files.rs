@@ -294,16 +294,6 @@ pub(crate) async fn download(
     sink: &dyn crate::transfer::DownloadSink,
     window: DownloadWindow,
 ) -> Result<crate::action::FileIdentity, FileError> {
-    download_bounded(connection, path, sink, window, None).await
-}
-
-async fn download_bounded(
-    connection: &Connection,
-    path: &RemotePath,
-    sink: &dyn crate::transfer::DownloadSink,
-    window: DownloadWindow,
-    read_limit: Option<u64>,
-) -> Result<crate::action::FileIdentity, FileError> {
     let mut sftp = RawSftpSession::new(binary_stream(connection).await?);
     let version = sftp.init().await.map_err(|source| unavailable(&source))?;
     let mut chunk_bytes = download::CHUNK_BYTES;
@@ -341,9 +331,6 @@ async fn download_bounded(
         let mut reader =
             download::Reader::new(Arc::clone(&sftp), handle, chunk_bytes, window.requests())
                 .map_err(|_| Failure::RemoteIo)?;
-        if let Some(limit) = read_limit {
-            reader = reader.bounded(limit);
-        }
         let received = sink.receive(&mut reader).await;
         // The sink only learns that its stream broke. The reader knows why.
         let received = received.map_err(|error| match reader.failure.take() {
@@ -1045,7 +1032,6 @@ mod tests {
             &connection,
             &path("/binary"),
             InfoOperation::Stat,
-            64,
             1 << 20,
             DownloadWindow::default(),
             observed.clone(),
@@ -1066,7 +1052,6 @@ mod tests {
             &connection,
             &path("/link-directory"),
             InfoOperation::List,
-            64,
             1 << 20,
             DownloadWindow::default(),
             observed.clone(),
@@ -1084,7 +1069,6 @@ mod tests {
             &connection,
             &path("/many"),
             InfoOperation::List,
-            64,
             1000,
             DownloadWindow::default(),
             observed.clone(),
@@ -1099,7 +1083,6 @@ mod tests {
             &connection,
             &path("/binary"),
             InfoOperation::Checksum,
-            11,
             1 << 20,
             DownloadWindow::default(),
             observed.clone(),
@@ -1115,26 +1098,10 @@ mod tests {
             }
         );
         assert_eq!(observed.load(std::sync::atomic::Ordering::Relaxed), 11);
-        assert_eq!(
-            inspect(
-                &connection,
-                &path("/binary"),
-                InfoOperation::Checksum,
-                10,
-                1 << 20,
-                DownloadWindow::default(),
-                observed.clone()
-            )
-            .await
-            .unwrap_err()
-            .cause,
-            Failure::TooLarge
-        );
         let through_link = inspect(
             &connection,
             &path("/many/a-link"),
             InfoOperation::Stat,
-            64,
             1 << 20,
             DownloadWindow::default(),
             observed.clone(),
@@ -1158,7 +1125,6 @@ mod tests {
             &connection,
             &path("/many"),
             InfoOperation::Checksum,
-            64,
             1 << 20,
             DownloadWindow::default(),
             observed,
@@ -1638,6 +1604,73 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[tokio::test]
+    async fn a_checksum_is_limited_by_the_transfer_timeout_and_not_by_size() {
+        use crate::clock::TestClock;
+        use crate::run::{Limits, RunState, Runs};
+        let bytes = (64 << 20) + 1;
+        let root = scratch();
+        std::fs::File::create(root.join("large"))
+            .unwrap()
+            .set_len(bytes)
+            .unwrap();
+        let connection = Arc::new(served(&root).await);
+        let session = crate::session::SessionStore::new(
+            TestClock::at(1000),
+            crate::session::Lifetime {
+                idle: 10000,
+                max: 60000,
+                grace: 5000,
+            },
+            1,
+        )
+        .open(
+            crate::PrincipalId::parse("alice").unwrap(),
+            HostId::parse("testhost").unwrap(),
+            RoleId::parse("readonly").unwrap(),
+            crate::session::Purpose::parse("checksum a large file").unwrap(),
+            crate::AccessClass::ReadOnly,
+        )
+        .unwrap();
+        let ledger = crate::audit::Ledger::new(TestClock::at(1000));
+        for timeout in [Limits::default().transfer_timeout, Duration::from_millis(1)] {
+            let action =
+                crate::action::Action::file_info(path("/large"), InfoOperation::Checksum).unwrap();
+            let decision = crate::policy::Engine::new(crate::policy::ReviewMode::Disabled)
+                .decide_action(&session, action);
+            let intent = crate::command::CommandIntent::parse("checksum a large file").unwrap();
+            let receipt = ledger.record_intent(decision, intent).unwrap();
+            let outcome = Runs::new(Limits {
+                transfer_timeout: timeout,
+                wait: Duration::from_secs(120),
+                ..Limits::default()
+            })
+            .transfer(
+                connection.clone(),
+                receipt.into_parts().1.unwrap(),
+                crate::transfer::Payload::FileInfo,
+            )
+            .await
+            .unwrap();
+            if timeout == Limits::default().transfer_timeout {
+                assert!(
+                    matches!(outcome.info(), Some(FileInfo::Checksum { bytes: read, .. }) if *read == bytes),
+                    "{:?}",
+                    outcome.state()
+                );
+            } else {
+                assert_eq!(
+                    outcome.state(),
+                    RunState::TransferFailed {
+                        cause: Failure::TimedOut,
+                        remote_write_may_be_partial: false
+                    }
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// An upload source is released only by a write that reached the target,
     /// and by the transfer itself: a caller that stopped waiting does not keep
     /// it held. A failed write keeps the source for an investigated retry.
@@ -1956,7 +1989,6 @@ mod tests {
             &connection,
             &path("/app/"),
             InfoOperation::List,
-            64,
             1 << 20,
             DownloadWindow::default(),
             Arc::default(),

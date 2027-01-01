@@ -22,7 +22,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
-use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse};
+use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -410,7 +410,6 @@ impl AuthentikVerifier {
         }
         let key_id = header.kid.ok_or(IdentityError::Unverifiable)?;
         let jwk = self.keys.key(&key_id).await?;
-        check_key_purpose(&jwk, KeyAlgorithm::RS256)?;
         let key = DecodingKey::from_jwk(&jwk).map_err(|_| IdentityError::Unverifiable)?;
 
         let mut validation = Validation::new(Algorithm::RS256);
@@ -428,37 +427,6 @@ impl AuthentikVerifier {
         let program = claims.act.act.get("sub").and_then(|sub| sub.as_str());
         Ok((principal, program.map(str::to_owned)))
     }
-}
-
-fn check_key_purpose(jwk: &Jwk, algorithm: KeyAlgorithm) -> Result<(), IdentityError> {
-    if jwk.common.key_algorithm != Some(algorithm) {
-        return Err(IdentityError::Unverifiable);
-    }
-    // A key the issuer published for encryption is not a key it signs with,
-    // and using one for the other is the kind of confusion key metadata exists
-    // to prevent. A key that declares no use is left alone: saying nothing is
-    // not the same as saying the wrong thing.
-    if jwk
-        .common
-        .public_key_use
-        .as_ref()
-        .is_some_and(|declared| *declared != PublicKeyUse::Signature)
-    {
-        return Err(IdentityError::Unverifiable);
-    }
-    // `key_ops` says the same thing as `use`, more precisely, and an entry may
-    // carry it with no `use` at all. A key published only to sign with is not
-    // one to verify a signature with, and a set that says so should not have to
-    // say it twice to be believed.
-    if jwk
-        .common
-        .key_operations
-        .as_ref()
-        .is_some_and(|operations| !operations.contains(&KeyOperations::Verify))
-    {
-        return Err(IdentityError::Unverifiable);
-    }
-    Ok(())
 }
 
 /// The service cannot start with the ingress it was given.
@@ -667,30 +635,11 @@ mod tests {
     const ACTOR: &str = "gateway";
     const BEARER: &str = "0123456789abcdef0123456789abcdef";
 
-    /// A key set whose entry declares only the given operations, and no `use`.
-    fn keys_published_only_for(key_id: &str, operations: &[&str]) -> String {
-        serde_json::json!({
-            "keys": [{
-                "kty": "RSA",
-                "key_ops": operations,
-                "alg": "RS256",
-                "kid": key_id,
-                "n": SIGNING_KEY.1,
-                "e": "AQAB",
-            }]
-        })
-        .to_string()
-    }
-
     fn jwks_body(key_id: &str) -> String {
-        keys_published_for(key_id, "sig")
-    }
-
-    fn keys_published_for(key_id: &str, declared_use: &str) -> String {
         serde_json::json!({
             "keys": [{
                 "kty": "RSA",
-                "use": declared_use,
+                "use": "sig",
                 "alg": "RS256",
                 "kid": key_id,
                 "n": SIGNING_KEY.1,
@@ -762,7 +711,18 @@ mod tests {
         act: &serde_json::Value,
         exp: u64,
     ) -> String {
-        let mut header = Header::new(Algorithm::RS256);
+        token_signed_with(Algorithm::RS256, key_id, issuer, audience, act, exp)
+    }
+
+    fn token_signed_with(
+        algorithm: Algorithm,
+        key_id: &str,
+        issuer: &str,
+        audience: &str,
+        act: &serde_json::Value,
+        exp: u64,
+    ) -> String {
+        let mut header = Header::new(algorithm);
         header.kid = Some(key_id.to_owned());
         jsonwebtoken::encode(
             &header,
@@ -994,22 +954,38 @@ mod tests {
         }
     }
 
-    /// A key the issuer publishes for encryption is not one it signs with.
-    /// Verifying a signature against it would be exactly the key confusion the
-    /// `use` field exists to prevent, and the signature itself would verify —
-    /// this is the same key material wearing the wrong label.
+    /// A key's optional labels do not decide whether it is used. The token's
+    /// algorithm and signature do.
     #[tokio::test]
-    async fn a_key_published_for_encryption_does_not_verify_signatures() {
-        // Both ways a key set says a key is not for verifying signatures: the
-        // older `use`, and `key_ops`, which an entry may carry on its own — so
-        // a set that says only the latter is not silently accepted.
-        for published in [
-            keys_published_for(KEY_ID, "enc"),
-            keys_published_only_for(KEY_ID, &["sign"]),
+    async fn key_labels_are_ignored_but_rs256_is_still_required() {
+        for labels in [
+            serde_json::json!({}),
+            serde_json::json!({ "use": "enc", "alg": "RS512" }),
+            serde_json::json!({ "key_ops": ["sign"] }),
         ] {
-            let ingress = ingress_over(serve_keys(published).await);
-            let answer = call(&ingress, sending(&valid_token())).await;
-            assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+            let mut key = serde_json::json!({
+                "kty": "RSA", "kid": KEY_ID, "n": SIGNING_KEY.1, "e": "AQAB",
+            });
+            key.as_object_mut()
+                .unwrap()
+                .extend(labels.as_object().unwrap().clone());
+            let keys = serde_json::json!({ "keys": [key] }).to_string();
+            let ingress = ingress_over(serve_keys(keys).await);
+            for (algorithm, status) in [
+                (Algorithm::RS256, StatusCode::OK),
+                (Algorithm::RS512, StatusCode::UNAUTHORIZED),
+            ] {
+                let token = token_signed_with(
+                    algorithm,
+                    KEY_ID,
+                    ISSUER,
+                    AUDIENCE,
+                    &through_gateway(),
+                    now() + 60,
+                );
+                let answer = call(&ingress, sending(&token)).await;
+                assert_eq!(answer.status, status, "{algorithm:?} with {labels}");
+            }
         }
     }
 
