@@ -190,7 +190,8 @@ pub struct Session {
     opened_at: Millis,
     last_used: Millis,
     lifetime: Lifetime,
-    /// Whether a command was running when last noted, and when that was.
+    /// Whether a command was running when last noted, and the latest it can
+    /// have ended.
     working: bool,
     worked_at: Millis,
 }
@@ -517,10 +518,13 @@ impl<C: Clock> SessionStore<C> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.clock.now();
         for held in sessions.values_mut() {
-            held.working = working.contains(&held.id);
-            if held.working {
+            let working = working.contains(&held.id);
+            // Also when it has just stopped: it may have ended only now, and its
+            // owner is promised the whole time to read the result.
+            if working || held.working {
                 held.worked_at = now;
             }
+            held.working = working;
         }
     }
 
@@ -1335,6 +1339,23 @@ mod tests {
 
         store.note_work(&HashSet::new());
         assert!(store.reserve(principal("alice")).is_ok());
+    }
+
+    /// Nobody may have looked since long before the command ended.
+    #[test]
+    fn an_expired_session_is_remembered_from_when_its_command_is_seen_to_end() {
+        let store = SessionStore::new(TestClock::at(1_000), LIFETIME, 1);
+        let session = open(&store, "alice");
+        store.note_work(&HashSet::from([session.id.clone()]));
+        store.clock.advance(LIFETIME.max + LIFETIME.grace);
+
+        store.note_work(&HashSet::new());
+        store.clock.advance(LIFETIME.grace - 1);
+        store.sweep();
+        assert!(store.remembers(&session.id));
+        store.clock.advance(1);
+        store.sweep();
+        assert!(!store.remembers(&session.id));
     }
 
     #[test]
