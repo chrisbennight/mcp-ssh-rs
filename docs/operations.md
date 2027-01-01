@@ -70,11 +70,15 @@ loopback for a local setup. Use authenticated TLS termination for remote access,
 with a protected hop to the service. Restrict access to container environments
 and the host's Docker socket because they expose deployment credentials.
 
-`MCP_SSH_AUTH_MODE=gateway` explicitly enables signed gateway identity. It requires
-`MCP_SSH_GATEWAY_BEARER_CURRENT`, `MCP_SSH_IDENTITY_JWKS_URL`, and
-`MCP_SSH_IDENTITY_ISSUER`. Configure `MCP_SSH_PROXY_BEARER_CURRENT` only when
-using the separately authenticated operator surface. The gateway supplies
-an EdDSA-signed `x-mcp-identity` assertion for audience `mcp-ssh-rs` and its
+`MCP_SSH_AUTH_MODE=gateway` enables sign-in through a gateway. It requires
+`MCP_SSH_GATEWAY_BEARER_CURRENT`. Callers that send only this bearer all count
+as one caller, `shared-key`, and share its sessions and session limit. To also
+accept signed gateway identity, set both `MCP_SSH_IDENTITY_JWKS_URL` and
+`MCP_SSH_IDENTITY_ISSUER`. An `x-mcp-identity` header that does not verify is
+refused, as is any such header when they are unset. Configure
+`MCP_SSH_PROXY_BEARER_CURRENT` only when using the separately authenticated
+operator surface. The gateway sends an EdDSA-signed `x-mcp-identity` assertion
+for audience `mcp-ssh-rs` with its
 service bearer. The authenticated dashboard proxy supplies its separate bearer
 and the operator identity header configured by `MCP_SSH_OPERATOR_HEADER`
 (default `x-mcp-operator`), stripping caller-supplied identity headers first.
