@@ -268,7 +268,7 @@ impl From<Asked> for Pending {
             operation: asked.operation.as_str().to_owned(),
             id: asked.id.as_str().to_owned(),
             session: asked.session.as_str().to_owned(),
-            principal: asked.principal.as_str().to_owned(),
+            principal: visible(asked.principal.as_str()),
             host: asked.host.as_str().to_owned(),
             role: asked.role.as_str().to_owned(),
             purpose: visible(asked.purpose.as_str()),
@@ -278,7 +278,7 @@ impl From<Asked> for Pending {
             command: asked
                 .command
                 .iter()
-                .map(|arg| visible_output(arg))
+                .map(|arg| visible_argument(arg))
                 .collect(),
             age: String::new(),
             deadline: String::new(),
@@ -332,9 +332,18 @@ fn shows_nothing(ch: char) -> bool {
                 | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}'))
 }
 
-/// `visible` for text whose line breaks are displayed: output and arguments.
+/// `visible` for text whose line breaks are displayed.
 fn visible_output(text: &str) -> String {
     text.split('\n').map(visible).collect::<Vec<_>>().join("\n")
+}
+
+/// `visible_output` for one argument. A final line break has nothing after it
+/// to move down, so it is shown as a code.
+fn visible_argument(text: &str) -> String {
+    match text.strip_suffix('\n') {
+        Some(body) => format!("{}\\u{{a}}", visible_output(body)),
+        None => visible_output(text),
+    }
 }
 
 const fn access_class_name(access_class: AccessClass) -> &'static str {
@@ -888,7 +897,7 @@ fn wire_argv(event: &serde_json::Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str)
-        .map(visible_output)
+        .map(visible_argument)
         .collect()
 }
 
@@ -2735,6 +2744,7 @@ mod tests {
         );
         request.agent_intent =
             ssh_core::command::CommandIntent::parse("do what looks\u{2067}safe").unwrap();
+        request.principal = PrincipalId::parse("agent\u{200b}clawde").unwrap();
         let rendered = page(vec![request]);
         for raw in ['\u{202e}', '\u{200b}', '\u{2066}', '\u{2067}'] {
             assert!(
@@ -2746,6 +2756,7 @@ mod tests {
         assert!(rendered.contains("evil\\u{202e}txt.\\u{200b}sh"));
         assert!(rendered.contains("looks\\u{2066}fine"));
         assert!(rendered.contains("looks\\u{2067}safe"));
+        assert!(rendered.contains("agent\\u{200b}clawde"));
     }
 
     #[test]
@@ -2804,6 +2815,7 @@ mod tests {
         assert_ne!(one_argument, two_arguments);
         assert_eq!(one_argument.matches("<li>").count(), 3);
         assert!(one_argument.contains("<li>a\nb</li>"));
+        assert!(page(vec![asked(&["cat", "a\n"])]).contains("<li>a\\u{a}</li>"));
         assert!(activity::preview(&["a\nb".to_owned()], "execute").contains("a\\u{a}b"));
         assert_eq!(two_arguments.matches("<li>").count(), 4);
     }

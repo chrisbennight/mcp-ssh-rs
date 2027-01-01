@@ -1539,7 +1539,7 @@ pub enum ReadError {
     Unavailable,
     #[error("the log service answered with HTTP status {0}")]
     Rejected(u16),
-    #[error("the log service did not answer in time")]
+    #[error("the saved-history query did not finish in time")]
     TimedOut,
     #[error("another saved-history query is still running")]
     Busy,
