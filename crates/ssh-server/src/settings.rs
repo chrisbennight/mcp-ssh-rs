@@ -13,6 +13,8 @@ use std::sync::Arc;
 use ssh_core::PrincipalId;
 use ssh_core::approval::Windows;
 use ssh_core::audit::RECORDED_OUTPUT_BYTES;
+use ssh_core::clock::Millis;
+use ssh_core::command::LINUX_COMMAND_BYTES;
 use ssh_core::mediate::Bounds;
 use ssh_core::run::Limits;
 use ssh_core::session::Lifetime;
@@ -49,6 +51,11 @@ pub struct EvaluatorSettings {
 /// them, so only its presence is shown.
 pub struct Settings {
     pub sessions_per_principal: usize,
+    /// Longest command, in bytes after quoting.
+    pub command_bytes: usize,
+    pub session_lifetime: Millis,
+    pub approval: Windows,
+    pub waiting_per_session: usize,
     pub download_window: ssh_core::files::DownloadWindow,
     pub checksum_bytes: u64,
     /// Bytes captured from each command output stream.
@@ -150,6 +157,14 @@ impl Settings {
 
     pub const SESSIONS_PER_PRINCIPAL_VAR: &'static str = "MCP_SSH_SESSIONS_PER_PRINCIPAL";
     pub const DEFAULT_SESSIONS_PER_PRINCIPAL: usize = 32;
+    pub const COMMAND_BYTES_VAR: &'static str = "MCP_SSH_COMMAND_MAX_BYTES";
+    pub const SESSION_LIFETIME_VAR: &'static str = "MCP_SSH_SESSION_LIFETIME_SECONDS";
+    pub const DECISION_VAR: &'static str = "MCP_SSH_APPROVAL_DECISION_SECONDS";
+    pub const COLLECTION_VAR: &'static str = "MCP_SSH_APPROVAL_COLLECTION_SECONDS";
+    pub const WAITING_VAR: &'static str = "MCP_SSH_APPROVALS_WAITING_PER_SESSION";
+    pub const REFERENCE_VAR: &'static str = "MCP_SSH_FILE_REFERENCE_SECONDS";
+    pub const SLOTS_VAR: &'static str = "MCP_SSH_FILE_SLOTS";
+    pub const SLOTS_PER_PRINCIPAL_VAR: &'static str = "MCP_SSH_FILE_SLOTS_PER_PRINCIPAL";
     pub const CHECKSUM_BYTES_VAR: &'static str = "MCP_SSH_CHECKSUM_MAX_BYTES";
     pub const OUTPUT_BYTES_VAR: &'static str = "MCP_SSH_OUTPUT_MAX_BYTES";
     pub const AUDIT_OUTPUT_BYTES_VAR: &'static str = "MCP_SSH_AUDIT_OUTPUT_MAX_BYTES";
@@ -481,8 +496,7 @@ impl Settings {
         }
         let defaults = crate::transfer::TransferSettings::default();
         let max_bytes = positive(&lookup, Self::MAX_TRANSFER_VAR, defaults.max_bytes)?;
-        // Network/local outputs and local snapshots each reserve a full allowance.
-        if max_bytes.checked_mul(32).is_none() || max_bytes > i64::MAX as u64 {
+        if max_bytes > i64::MAX as u64 {
             return Err(SettingsError::Unusable {
                 var: Self::MAX_TRANSFER_VAR,
             });
@@ -501,7 +515,47 @@ impl Settings {
             max_bytes,
             timeout: std::time::Duration::from_secs(seconds),
             staging: optional(&lookup, Self::STAGING_VAR)?.map_or(defaults.staging, PathBuf::from),
+            reference_life: millis(&lookup, Self::REFERENCE_VAR, defaults.reference_life)?,
+            slots: count(&lookup, Self::SLOTS_VAR, defaults.slots)?,
+            slots_per_principal: count(
+                &lookup,
+                Self::SLOTS_PER_PRINCIPAL_VAR,
+                defaults.slots_per_principal,
+            )?,
         };
+        if transfers.slots_per_principal > transfers.slots {
+            return Err(SettingsError::Contradictory {
+                var: Self::SLOTS_PER_PRINCIPAL_VAR,
+                value: transfers.slots_per_principal as u64,
+                needs: "at most",
+                other: Self::SLOTS_VAR,
+                bound: transfers.slots as u64,
+            });
+        }
+        let defaults = bounds();
+        let session_lifetime = millis(&lookup, Self::SESSION_LIFETIME_VAR, defaults.lifetime.max)?;
+        let approval = Windows {
+            decide_within: millis(&lookup, Self::DECISION_VAR, defaults.approval.decide_within)?,
+            redeem_within: millis(
+                &lookup,
+                Self::COLLECTION_VAR,
+                defaults.approval.redeem_within,
+            )?,
+        };
+        // An approval is decided and collected inside one session, so a shorter
+        // session would end while its approval could still be used.
+        let approval_life = approval
+            .decide_within
+            .saturating_add(approval.redeem_within);
+        if review != ssh_core::policy::ReviewMode::Disabled && session_lifetime < approval_life {
+            return Err(SettingsError::Contradictory {
+                var: Self::SESSION_LIFETIME_VAR,
+                value: session_lifetime / 1_000,
+                needs: "at least",
+                other: "MCP_SSH_APPROVAL_DECISION_SECONDS plus MCP_SSH_APPROVAL_COLLECTION_SECONDS",
+                bound: approval_life / 1_000,
+            });
+        }
         let file_origin = optional_url(&lookup, Self::FILE_ORIGIN_VAR, &["http", "https"])?;
         let s3 = crate::transfer::s3::Storage::configure(&lookup, transfers.timeout)?;
         if s3.is_some() && file_origin.is_none() {
@@ -551,6 +605,10 @@ impl Settings {
             var: Self::DELIVERED_BYTES_VAR,
         })?;
         Ok(Self {
+            command_bytes: count(&lookup, Self::COMMAND_BYTES_VAR, defaults.command_bytes)?,
+            session_lifetime,
+            approval,
+            waiting_per_session: count(&lookup, Self::WAITING_VAR, defaults.waiting_per_session)?,
             checksum_bytes,
             output_bytes,
             audit_output_bytes,
@@ -591,6 +649,11 @@ impl Settings {
     pub fn bounds(&self) -> Bounds {
         let mut bounds = bounds();
         bounds.sessions_per_principal = self.sessions_per_principal;
+        bounds.command_bytes = self.command_bytes;
+        bounds.lifetime.idle = self.session_lifetime;
+        bounds.lifetime.max = self.session_lifetime;
+        bounds.approval = self.approval;
+        bounds.waiting_per_session = self.waiting_per_session;
         bounds.run.transfer_timeout = self.transfers.timeout;
         bounds.run.download_window = self.download_window;
         bounds.run.checksum_bytes = self.checksum_bytes;
@@ -656,6 +719,24 @@ where
     }
 }
 
+fn count<F>(lookup: &F, var: &'static str, default: usize) -> Result<usize, SettingsError>
+where
+    F: Fn(&'static str) -> Result<String, VarError>,
+{
+    usize::try_from(positive(lookup, var, default as u64)?)
+        .map_err(|_| SettingsError::Unusable { var })
+}
+
+/// A setting in whole seconds, held in the milliseconds the clock counts.
+fn millis<F>(lookup: &F, var: &'static str, default: Millis) -> Result<Millis, SettingsError>
+where
+    F: Fn(&'static str) -> Result<String, VarError>,
+{
+    positive(lookup, var, default / 1_000)?
+        .checked_mul(1_000)
+        .ok_or(SettingsError::Unusable { var })
+}
+
 fn bearer_pair(
     current: Option<String>,
     previous: Option<String>,
@@ -687,6 +768,7 @@ fn bearer_pair(
 #[must_use]
 pub fn bounds() -> Bounds {
     Bounds {
+        command_bytes: LINUX_COMMAND_BYTES,
         lifetime: Lifetime {
             // Long enough for one piece of work to span a day, including long
             // pauses between commands, while still bounding an abandoned
@@ -833,6 +915,14 @@ pub enum SettingsError {
     Missing { var: &'static str },
     #[error("{var} is set to something this service cannot read")]
     Unusable { var: &'static str },
+    #[error("{var} is {value}, but it must be {needs} {other}, which is {bound}")]
+    Contradictory {
+        var: &'static str,
+        value: u64,
+        needs: &'static str,
+        other: &'static str,
+        bound: u64,
+    },
     #[error("{var} is set to something this service cannot use: {source}")]
     Invalid {
         var: &'static str,
@@ -905,6 +995,81 @@ mod tests {
                 assert!(configured(var, invalid).is_err());
             }
         }
+    }
+
+    #[test]
+    fn work_limits_default_and_reach_what_enforces_them() {
+        let limits = |vars: &HashMap<&'static str, String>| {
+            let settings = Settings::from_lookup(read(vars)).unwrap();
+            let bounds = settings.bounds();
+            assert_eq!(bounds.lifetime.idle, bounds.lifetime.max);
+            [
+                bounds.command_bytes as u64,
+                bounds.lifetime.max,
+                bounds.approval.decide_within,
+                bounds.approval.redeem_within,
+                bounds.waiting_per_session as u64,
+                settings.transfers.reference_life,
+                settings.transfers.slots as u64,
+                settings.transfers.slots_per_principal as u64,
+            ]
+        };
+        let mut vars = standalone();
+        assert_eq!(
+            limits(&vars),
+            [131_071, 86_400_000, 3_600_000, 900_000, 4, 300_000, 16, 4]
+        );
+        let names = [
+            (Settings::COMMAND_BYTES_VAR, "101"),
+            (Settings::SESSION_LIFETIME_VAR, "102"),
+            (Settings::DECISION_VAR, "60"),
+            (Settings::COLLECTION_VAR, "42"),
+            (Settings::WAITING_VAR, "105"),
+            (Settings::REFERENCE_VAR, "106"),
+            (Settings::SLOTS_VAR, "107"),
+            (Settings::SLOTS_PER_PRINCIPAL_VAR, "107"),
+        ];
+        vars.extend(names.map(|(name, value)| (name, value.to_owned())));
+        assert_eq!(
+            limits(&vars),
+            [101, 102_000, 60_000, 42_000, 105, 106_000, 107, 107]
+        );
+        for (name, _) in names {
+            for invalid in ["0", "-1", "5m", "", "18446744073709551616"] {
+                let mut vars = vars.clone();
+                vars.insert(name, invalid.to_owned());
+                let refused = Settings::from_lookup(read(&vars)).unwrap_err().to_string();
+                assert!(refused.contains(name), "{invalid:?}: {refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn contradictory_limits_are_refused_by_name_and_value() {
+        let mut vars = standalone();
+        vars.insert(Settings::SLOTS_VAR, "3".to_owned());
+        assert_eq!(
+            Settings::from_lookup(read(&vars)).unwrap_err().to_string(),
+            "MCP_SSH_FILE_SLOTS_PER_PRINCIPAL is 4, but it must be at most MCP_SSH_FILE_SLOTS, which is 3"
+        );
+
+        let mut vars = standalone();
+        vars.insert(Settings::SESSION_LIFETIME_VAR, "4499".to_owned());
+        assert!(
+            Settings::from_lookup(read(&vars)).is_ok(),
+            "approval times do not matter when nothing is reviewed"
+        );
+        vars.insert(Settings::REVIEW_VAR, "all".to_owned());
+        vars.insert(
+            Settings::DASHBOARD_VAR,
+            "https://review.example/dashboard".to_owned(),
+        );
+        assert_eq!(
+            Settings::from_lookup(read(&vars)).unwrap_err().to_string(),
+            "MCP_SSH_SESSION_LIFETIME_SECONDS is 4499, but it must be at least MCP_SSH_APPROVAL_DECISION_SECONDS plus MCP_SSH_APPROVAL_COLLECTION_SECONDS, which is 4500"
+        );
+        vars.insert(Settings::SESSION_LIFETIME_VAR, "4500".to_owned());
+        assert!(Settings::from_lookup(read(&vars)).is_ok());
     }
 
     #[test]

@@ -2398,11 +2398,13 @@ fn decision_failure(
         return (StatusCode::INTERNAL_SERVER_ERROR, message_html(&told)).into_response();
     }
     tracing::warn!(%why, request = id.as_str(), "a request could not be answered");
-    (
-        StatusCode::CONFLICT,
-        message_html("That request is no longer waiting."),
-    )
-        .into_response()
+    let told = match why {
+        MediationError::Approval(late @ ssh_core::approval::ApprovalError::Undecided { .. }) => {
+            format!("That request is no longer waiting: {late}.")
+        }
+        _ => "That request is no longer waiting.".to_owned(),
+    };
+    (StatusCode::CONFLICT, message_html(&told)).into_response()
 }
 
 #[cfg(test)]

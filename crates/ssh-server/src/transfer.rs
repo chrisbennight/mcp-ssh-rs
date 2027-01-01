@@ -36,6 +36,10 @@ pub struct TransferSettings {
     pub max_bytes: u64,
     pub timeout: std::time::Duration,
     pub staging: std::path::PathBuf,
+    /// Milliseconds a reference lasts once issued, and again once filled.
+    pub reference_life: u64,
+    pub slots: usize,
+    pub slots_per_principal: usize,
 }
 impl Default for TransferSettings {
     fn default() -> Self {
@@ -43,6 +47,9 @@ impl Default for TransferSettings {
             max_bytes: 2_000_000_000,
             timeout: std::time::Duration::from_secs(1800),
             staging: std::env::temp_dir(),
+            reference_life: TTL,
+            slots: MAX_ITEMS,
+            slots_per_principal: OWNER_ITEMS,
         }
     }
 }
@@ -133,9 +140,16 @@ struct Item {
     /// the target, or its caller received every byte. It stays charged only
     /// while work in progress holds storage.
     withdrawn: bool,
+    /// Approval requests an upload of this file waits on, each with the time
+    /// its approval can no longer be used.
+    approvals: HashMap<String, u64>,
 }
 
 impl Item {
+    fn expired(&self, now: u64, life: u64) -> bool {
+        now.saturating_sub(self.created) >= life && self.approvals.values().all(|end| now >= *end)
+    }
+
     fn complete(
         &mut self,
         snapshot: Arc<Snapshot>,
@@ -175,9 +189,17 @@ pub enum TransferError {
     #[error("file reference is unavailable")]
     Unknown,
     #[error(
-        "file transfer capacity is exhausted; slots free when an earlier download reference has been fetched in full, when an upload using an earlier reference succeeds, or when earlier references expire, normally within five minutes"
+        "file reference is unavailable; references expire {seconds} seconds after they are issued or filled, and are released once their file is delivered. Send or download the file again"
     )]
-    Capacity,
+    Gone { seconds: u64 },
+    #[error(
+        "all {limit} file slots for {whom} are in use; a slot frees when its download has been fetched in full, when an upload using it succeeds, or when its reference expires after {seconds} seconds, or later if an upload is waiting for approval"
+    )]
+    Capacity {
+        limit: usize,
+        whom: &'static str,
+        seconds: u64,
+    },
     #[error("file size or metadata exceeds its configured limit")]
     Limit,
     #[error("file size or SHA-256 digest does not match the declared content")]
@@ -319,10 +341,18 @@ impl Transfers {
         self.sweep().await;
         let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
         let now = self.clock.now();
-        if items.len() >= MAX_ITEMS
-            || items.values().filter(|item| item.owner == *owner).count() >= OWNER_ITEMS
-        {
-            return Err(TransferError::Capacity);
+        let yours = items.values().filter(|item| item.owner == *owner).count();
+        for (used, limit, whom) in [
+            (yours, self.settings.slots_per_principal, "one caller"),
+            (items.len(), self.settings.slots, "the whole service"),
+        ] {
+            if used >= limit {
+                return Err(TransferError::Capacity {
+                    limit,
+                    whom,
+                    seconds: self.settings.reference_life / 1_000,
+                });
+            }
         }
         let id = token();
         items.insert(
@@ -332,6 +362,7 @@ impl Transfers {
                 local_file: None,
                 cleaning: false,
                 withdrawn: false,
+                approvals: HashMap::new(),
                 owner: owner.clone(),
                 created: now,
                 upload,
@@ -415,16 +446,50 @@ impl Transfers {
             .strip_prefix(URI_PREFIX)
             .or_else(|| uri.strip_prefix(s3::PREFIX))
             .ok_or(TransferError::Unknown)?;
-        let item = items.get_mut(id).ok_or(TransferError::Unknown)?;
-        if item.reference.uri != uri
-            || item.cleaning
-            || item.withdrawn
-            || item.owner != *owner
-            || self.clock.now().saturating_sub(item.created) >= TTL
-        {
-            return Err(TransferError::Unknown);
+        items
+            .get_mut(id)
+            .filter(|item| {
+                item.reference.uri == uri
+                    && !item.cleaning
+                    && !item.withdrawn
+                    && item.owner == *owner
+                    && !self.expired(item)
+            })
+            .ok_or_else(|| self.gone())
+    }
+
+    fn expired(&self, item: &Item) -> bool {
+        item.expired(self.clock.now(), self.settings.reference_life)
+    }
+
+    const fn gone(&self) -> TransferError {
+        TransferError::Gone {
+            seconds: self.settings.reference_life / 1_000,
         }
-        Ok(item)
+    }
+
+    /// Keeps an upload's file while `request` can still be approved or its
+    /// approval used, which is at most `remaining` milliseconds. Zero lets it go.
+    ///
+    /// A gateway may send the same file under a new reference with each retry,
+    /// so only the newest one is kept for a request.
+    pub(crate) fn keep_for_approval(&self, uri: &str, request: &str, remaining: u64) {
+        let id = match &self.local {
+            Some(local) => local.output_id(uri),
+            None => uri
+                .strip_prefix(URI_PREFIX)
+                .or_else(|| uri.strip_prefix(s3::PREFIX))
+                .map(str::to_owned),
+        };
+        let Some(id) = id else { return };
+        let end = self.clock.now().saturating_add(remaining);
+        let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
+        for item in items.values_mut() {
+            item.approvals.remove(request);
+        }
+        if let Some(item) = items.get_mut(&id) {
+            item.approvals.insert(request.to_owned(), end);
+        }
     }
 
     pub async fn input(
@@ -567,7 +632,7 @@ impl Transfers {
         let ticket = item.ticket.as_ref().ok_or(TransferError::Unknown)?;
         if item.cleaning
             || item.withdrawn
-            || self.clock.now().saturating_sub(item.created) >= TTL
+            || self.expired(item)
             || !bool::from(hash(credential.as_bytes()).ct_eq(&ticket.credential))
         {
             return Err(TransferError::Unknown);
@@ -593,9 +658,9 @@ impl Transfers {
             return Ok(None);
         };
         let items = self.items.lock().unwrap_or_else(|error| error.into_inner());
-        let item = items.get(&id).ok_or(TransferError::Unknown)?;
-        if item.cleaning || self.clock.now().saturating_sub(item.created) >= TTL {
-            return Err(TransferError::Unknown);
+        let item = items.get(&id).ok_or_else(|| self.gone())?;
+        if item.cleaning || self.expired(item) {
+            return Err(self.gone());
         }
         match &item.content {
             Content::Ready(snapshot) => Ok(Some(Arc::clone(snapshot))),
@@ -625,7 +690,7 @@ impl Transfers {
             items
                 .iter_mut()
                 .filter_map(|(id, item)| {
-                    if item.cleaning || retained(item, now) {
+                    if item.cleaning || retained(item, now, self.settings.reference_life) {
                         return None;
                     }
                     item.cleaning = true;
@@ -687,8 +752,8 @@ fn withdraw_delivered(items: &Mutex<HashMap<String, Item>>, id: &str) {
     }
 }
 
-fn retained(item: &Item, now: u64) -> bool {
-    (!item.withdrawn && now.saturating_sub(item.created) < TTL)
+fn retained(item: &Item, now: u64, life: u64) -> bool {
+    (!item.withdrawn && !item.expired(now, life))
         || matches!(item.content, Content::Receiving)
         || item
             .active
@@ -720,7 +785,7 @@ impl DownloadSink for Destination {
                     || item.withdrawn
                     || !matches!(item.content, Content::Pending)
                     || item.upload
-                    || self.store.clock.now().saturating_sub(item.created) >= TTL
+                    || self.store.expired(item)
                 {
                     return Err(Failure::PublicationUnavailable);
                 }
@@ -1180,7 +1245,7 @@ mod tests {
         }
         assert!(matches!(
             store.file_destination(&caller, None, false).await,
-            Err(TransferError::Capacity)
+            Err(TransferError::Capacity { .. })
         ));
         drop(sinks);
         assert!(store.items.lock().unwrap().is_empty());
@@ -1197,8 +1262,44 @@ mod tests {
             store
                 .authorize_upload(&owner("another"), UploadParams::default())
                 .await,
-            Err(TransferError::Capacity)
+            Err(TransferError::Capacity { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn configured_slots_and_lifetime_apply_and_are_named_when_reached() {
+        let clock = Arc::new(TestClock::at(1000));
+        let store = Transfers::configured(
+            clock.clone(),
+            "https://ssh.example",
+            TransferSettings {
+                reference_life: 7_000,
+                slots: 3,
+                slots_per_principal: 2,
+                ..TransferSettings::default()
+            },
+        )
+        .unwrap();
+        let reserve = async |name: &str| {
+            store
+                .authorize_upload(&owner(name), UploadParams::default())
+                .await
+                .map(|upload| upload.file.uri)
+                .map_err(|error| error.to_string())
+        };
+        let first = reserve("caller").await.unwrap();
+        reserve("caller").await.unwrap();
+        let refused = reserve("caller").await.unwrap_err();
+        assert!(refused.contains("all 2 file slots for one caller"));
+        assert!(refused.contains("after 7 seconds"));
+        reserve("second").await.unwrap();
+        let refused = reserve("third").await.unwrap_err();
+        assert!(refused.contains("all 3 file slots for the whole service"));
+
+        clock.advance(7_000);
+        let gone = store.input(&owner("caller"), &first).await.err().unwrap();
+        assert!(gone.to_string().contains("expire 7 seconds"), "{gone}");
+        assert!(reserve("caller").await.is_ok());
     }
 
     /// The store is a transfer buffer: a reference whose upload reached its
@@ -1226,7 +1327,7 @@ mod tests {
             store
                 .authorize_upload(&caller, UploadParams::default())
                 .await,
-            Err(TransferError::Capacity)
+            Err(TransferError::Capacity { .. })
         ));
         let first = uris.first().unwrap();
         drop(store.input(&caller, first).await.unwrap());
@@ -1243,7 +1344,7 @@ mod tests {
                 store
                     .authorize_upload(&caller, UploadParams::default())
                     .await,
-                Err(TransferError::Capacity)
+                Err(TransferError::Capacity { .. })
             ),
             "bytes another upload is still reading stay charged"
         );
@@ -1293,7 +1394,7 @@ mod tests {
         }
         assert!(matches!(
             store.file_destination(&caller, None, false).await,
-            Err(TransferError::Capacity)
+            Err(TransferError::Capacity { .. })
         ));
         let first = uris.first().unwrap();
 
@@ -1309,7 +1410,7 @@ mod tests {
         assert!(
             matches!(
                 store.file_destination(&caller, None, false).await,
-                Err(TransferError::Capacity)
+                Err(TransferError::Capacity { .. })
             ),
             "a fetch that ended early keeps its slot"
         );
@@ -1374,7 +1475,7 @@ mod tests {
             store
                 .authorize_upload(&caller, UploadParams::default())
                 .await,
-            Err(TransferError::Capacity)
+            Err(TransferError::Capacity { .. })
         ));
         store
             .receive(&receiving.id, &mut std::io::Cursor::new(b"completed"))

@@ -193,6 +193,8 @@ pub struct Asked {
     pub why: String,
     pub asked_at: Millis,
     pub decide_by: Millis,
+    /// How long an approval can be collected once it is given.
+    pub collect_within: Millis,
 }
 
 /// What asking produced: a request nobody has seen yet, or one already waiting.
@@ -407,7 +409,7 @@ pub enum Standing<R = Grant> {
     /// with everything else afterwards.
     Lapsed { asked: Box<Ask>, by: Approver },
     /// Somebody said no, and it still stands.
-    Refused { by: Approver },
+    Refused { by: Approver, request: RequestId },
 }
 
 /// A request in flight.
@@ -676,7 +678,10 @@ impl<C: Clock> Approvals<C> {
             .filter(|held| held.asked.session == session.id && matches!(held.state, State::Waiting))
             .count();
         if waiting >= self.waiting_per_session {
-            return Err(ApprovalError::TooManyWaiting.into());
+            return Err(ApprovalError::TooManyWaiting {
+                limit: self.waiting_per_session,
+            }
+            .into());
         }
 
         let asked = Asked {
@@ -695,6 +700,7 @@ impl<C: Clock> Approvals<C> {
             why,
             asked_at: now,
             decide_by: now.saturating_add(self.windows.decide_within),
+            collect_within: self.windows.redeem_within,
         };
         requests.insert(
             asked.id.0.clone(),
@@ -794,7 +800,10 @@ impl<C: Clock> Approvals<C> {
             let State::Refused { by } = &refused.state else {
                 unreachable!("just matched on a refusal")
             };
-            return Ok(Some(Standing::Refused { by: by.clone() }));
+            return Ok(Some(Standing::Refused {
+                by: by.clone(),
+                request: refused.asked.id.clone(),
+            }));
         }
 
         // An agreement whose answer is not yet in the record reads as still
@@ -866,7 +875,9 @@ impl<C: Clock> Approvals<C> {
             return Err(ApprovalError::AlreadyDecided);
         }
         if now >= held.asked.decide_by {
-            return Err(ApprovalError::Lapsed);
+            return Err(ApprovalError::Undecided {
+                within: self.windows.decide_within,
+            });
         }
         if !redeemable(&held.asked.session) {
             return Err(ApprovalError::Lapsed);
@@ -965,7 +976,10 @@ impl<C: Clock> Approvals<C> {
             State::Approved { .. } => {}
         }
         if now >= held.redeem_by {
-            return Err(ApprovalError::Lapsed.into());
+            return Err(ApprovalError::Uncollected {
+                within: self.windows.redeem_within,
+            }
+            .into());
         }
         // The approval names one action. Anything else is a different decision
         // than the one that was made.
@@ -1197,8 +1211,12 @@ pub enum ApprovalError {
     AlreadyRedeemed,
     #[error("this approval was for a different command")]
     DifferentAction,
-    #[error("the request or its approval has lapsed; ask again")]
+    #[error("the session this was asked in has ended")]
     Lapsed,
+    #[error("the request expired because nobody decided it within {} seconds; ask again", within / 1_000)]
+    Undecided { within: Millis },
+    #[error("the approval expired because it was not collected within {} seconds; ask again", within / 1_000)]
+    Uncollected { within: Millis },
     #[error("the answer to this is not yet in the record, so it cannot be acted on; retry")]
     Unrecorded,
     #[error("this request has already been decided")]
@@ -1207,8 +1225,10 @@ pub enum ApprovalError {
     Unattributed,
     #[error("that decision did not ask for a human")]
     NotHeld,
-    #[error("too many commands from this session are already waiting for a human")]
-    TooManyWaiting,
+    #[error(
+        "this session already has {limit} requests waiting for a human, which is the limit of {limit} waiting requests per session; wait for one to be decided or to expire"
+    )]
+    TooManyWaiting { limit: usize },
 }
 
 #[cfg(test)]
@@ -1518,7 +1538,7 @@ mod tests {
         approvals.clock.advance(WINDOWS.decide_within * 10);
 
         match approvals.ask(&held(&session, &command)).unwrap() {
-            Standing::Refused { by } => assert_eq!(by, human()),
+            Standing::Refused { by, .. } => assert_eq!(by, human()),
             other => panic!("waiting out a refusal turned it back into something else: {other:?}"),
         }
     }
@@ -1589,7 +1609,7 @@ mod tests {
         let one_too_many = command(&["docker", "restart", "grafana"]);
         assert_eq!(
             approvals.ask(&held(&mine, &one_too_many)).unwrap_err(),
-            ApprovalError::TooManyWaiting
+            ApprovalError::TooManyWaiting { limit: 3 }
         );
 
         // Asking again about something already waiting still answers with that
@@ -1620,7 +1640,7 @@ mod tests {
             .unwrap();
 
         match approvals.ask(&held(&session, &command)).unwrap() {
-            Standing::Refused { by } => assert_eq!(by, human()),
+            Standing::Refused { by, .. } => assert_eq!(by, human()),
             other => panic!("a refused command became something else: {other:?}"),
         }
         assert!(
@@ -1767,7 +1787,7 @@ mod tests {
 
         let refused = approvals.ask(&held(&session, &subject));
         assert!(
-            matches!(refused, Err(ApprovalError::TooManyWaiting)),
+            matches!(refused, Err(ApprovalError::TooManyWaiting { .. })),
             "a full queue answered with something other than a refusal: {refused:?}"
         );
 
@@ -1827,7 +1847,9 @@ mod tests {
         approvals.clock.advance(WINDOWS.redeem_within);
         assert_eq!(
             approvals.redeem(&asked.id, &session.principal, &command, &asked.agent_intent),
-            Err(ApprovalError::Lapsed)
+            Err(ApprovalError::Uncollected {
+                within: WINDOWS.redeem_within
+            })
         );
     }
 
@@ -1852,7 +1874,9 @@ mod tests {
             approvals
                 .decide(&asked.id, human(), true, |_| true)
                 .unwrap_err(),
-            ApprovalError::Lapsed
+            ApprovalError::Undecided {
+                within: WINDOWS.decide_within
+            }
         );
     }
 

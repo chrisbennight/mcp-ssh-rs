@@ -91,10 +91,10 @@ before deciding whether another write is needed.
 For downloads, specify `s3: true` on `ssh_download`. Pass its completed
 `file` object to `prepare_download` as `{"file": ...}`. Use the resulting
 `download` grant to GET the bytes and verify them against `file.size` and
-`file.sha256`. Repeat `prepare_download` for that snapshot within the
-five-minute reference window, including after a failed publication.
+`file.sha256`. Repeat `prepare_download` for that snapshot until the
+reference expires, including after a failed publication.
 An in-progress publication can finish after that window. Its first success
-starts a fresh five-minute delivery window. Renewals do not extend it.
+starts a fresh window. Renewals do not extend it.
 Reissuing the remote read could retrieve different content.
 
 Grants appear in `structuredContent` and include `method`, `url`, `headers`
@@ -192,17 +192,18 @@ root so publication can rename the completed file on the same filesystem. Mount
 disk-backed writable storage for large transfers: a `tmpfs` or memory-backed container mount still consumes memory.
 
 Storage reserves a full file allowance for each pending, receiving, or ready item,
-with at most four items per principal and sixteen overall. At the default ceiling,
-that is 8 GB per principal and 32 GB overall. Local input snapshots have a separate
+up to the file slots per principal and overall in [work limits](operations.md#work-limits).
+At the default settings, that is 8 GB per principal and 32 GB overall. Local
+input snapshots have a separate
 limit of sixteen retained inputs, allowing another 32 GB in local mode. These are
 logical admission limits, not preallocated physical space or a guarantee of free
 disk space; disk-full errors fail the transfer. Filesystem overhead and other
 processes' storage are outside these budgets.
 
-Unstarted authorizations expire after five minutes. Once a transfer starts,
+Unstarted authorizations expire with their [reference](operations.md#work-limits). Once a transfer starts,
 `MCP_SSH_TRANSFER_TIMEOUT_SECONDS` bounds HTTP upload, local input snapshot, and
 SFTP operation duration. It defaults to 1800 seconds and accepts positive integers
-up to 86400. Completed references receive a fresh five-minute delivery window.
+up to 86400. Completed references receive a fresh window of the same length.
 Storage that has expired or been released remains charged while an active
 service consumer still holds it. This includes local outputs being copied into
 new input snapshots.
@@ -211,8 +212,9 @@ Transfer storage is a buffer for moving bytes, not an archive. A reference from
 `files/authorizeUpload` is released as soon as an `ssh_upload` using it finishes
 writing to the target, so its slot is free for the next upload. A successful
 upload's result does not return its source. A reference whose upload fails,
-times out, waits for approval, or is refused stays usable
-until its window ends, so an investigated retry does not need the bytes sent
+times out, or is refused stays usable until its window ends, and one
+waiting for approval until that approval can no longer be used,
+so an investigated retry does not need the bytes sent
 again. A released reference cannot be used again or downloaded; supply the file
 again to place it on another target. Download references
 are not released by serving as an upload source. Instead, each native network reference is released once
@@ -269,7 +271,8 @@ more than that. Bytes that are not valid UTF-8 are replaced, so inline text is
 not an exact copy of binary output.
 
 While a command runs, `ssh_poll` returns the output so far with the outcome
-`still_running`. A finished result can be read again until its session ends.
+`still_running`. A finished result can be read again until its session is closed
+or [forgotten after expiry](operations.md#work-limits).
 Delivered results from all sessions share `MCP_SSH_DELIVERED_RESULTS_MAX_BYTES`
 (default 67108864 bytes); when they exceed it, the oldest are dropped and
 reading one says so. A result larger than the whole budget is delivered once.

@@ -8,31 +8,16 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Largest number of arguments a command may carry.
-const MAX_ARGS: usize = 1024;
-
 /// Longest agent-supplied explanation accepted for one command.
 const MAX_INTENT_BYTES: usize = 512;
 
-/// Largest rendered command a target can be expected to run.
+/// Longest command Linux can execute, as it is sent.
 ///
-/// The target's sshd hands the whole rendered string to a login shell as a
-/// single `-c` argument, and Linux caps one argument of an `execve` at
-/// `PAGE_SIZE * 32` — 128 KiB wherever pages are 4 KiB, which is everywhere
-/// this service dials. Past that the target does not refuse the command with
-/// anything a caller can act on; the exec fails.
-const MAX_WIRE_BYTES: usize = 128 * 1024;
-
-/// Largest total size of a command, before quoting.
-///
-/// Derived from [`MAX_WIRE_BYTES`] rather than picked: quoting expands content
-/// fourfold in the worst case, where every byte is a single quote rendered as
-/// `'\''`, and each argument costs two quotes and a separator on top. Taking a
-/// quarter of the wire limit and subtracting that per-argument overhead means
-/// anything accepted here renders to something the target can actually exec —
-/// which is what makes "refused before it is sent" true rather than
-/// approximately true. A test builds the worst case and measures it.
-const MAX_BYTES: usize = MAX_WIRE_BYTES / 4 - MAX_ARGS * 3;
+/// The target's sshd hands the whole quoted string to a login shell as a
+/// single `-c` argument. Linux caps one `execve` argument at 32 pages including
+/// its terminating NUL, which is 128 KiB where pages are 4 KiB. Past that the
+/// exec fails with nothing a caller can act on.
+pub const LINUX_COMMAND_BYTES: usize = 128 * 1024 - 1;
 
 /// What the calling agent says one command is meant to accomplish.
 ///
@@ -103,13 +88,6 @@ impl Command {
         if program.is_empty() {
             return Err(CommandError::EmptyProgram);
         }
-        if argv.len() > MAX_ARGS {
-            return Err(CommandError::TooManyArguments { max: MAX_ARGS });
-        }
-        let total: usize = argv.iter().map(String::len).sum();
-        if total > MAX_BYTES {
-            return Err(CommandError::TooLarge { max: MAX_BYTES });
-        }
         // A NUL cannot survive the crossing at all: the target receives a C
         // string and would silently truncate there. Refusing here means the
         // command that runs is the command that was authorized, rather than a
@@ -118,6 +96,15 @@ impl Command {
             return Err(CommandError::InteriorNul);
         }
         Ok(Self { argv })
+    }
+
+    /// Refuses a command longer than `max` bytes as it would be sent.
+    pub fn fitting(self, max: usize) -> Result<Self, CommandError> {
+        let bytes = self.to_wire().len();
+        if bytes > max {
+            return Err(CommandError::TooLarge { bytes, max });
+        }
+        Ok(self)
     }
 
     #[must_use]
@@ -185,10 +172,10 @@ pub enum CommandError {
     Empty,
     #[error("the program name is empty")]
     EmptyProgram,
-    #[error("a command may carry at most {max} arguments")]
-    TooManyArguments { max: usize },
-    #[error("a command may be at most {max} bytes before quoting")]
-    TooLarge { max: usize },
+    #[error(
+        "the command is {bytes} bytes once quoted for the shell, and the command size limit is {max} bytes; put long content in a file on the target instead"
+    )]
+    TooLarge { bytes: usize, max: usize },
     #[error("a command argument contains a NUL, which cannot cross the wire intact")]
     InteriorNul,
 }
@@ -322,23 +309,36 @@ mod tests {
         assert!(!ran, "an argument was executed rather than passed");
     }
 
-    /// "Refused before it is sent" has to mean the target can run whatever was
-    /// accepted. The target's shell receives the rendered string as one `execve`
-    /// argument, which Linux caps, and quoting can quadruple what it was given
-    /// — so the bound that matters is on the rendered form, and the bound that
-    /// is checked is on the input. This is the case where those two are
-    /// furthest apart: every byte a single quote, at both limits at once.
+    /// The default has to be exactly what Linux can run: one byte more fails in
+    /// the target's exec, and one byte less refuses a command that would work.
+    /// Many short arguments and one long one are measured alike.
     #[test]
-    fn the_largest_accepted_command_still_fits_what_a_target_can_exec() {
-        let per_argument = MAX_BYTES / MAX_ARGS;
-        let argv: Vec<String> = (0..MAX_ARGS).map(|_| "'".repeat(per_argument)).collect();
-        let worst = Command::new(argv).expect("at the limits, not past them");
-        let rendered = worst.to_wire().len();
-        assert!(
-            rendered <= MAX_WIRE_BYTES,
-            "the largest command this accepts renders to {rendered} bytes, \
-             which a target cannot exec"
-        );
+    fn the_default_size_is_the_longest_command_linux_executes() {
+        for argv in [
+            vec!["x"; LINUX_COMMAND_BYTES / 4 + 1],
+            vec![":", "'", &"x".repeat(LINUX_COMMAND_BYTES - 13)],
+        ] {
+            let longest = command(&argv).fitting(LINUX_COMMAND_BYTES).unwrap();
+            let wire = longest.to_wire();
+            assert_eq!(wire.len(), LINUX_COMMAND_BYTES);
+            let run = |wire: &str| {
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", wire])
+                    .output()
+            };
+            assert!(run(&wire).is_ok(), "the longest command did not start");
+            assert!(
+                run(&format!("{wire} ")).is_err(),
+                "a longer command started"
+            );
+            assert_eq!(
+                longest.fitting(LINUX_COMMAND_BYTES - 1).unwrap_err(),
+                CommandError::TooLarge {
+                    bytes: LINUX_COMMAND_BYTES,
+                    max: LINUX_COMMAND_BYTES - 1
+                }
+            );
+        }
     }
 
     /// A command is written into the audit record, so the form it is written in
@@ -364,14 +364,6 @@ mod tests {
         assert_eq!(
             Command::new(vec!["echo".to_owned(), "a\0b".to_owned()]).unwrap_err(),
             CommandError::InteriorNul
-        );
-        assert_eq!(
-            Command::new(vec!["x".to_owned(); MAX_ARGS + 1]).unwrap_err(),
-            CommandError::TooManyArguments { max: MAX_ARGS }
-        );
-        assert_eq!(
-            Command::new(vec!["echo".to_owned(), "x".repeat(MAX_BYTES)]).unwrap_err(),
-            CommandError::TooLarge { max: MAX_BYTES }
         );
     }
 

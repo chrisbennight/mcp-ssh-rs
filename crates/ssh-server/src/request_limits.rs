@@ -12,8 +12,10 @@ use axum::{
 use futures_util::StreamExt as _;
 use tokio::sync::Semaphore;
 
-// Includes the worst-case JSON escaping of a valid command and its metadata.
+// Everything in a request except the command it carries.
 const BODY_BYTES: usize = 256 * 1024;
+// JSON's longest escape writes one byte as six, as in \u0001.
+const JSON_ESCAPE: usize = 6;
 const READ_WITHIN: Duration = Duration::from_secs(10);
 const IN_FLIGHT: usize = 64;
 const POLLS_IN_FLIGHT: usize = 32;
@@ -40,6 +42,13 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Makes room for any command within the configured command size.
+    pub(crate) fn for_commands(mut self, command_bytes: usize) -> Self {
+        self.body_bytes = command_bytes
+            .saturating_mul(JSON_ESCAPE)
+            .saturating_add(BODY_BYTES);
+        self
+    }
     pub(crate) fn with_metrics(mut self, metrics: Arc<ssh_core::metrics::Metrics>) -> Self {
         self.metrics = Some(metrics);
         self
@@ -61,12 +70,22 @@ pub(crate) async fn admit(State(limits): State<Limits>, request: Request, next: 
         );
     };
     let (parts, body) = request.into_parts();
-    let body =
-        match tokio::time::timeout(limits.read_within, collect(body, limits.body_bytes)).await {
-            Ok(Ok(body)) => body,
-            Ok(Err(status)) => return refuse(status, "MCP request body was refused"),
-            Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "MCP request body timed out"),
-        };
+    let body = match tokio::time::timeout(limits.read_within, collect(body, limits.body_bytes))
+        .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(StatusCode::PAYLOAD_TOO_LARGE)) => {
+            return refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "MCP request body exceeds its limit of {} bytes, which fits any command within the command size limit",
+                    limits.body_bytes
+                ),
+            );
+        }
+        Ok(Err(status)) => return refuse(status, "MCP request body was refused"),
+        Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "MCP request body timed out"),
+    };
     let poll_permit = if is_poll(&body) {
         match Arc::clone(&limits.polls).try_acquire_owned() {
             Ok(permit) => Some(permit),
@@ -133,8 +152,12 @@ async fn collect(body: Body, limit: usize) -> Result<Vec<u8>, StatusCode> {
     Ok(bytes)
 }
 
-fn refuse(status: StatusCode, message: &'static str) -> Response {
-    (status, axum::Json(serde_json::json!({"error": message}))).into_response()
+fn refuse(status: StatusCode, message: impl Into<String>) -> Response {
+    (
+        status,
+        axum::Json(serde_json::json!({"error": message.into()})),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -361,8 +384,12 @@ mod tests {
     #[tokio::test]
     async fn maximum_escaped_command_fits_the_control_envelope() {
         // This reaches the command byte bound with JSON's longest byte escape.
-        let args = vec!["\u{1}".repeat(128 * 1024 / 4 - 1024 * 3)];
-        ssh_core::command::Command::new(args.clone()).unwrap();
+        let largest = ssh_core::command::LINUX_COMMAND_BYTES;
+        let args = vec!["\u{1}".repeat(largest - 2)];
+        ssh_core::command::Command::new(args.clone())
+            .unwrap()
+            .fitting(largest)
+            .unwrap();
         let json = serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "ssh_exec", "_meta": {"progressToken": "p".repeat(16 * 1024)}, "arguments": {
@@ -372,6 +399,16 @@ mod tests {
             }},
         });
         let body = Body::from(serde_json::to_vec(&json).unwrap());
-        assert!(collect(body, BODY_BYTES).await.is_ok());
+        let limits = Limits::default().for_commands(largest);
+        let response = app(limits.clone()).oneshot(request(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let oversized = Body::from(vec![b' '; limits.body_bytes + 1]);
+        let response = app(limits).oneshot(request(oversized)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let told = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&told).contains("1048570 bytes"));
     }
 }

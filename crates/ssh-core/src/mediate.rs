@@ -80,6 +80,8 @@ pub enum Executed {
     Refused {
         decision: Decision,
         refused_by: Option<Approver>,
+        /// The request a person refused.
+        request: Option<RequestId>,
     },
 }
 
@@ -99,6 +101,8 @@ enum Admission {
 /// a constructor's arguments makes it easy to set one and forget the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds {
+    /// Longest command, in bytes as sent: after quoting for the target's shell.
+    pub command_bytes: usize,
     /// How long a session lives, and how long a lapsed one is remembered.
     pub lifetime: Lifetime,
     /// Most session slots one principal may hold, including pending opens.
@@ -188,6 +192,7 @@ pub struct Bastion<C: Clock, S: CredentialSource> {
     connections: Arc<Mutex<HashMap<String, SessionConnection>>>,
     /// The longest a standing session agreement can answer for.
     standing_cap: Millis,
+    command_bytes: usize,
     /// Set once the service is stopping, and never unset.
     ///
     /// A process on its way out waits for what is running to be recorded, and
@@ -220,6 +225,7 @@ impl<C: Clock, S: CredentialSource> Clone for Bastion<C, S> {
             runs: Arc::clone(&self.runs),
             connections: Arc::clone(&self.connections),
             standing_cap: self.standing_cap,
+            command_bytes: self.command_bytes,
             stopping: Arc::clone(&self.stopping),
             publishing: Arc::clone(&self.publishing),
             blocking_capacity: Arc::clone(&self.blocking_capacity),
@@ -304,6 +310,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         let metrics = ledger.metrics();
         Self {
             standing_cap: bounds.standing_cap(),
+            command_bytes: bounds.command_bytes,
             sessions: Arc::new(SessionStore::new(
                 Arc::clone(&clock),
                 bounds.lifetime,
@@ -357,6 +364,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         let target = self.registry.resolve(&host, &role)?;
         let opening = self
             .blocking(move |state| {
+                state.sessions.note_work(&state.runs.working_sessions());
                 state
                     .sessions
                     .reserve_owned(principal)
@@ -411,6 +419,12 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
 
     pub fn metrics(&self) -> Arc<crate::metrics::Metrics> {
         self.ledger.metrics()
+    }
+
+    /// Longest command this service sends, in bytes after quoting.
+    #[must_use]
+    pub const fn command_bytes(&self) -> usize {
+        self.command_bytes
     }
 
     /// Validates the caller's account label against administrator configuration.
@@ -469,7 +483,9 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         let (session, admission) = self
             .blocking(move |state| {
                 state.authorize_action(&principal, &session, agent_intent, || {
-                    Command::new(argv).map(crate::action::Action::execute)
+                    Command::new(argv)
+                        .and_then(|command| command.fitting(state.command_bytes))
+                        .map(crate::action::Action::execute)
                 })
             })
             .await?
@@ -527,9 +543,10 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                         approved_by: Some(approver),
                     }
                 }
-                Standing::Refused { by } => Admission::Held(Executed::Refused {
+                Standing::Refused { by, request } => Admission::Held(Executed::Refused {
                     decision,
                     refused_by: Some(by),
+                    request: Some(request),
                 }),
                 Standing::Waiting(asked) => {
                     let request = asked.asked().id.clone();
@@ -578,6 +595,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                 Admission::Held(Executed::Refused {
                     decision,
                     refused_by: None,
+                    request: None,
                 })
             }
             Verdict::Permit => {
@@ -647,11 +665,12 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                             })
                         }
                     }
-                    Standing::Refused { by } => {
+                    Standing::Refused { by, request } => {
                         let (decision, _) = intended.into_parts();
                         Admission::Held(Executed::Refused {
                             decision,
                             refused_by: Some(by),
+                            request: Some(request),
                         })
                     }
                 }
@@ -1229,7 +1248,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         principal: &PrincipalId,
         session: &SessionId,
     ) -> Result<Vec<Progress>, MediationError> {
-        let session = self.sessions.use_session(session, principal)?;
+        let session = self.sessions.owned_session(session, principal)?;
         Ok(self.runs.of_session(&session.id))
     }
 
@@ -1240,7 +1259,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         session: &SessionId,
         run: &RunId,
     ) -> Result<Progress, MediationError> {
-        let session = self.sessions.use_session(session, principal)?;
+        let session = self.sessions.owned_session(session, principal)?;
         if !self.runs.belongs_to(run, &session.id) {
             return Err(RunError::Unknown {
                 run: run.as_str().to_owned(),
@@ -1273,7 +1292,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         self.ledger
             .record_cancellation(run, &authorization)
             .map_err(MediationError::CancellationNotSent)?;
-        self.sessions.use_session(session, principal)?;
+        self.sessions.owned_session(session, principal)?;
         Ok(self.runs.cancel(run)?)
     }
 
@@ -1290,7 +1309,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         let principal = principal.clone();
         let session = session.clone();
         let session = self
-            .blocking(move |state| state.sessions.use_session(&session, &principal))
+            .blocking(move |state| state.sessions.owned_session(&session, &principal))
             .await??;
         // Whether this session may ask at all, decided before anything is
         // waited on. Owning some session is not owning every run: without this
@@ -1322,11 +1341,10 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
     /// behind.
     ///
     /// A session can stop existing while one of its commands is still going,
-    /// and after that nothing can reach that command through `poll` — a lapsed
-    /// session is refused, which is correct, and would otherwise mean the run
-    /// is never recorded and never released. So the service reclaims: a
-    /// finished run gets the completion entry it is owed, and an unfinished one
-    /// is left to be reclaimed the next time round.
+    /// and after that nothing can reach that command through `poll`, which
+    /// would otherwise mean the run is never recorded and never released. So
+    /// the service reclaims: a finished run gets the completion entry it is
+    /// owed, and an unfinished one is left to be reclaimed the next time round.
     ///
     /// Requests waiting on a human are collected here for the same reason:
     /// nothing can be done about a request whose window has closed or whose
@@ -1357,7 +1375,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
     fn reclaim_records(&self) {
         self.approvals.sweep(|session| self.sessions.holds(session));
         self.runs
-            .retain_sessions(|session| self.sessions.holds(session));
+            .retain_sessions(|session| self.sessions.remembers(session));
 
         // Driven from what the run store actually holds rather than from this
         // service's index of it. A command can be registered and sent and its
@@ -1393,7 +1411,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
             // thrown away. Asked at the moment of release there is nothing to
             // go stale: a session that is gone now cannot return, because an
             // identifier names one session and is never reissued.
-            if recorded && !self.sessions.holds(authorized.session()) {
+            if recorded && !self.sessions.remembers(authorized.session()) {
                 self.runs.forget(&run);
             }
         }
@@ -1402,7 +1420,10 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         }
     }
 
-    /// Closes the connections of sessions that no longer exist.
+    /// Closes the connections of sessions that can no longer be used.
+    ///
+    /// Except one a command is still running on: expiry ends the right to start
+    /// work, and closing the connection would end work already started.
     ///
     /// Asks the store what it *has* rather than what it just removed. Sessions
     /// stop existing by several routes — swept, dropped when their owner
@@ -1440,6 +1461,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
     }
 
     fn orphaned_connections(&self) -> Vec<SessionConnection> {
+        self.sessions.note_work(&self.runs.working_sessions());
         self.sessions.sweep();
         {
             // Both sides read under the hold that publishing takes. Reading the
@@ -1448,16 +1470,15 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
             // like a connection nobody owns, and closing it breaks a session
             // that has just been told it exists.
             let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
-            let live: HashSet<String> = self
-                .sessions
-                .live()
-                .into_iter()
-                .map(|id| id.as_str().to_owned())
-                .collect();
+            let live = self.sessions.live();
+            // Read after the live sessions: only a live one can start a command,
+            // so one that expired in between is found here.
+            let working = self.runs.working_sessions();
+            let kept: HashSet<&str> = live.iter().chain(&working).map(SessionId::as_str).collect();
             let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
             let orphaned: Vec<String> = connections
                 .keys()
-                .filter(|id| !live.contains(*id))
+                .filter(|id| !kept.contains(id.as_str()))
                 .cloned()
                 .collect();
             orphaned
@@ -1579,7 +1600,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                 // verifies and says a session ended twice. The same hold covers
                 // publishing, so a close and an open cannot interleave either.
                 let _publishing = state.publishing.lock().unwrap_or_else(|e| e.into_inner());
-                let held = state.sessions.use_session(&session, &principal)?;
+                let held = state.sessions.owned_session(&session, &principal)?;
                 state.ledger.record_session_closed(&held)?;
                 state.sessions.close(&session, &principal)?;
                 Ok(state
@@ -1624,8 +1645,8 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
 
     /// Connections this service is still holding.
     ///
-    /// One per live session, and none for a session that has stopped existing,
-    /// which is how a test says the reconciliation happened.
+    /// One per session that is live or still has a command running, which is how
+    /// a test says the reconciliation happened.
     #[must_use]
     pub fn held_connections(&self) -> usize {
         self.connections
@@ -1993,6 +2014,7 @@ mod tests {
             Engine::new(crate::policy::ReviewMode::Privileged),
             OneKey(client_key, gate),
             Bounds {
+                command_bytes: crate::command::LINUX_COMMAND_BYTES,
                 lifetime: LIFETIME,
                 sessions_per_principal: 8,
                 run,
@@ -2988,8 +3010,8 @@ mod tests {
         assert_eq!(again.run(), outcome.run());
     }
 
-    /// A command can outlive the session that authorized it. After that nothing
-    /// can reach it through `poll` — a lapsed session is refused, rightly — so
+    /// A command can outlive everything the service remembers of the session that
+    /// authorized it. After that nothing can reach it through `poll`, so
     /// without reclamation its completion would never be written and the run
     /// would be held for as long as the service runs.
     #[tokio::test]
@@ -3033,6 +3055,134 @@ mod tests {
         assert!(
             completed,
             "the run finished with no completion in the record"
+        );
+    }
+
+    /// A shell user's command does not die because a timer elsewhere ran out.
+    /// Expiry refuses new commands, and leaves the running one its connection
+    /// and its owner the result.
+    #[tokio::test]
+    async fn a_command_running_when_its_session_expires_finishes_and_can_be_read() {
+        let clock = Arc::new(TestClock::at(1_000));
+        let bastion = bastion_with(
+            Arc::clone(&clock),
+            Limits {
+                wait: Duration::from_millis(50),
+                ..Limits::default()
+            },
+        )
+        .await;
+        let session = session_for(&bastion, AccessClass::ReadOnly).await;
+        let Executed::Ran { outcome, .. } = bastion
+            .exec(
+                &alice(),
+                &session.id,
+                argv(&["sh", "-c", "sleep 2; echo finished"]),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a run");
+        };
+        assert!(outcome.still_running());
+
+        // Twice, so the command also outlasts the time a session without one
+        // is remembered for.
+        for _ in 0..2 {
+            clock.advance(LIFETIME.max + LIFETIME.grace);
+            bastion.reclaim().await;
+        }
+        assert_eq!(bastion.held_connections(), 1);
+        let refused = bastion
+            .exec(&alice(), &session.id, argv(&["true"]))
+            .await
+            .expect_err("an expired session started a command");
+        assert!(
+            refused.to_string().contains("its lifetime of 3600 seconds"),
+            "{refused}"
+        );
+
+        for _ in 0..2 {
+            let report = bastion
+                .poll(
+                    &alice(),
+                    &session.id,
+                    outcome.run(),
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap();
+            assert_eq!(report.state(), RunState::Exited { code: 0 });
+            assert_eq!(report.stdout().text, "finished\n");
+            bastion.reclaim().await;
+        }
+        assert_eq!(bastion.held_connections(), 0);
+
+        clock.advance(LIFETIME.grace);
+        bastion.reclaim().await;
+        assert!(
+            bastion
+                .session_runs(&alice(), &session.id)
+                .is_err_and(|why| why == MediationError::Session(SessionError::Unknown))
+        );
+    }
+
+    /// Expiry no longer stops a command, so its owner needs to be able to.
+    #[tokio::test]
+    async fn the_owner_can_stop_a_command_in_an_expired_session() {
+        let clock = Arc::new(TestClock::at(1_000));
+        let bastion = bastion_with(
+            Arc::clone(&clock),
+            Limits {
+                wait: Duration::from_millis(50),
+                ..Limits::default()
+            },
+        )
+        .await;
+        let session = session_for(&bastion, AccessClass::ReadOnly).await;
+        let Executed::Ran { outcome, .. } = bastion
+            .exec(&alice(), &session.id, argv(&["sleep", "5"]))
+            .await
+            .unwrap()
+        else {
+            panic!("expected a run");
+        };
+        clock.advance(LIFETIME.max);
+        bastion.reclaim().await;
+        bastion
+            .cancel(&alice(), &session.id, outcome.run())
+            .unwrap();
+        bastion.close_session(&alice(), &session.id).await.unwrap();
+        assert_eq!(bastion.held_connections(), 0);
+    }
+
+    /// The configured size applies to the command as sent, and the largest one
+    /// crosses a real SSH exec request whole.
+    #[tokio::test]
+    async fn a_command_is_limited_by_its_size_as_sent() {
+        let bastion = bastion().await;
+        let session = session_for(&bastion, AccessClass::ReadOnly).await;
+        let limit = bastion.command_bytes();
+        // `'echo' ''` takes nine bytes before the text.
+        let text = "x".repeat(limit - 9);
+        let Executed::Ran { outcome, .. } = bastion
+            .exec(&alice(), &session.id, argv(&["echo", &text]))
+            .await
+            .unwrap()
+        else {
+            panic!("expected a run");
+        };
+        assert_eq!(outcome.state(), RunState::Exited { code: 0 });
+        assert_eq!(outcome.stdout().text.trim_end(), text);
+
+        let refused = bastion
+            .exec(&alice(), &session.id, argv(&["echo", &text, ""]))
+            .await
+            .expect_err("a command over the limit was sent")
+            .to_string();
+        assert!(
+            refused.contains("131074 bytes") && refused.contains("limit is 131071 bytes"),
+            "{refused}"
         );
     }
 
