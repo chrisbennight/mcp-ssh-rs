@@ -523,14 +523,6 @@ impl Settings {
                 defaults.slots_per_principal,
             )?,
         };
-        if transfers.slots_per_principal > transfers.slots {
-            return Err(SettingsError::Contradictory {
-                var: Self::SLOTS_PER_PRINCIPAL_VAR,
-                value: transfers.slots_per_principal as u64,
-                other: Self::SLOTS_VAR,
-                bound: transfers.slots as u64,
-            });
-        }
         let defaults = bounds();
         let session_lifetime = millis(&lookup, Self::SESSION_LIFETIME_VAR, defaults.lifetime.max)?;
         let approval = Windows {
@@ -717,9 +709,7 @@ fn millis<F>(lookup: &F, var: &'static str, default: Millis) -> Result<Millis, S
 where
     F: Fn(&'static str) -> Result<String, VarError>,
 {
-    positive(lookup, var, default / 1_000)?
-        .checked_mul(1_000)
-        .ok_or(SettingsError::Unusable { var })
+    Ok(positive(lookup, var, default / 1_000)?.saturating_mul(1_000))
 }
 
 fn bearer_pair(
@@ -900,13 +890,6 @@ pub enum SettingsError {
     Missing { var: &'static str },
     #[error("{var} is set to something this service cannot read")]
     Unusable { var: &'static str },
-    #[error("{var} is {value}, but it must be at most {other}, which is {bound}")]
-    Contradictory {
-        var: &'static str,
-        value: u64,
-        other: &'static str,
-        bound: u64,
-    },
     #[error("{var} is set to something this service cannot use: {source}")]
     Invalid {
         var: &'static str,
@@ -1029,13 +1012,13 @@ mod tests {
     }
 
     #[test]
-    fn contradictory_limits_are_refused_by_name_and_value() {
+    fn unusual_work_limits_do_not_stop_startup() {
         let mut vars = standalone();
         vars.insert(Settings::SLOTS_VAR, "3".to_owned());
-        assert_eq!(
-            Settings::from_lookup(read(&vars)).unwrap_err().to_string(),
-            "MCP_SSH_FILE_SLOTS_PER_PRINCIPAL is 4, but it must be at most MCP_SSH_FILE_SLOTS, which is 3"
-        );
+        vars.insert(Settings::SESSION_LIFETIME_VAR, u64::MAX.to_string());
+        let settings = Settings::from_lookup(read(&vars)).unwrap();
+        assert_eq!(settings.transfers.slots, 3);
+        assert_eq!(settings.bounds().lifetime.max, u64::MAX);
     }
 
     #[test]

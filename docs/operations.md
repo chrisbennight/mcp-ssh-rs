@@ -62,8 +62,8 @@ stores (default 1048576 bytes).
 
 ## Work limits
 
-Each value is a positive whole number, read at startup. A value that is invalid
-or contradicts another stops startup with a message naming the setting.
+Each value is a positive whole number, read at startup. An invalid value stops
+startup with a message naming the setting.
 
 | Setting | Default | What it limits |
 | --- | --- | --- |
@@ -73,8 +73,8 @@ or contradicts another stops startup with a message naming the setting.
 | `MCP_SSH_APPROVAL_COLLECTION_SECONDS` | 900 | Time the agent then has to use an approval. |
 | `MCP_SSH_APPROVALS_WAITING_PER_SESSION` | 4 | Requests one session may have waiting for an answer. |
 | `MCP_SSH_FILE_REFERENCE_SECONDS` | 300 | Time a file reference lasts once issued, and again once its file is complete. |
-| `MCP_SSH_FILE_SLOTS_PER_PRINCIPAL` | 4 | Files one caller may have in transfer storage. At most `MCP_SSH_FILE_SLOTS`. |
-| `MCP_SSH_FILE_SLOTS` | 16 | Files all callers together may have in transfer storage. |
+| `MCP_SSH_FILE_SLOTS_PER_PRINCIPAL` | 4 | Files one caller may have in transfer storage. |
+| `MCP_SSH_FILE_SLOTS` | 16 | Files all callers together may have in transfer storage. Applies to everyone, whatever the setting per caller. |
 
 The default command size is the longest single argument Linux accepts with
 4 KiB memory pages. A larger value helps only if every target accepts longer
