@@ -96,7 +96,7 @@ authenticated MCP session or a real SSH target.
 
 The HTTPS check also needs the `openssl` command. It generates local certificate
 authorities and loopback peers, and builds a disposable SSH account that refuses
-command execution. It checks gateway key discovery, notification delivery, and
+command execution. It checks signing-key discovery, notification delivery, and
 Loki reads with trusted, untrusted, expired, and wrong-host certificates, and
 checks that redirects are not followed. Its container mode requires a local
 Linux Docker daemon. Generated credentials and containers are removed; the
