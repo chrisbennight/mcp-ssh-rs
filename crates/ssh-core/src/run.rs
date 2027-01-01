@@ -475,7 +475,7 @@ struct Kept {
     session: SessionId,
     started: Instant,
     progress: Progress,
-    /// Absent once dropped to make room. The rest stays until the session
+    /// Absent once dropped, or if too large to keep. The rest stays until the session
     /// ends, so a later read is told what happened to the result.
     report: Option<Arc<Report>>,
 }
@@ -1215,18 +1215,23 @@ impl Runs {
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(live) = records.get(id) {
             let mut delivered = self.delivered.lock().unwrap_or_else(|e| e.into_inner());
+            let cost = report.held_bytes();
+            // One that can never fit must not push out the results that do.
+            let fits = cost <= self.limits.delivered_bytes;
             delivered.runs.insert(
                 id.to_owned(),
                 Kept {
                     session: live.authorization.session().clone(),
                     started: live.started,
                     progress: progress_of(&report.run, live),
-                    report: Some(Arc::clone(&report)),
+                    report: fits.then(|| Arc::clone(&report)),
                 },
             );
-            delivered.order.push_back(id.to_owned());
-            delivered.bytes = delivered.bytes.saturating_add(report.held_bytes());
-            delivered.fit(self.limits.delivered_bytes);
+            if fits {
+                delivered.order.push_back(id.to_owned());
+                delivered.bytes = delivered.bytes.saturating_add(cost);
+                delivered.fit(self.limits.delivered_bytes);
+            }
             drop(delivered);
             records.remove(id);
         }
@@ -1484,7 +1489,7 @@ pub enum RunError {
     #[error("no run named {run}")]
     Unknown { run: String },
     #[error(
-        "{run} {happened}; its result was already delivered and has since been dropped to make room for newer results"
+        "{run} {happened}; its result was already delivered and was not kept, because delivered results share a limited memory budget"
     )]
     Dropped { run: String, happened: &'static str },
     #[error("the record at entry {recorded} did not authorize {role} on {host}")]

@@ -3632,6 +3632,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found.stdout().text, "unread-output");
+        // Too large to keep, so it must not push out what does fit.
+        assert!(
+            bastion
+                .poll(&who, &session.id, &delivered[1], no_wait)
+                .await
+                .is_ok()
+        );
 
         let completions = bastion
             .ledger()
