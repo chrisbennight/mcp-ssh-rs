@@ -153,7 +153,8 @@ pub enum RunState {
     },
     /// The target reported that a signal killed the command.
     Signaled {
-        /// As the target sent it, such as `TERM`, cut off at 32 bytes.
+        /// As the target sent it, such as `TERM`. One over 32 bytes is
+        /// cut and ends in `…`.
         signal: ArrayString<32>,
     },
     /// The target closed the channel without reporting an exit status.
@@ -1069,20 +1070,20 @@ impl Runs {
     pub fn of_session(&self, session: &SessionId) -> Vec<Progress> {
         let records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         let delivered = self.delivered.lock().unwrap_or_else(|e| e.into_inner());
-        let mut runs: Vec<Progress> = records
+        let mut runs: Vec<(Instant, Progress)> = records
             .iter()
             .filter(|(_, live)| live.authorization.session() == session)
-            .map(|(id, live)| progress_of(&RunId(id.clone()), live))
+            .map(|(id, live)| (live.started, progress_of(&RunId(id.clone()), live)))
             .chain(
                 delivered
                     .runs
                     .values()
                     .filter(|kept| &kept.session == session)
-                    .map(Kept::progress),
+                    .map(|kept| (kept.started, kept.progress())),
             )
             .collect();
-        runs.sort_by_key(|run| run.elapsed_ms);
-        runs
+        runs.sort_by_key(|(started, _)| std::cmp::Reverse(*started));
+        runs.into_iter().map(|(_, run)| run).collect()
     }
 
     /// Reads counters and status without copying output.
@@ -1347,10 +1348,10 @@ fn signal_name_of(signal: &russh::Sig) -> ArrayString<32> {
         standard => format!("{standard:?}"),
     };
     let mut name = ArrayString::new();
-    for character in sent.chars() {
-        if name.try_push(character).is_err() {
-            break;
-        }
+    if name.try_push_str(&sent).is_err() {
+        // Marked, so that a cut name never passes for a whole one.
+        name.push_str(sent.get(..sent.floor_char_boundary(29)).unwrap_or_default());
+        name.push('…');
     }
     name
 }
@@ -2082,7 +2083,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_signal_is_reported_by_the_name_the_target_sent() {
-        for name in ["TERM", "SIG@example.com"] {
+        for (name, told) in [
+            ("TERM", "TERM"),
+            ("SIG@example.com", "SIG@example.com"),
+            (
+                "a-very-long-signal-name@example.com",
+                "a-very-long-signal-name@examp…",
+            ),
+        ] {
             let harness = harness_answering(Exec::Killed(name)).await;
             let outcome = runs(Limits::default())
                 .run(&harness.connection, recorded(&["echo", "hello"]))
@@ -2091,7 +2099,7 @@ mod tests {
             let RunState::Signaled { signal } = outcome.state else {
                 panic!("the signal was hidden: {:?}", outcome.state);
             };
-            assert_eq!(signal.as_str(), name);
+            assert_eq!(signal.as_str(), told);
             assert_eq!(outcome.stdout.text, "hello");
         }
     }
