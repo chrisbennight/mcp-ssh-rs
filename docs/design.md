@@ -16,7 +16,9 @@ bastion or fleet orchestrator. It does not provide port forwarding, tunneling,
 or protocols other than SSH. A session works with one configured host and
 account; there is no arbitrary destination supplied by the caller.
 
-Account permissions are enforced by the target operating system. An account
+Account permissions are enforced by the target operating system. The service
+does not defend against other users on the target: its file tools have the same
+exposure as running `mv` or `cp` through the same account. An account
 label does not configure or prove those permissions. Operators must verify the
 restrictions they intend, including filesystem access, sudo, and access to
 privileged sockets. The service cannot prevent an agent with independent SSH
