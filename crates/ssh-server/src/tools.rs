@@ -630,7 +630,7 @@ pub struct UploadArgs<T = String> {
     pub source: T,
     /// Explicitly permit replacement of an existing file. Interrupted writes may be partial.
     pub overwrite: bool,
-    /// Optional distinct temporary path in the same directory as the destination, however each is spelled; the target decides which directory that is. It is renamed over the destination, or over the file a destination link points to, which must be on the same filesystem. The new file has mode 0600. Requires overwrite and POSIX rename support. Cancellation may leave this temporary file behind.
+    /// Optional distinct temporary path on the same filesystem as the destination. It is renamed over the destination, or over the file a destination link points to. The new file has mode 0600. Requires overwrite and POSIX rename support. Cancellation may leave this temporary file behind.
     #[serde(default)]
     pub staging_path: Option<String>,
 }

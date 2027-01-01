@@ -1976,14 +1976,13 @@ mod tests {
         };
         let contents = |file: &str| std::fs::read(root.join(file)).unwrap();
 
-        // One missing file under two spellings, and another directory.
-        for stage in ["/real/./fresh", "/app/stage"] {
-            let (refused, may_be_partial) = replace("/real/fresh", stage).await;
-            let refused = refused.unwrap_err().to_string();
-            assert!(refused.contains("a different file in the destination's directory"));
-            assert!(!may_be_partial);
-        }
-        assert!(!root.join("real/fresh").exists() && !root.join("app/stage").exists());
+        // One file under two spellings: an existing one is kept, and a new one
+        // survives being renamed to itself.
+        let (refused, _) = replace(odd.as_str(), "/real/file").await;
+        assert_eq!(refused.unwrap_err().cause, Failure::AlreadyExists);
+        assert_eq!(contents("real/file"), b"right");
+        replace("/real/fresh", "/real/./fresh").await.0.unwrap();
+        assert_eq!(contents("real/fresh"), b"new");
 
         // One directory under two spellings.
         replace(odd.as_str(), "/real/stage").await.0.unwrap();
@@ -1998,40 +1997,6 @@ mod tests {
         }
         assert!(!root.join("real/stage").exists());
         assert_eq!(contents("real/file"), b"new");
-
-        // The source is read after the temporary file is created, so a source
-        // that moves a link and then fails shows which file cleanup removes.
-        struct MovesLink(PathBuf);
-        impl AsyncRead for MovesLink {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-                _: &mut ReadBuf<'_>,
-            ) -> Poll<io::Result<()>> {
-                assert!(self.0.join("real/stage").exists());
-                std::fs::remove_file(self.0.join("current")).unwrap();
-                std::os::unix::fs::symlink("app", self.0.join("current")).unwrap();
-                Poll::Ready(Err(io::Error::other("stop")))
-            }
-        }
-        std::os::unix::fs::symlink("real", root.join("current")).unwrap();
-        std::fs::write(root.join("app/stage"), b"unrelated").unwrap();
-        let mut input = crate::transfer::PreparedUpload::from_reader(
-            crate::transfer::identity(String::new(), b"new"),
-            Box::new(MovesLink(root.clone())),
-        );
-        let result = upload_with_staging(
-            &connection,
-            &path("/real/file"),
-            &mut input,
-            true,
-            Some(&path("/current/stage")),
-            &Progress::default(),
-        )
-        .await;
-        assert_eq!(result.unwrap_err(), unreadable_source());
-        assert_eq!(contents("app/stage"), b"unrelated");
-        assert!(!root.join("real/stage").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1717,7 +1717,7 @@ pub enum MediationError {
     #[error("the request approval was recorded, but the session approval was not activated: {0}")]
     SessionApprovalNotActivated(Box<MediationError>),
     #[error(
-        "staged replacement needs overwrite and a distinct temporary path in the destination directory"
+        "staged replacement needs overwrite and a temporary path that differs from the destination"
     )]
     InvalidStagingPath,
     #[error("the requested account access class does not match configuration")]
