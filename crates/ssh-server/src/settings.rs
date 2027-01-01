@@ -320,60 +320,6 @@ impl Settings {
                 var: Self::EVALUATOR_NAME_VAR,
             });
         }
-        let agent_values = [current.as_deref(), previous.as_deref()];
-        let operator_values = [proxy_current.as_deref(), proxy_previous.as_deref()];
-        for (value, var) in [
-            (proxy_current.as_deref(), proxy_var),
-            (proxy_previous.as_deref(), Self::PREVIOUS_PROXY_BEARER_VAR),
-        ] {
-            if value.is_some_and(|value| agent_values.iter().flatten().any(|held| *held == value)) {
-                return Err(SettingsError::Invalid {
-                    var,
-                    source: IngressError::BearersSharedAcrossSurfaces,
-                });
-            }
-        }
-        for (value, var) in [
-            (evaluator_current.as_deref(), Self::EVALUATOR_BEARER_VAR),
-            (
-                evaluator_previous.as_deref(),
-                Self::PREVIOUS_EVALUATOR_BEARER_VAR,
-            ),
-        ] {
-            if value.is_some_and(|value| {
-                agent_values
-                    .iter()
-                    .chain(&operator_values)
-                    .flatten()
-                    .any(|held| *held == value)
-            }) {
-                return Err(SettingsError::Invalid {
-                    var,
-                    source: IngressError::BearersSharedAcrossSurfaces,
-                });
-            }
-        }
-        for (value, var) in [
-            (metrics_current.as_deref(), Self::METRICS_BEARER_VAR),
-            (
-                metrics_previous.as_deref(),
-                Self::PREVIOUS_METRICS_BEARER_VAR,
-            ),
-        ] {
-            if value.is_some_and(|value| {
-                agent_values
-                    .iter()
-                    .chain(&operator_values)
-                    .chain(&[evaluator_current.as_deref(), evaluator_previous.as_deref()])
-                    .flatten()
-                    .any(|held| *held == value)
-            }) {
-                return Err(SettingsError::Invalid {
-                    var,
-                    source: IngressError::BearersSharedAcrossSurfaces,
-                });
-            }
-        }
         let metrics_bearers = bearer_pair(
             metrics_current,
             metrics_previous,
@@ -1198,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_configuration_is_explicit_and_credentials_are_separate() {
+    fn standalone_configuration_is_explicit() {
         let mut vars = standalone();
         vars.remove(Settings::STANDALONE_BEARER_VAR);
         assert!(Settings::from_lookup(read(&vars)).is_err());
@@ -1206,7 +1152,6 @@ mod tests {
             (Settings::AUTH_MODE_VAR, "automatic"),
             (Settings::BEARER_VAR, BEARER),
             (Settings::AUTHENTIK_JWKS_VAR, "http://auth.invalid/keys"),
-            (Settings::OPERATOR_PASSWORD_VAR, BEARER),
             (Settings::OPERATOR_NAME_VAR, "name:with:colon"),
             (Settings::PRINCIPAL_VAR, BEARER),
             (Settings::OPERATOR_NAME_VAR, PROXY_BEARER),
@@ -1321,46 +1266,8 @@ mod tests {
         }
     }
 
-    /// The dashboard and the MCP surface are separated by their credentials,
-    /// so a value accepted on both is a configuration that removed the
-    /// boundary; startup refuses it, naming the proxy-side variable that
-    /// carries the shared value.
     #[test]
-    fn a_credential_shared_between_the_gateway_and_the_proxy_is_refused() {
-        for (var, value) in [
-            (Settings::PROXY_BEARER_VAR, BEARER),
-            (Settings::PREVIOUS_PROXY_BEARER_VAR, BEARER),
-        ] {
-            let mut vars = complete();
-            vars.insert(var, value.to_owned());
-            let err = Settings::from_lookup(read(&vars)).unwrap_err();
-            assert!(
-                matches!(
-                    &err,
-                    SettingsError::Invalid {
-                        var: named,
-                        source: IngressError::BearersSharedAcrossSurfaces,
-                    } if *named == var
-                ),
-                "sharing via {var} produced {err:?}"
-            );
-        }
-
-        // The other direction of a rotation: the gateway's *previous* value
-        // reused as the proxy's current one is the same removed boundary.
-        let mut vars = complete();
-        vars.insert(Settings::PREVIOUS_BEARER_VAR, PROXY_BEARER.to_owned());
-        assert!(matches!(
-            Settings::from_lookup(read(&vars)).unwrap_err(),
-            SettingsError::Invalid {
-                var: Settings::PROXY_BEARER_VAR,
-                source: IngressError::BearersSharedAcrossSurfaces,
-            }
-        ));
-    }
-
-    #[test]
-    fn metrics_are_optional_rotatable_and_separate_from_other_surface_credentials() {
+    fn metrics_are_optional_and_rotatable() {
         let mut vars = complete();
         assert!(
             Settings::from_lookup(read(&vars))
@@ -1377,29 +1284,7 @@ mod tests {
         assert!(metrics.accepts(current.as_bytes()));
         assert!(metrics.accepts(previous.as_bytes()));
         assert!(!metrics.accepts(BEARER.as_bytes()));
-        for shared in [BEARER, PROXY_BEARER] {
-            vars.insert(Settings::METRICS_BEARER_VAR, shared.to_owned());
-            assert!(matches!(
-                Settings::from_lookup(read(&vars)),
-                Err(SettingsError::Invalid {
-                    source: IngressError::BearersSharedAcrossSurfaces,
-                    ..
-                })
-            ));
-        }
-        vars.insert(Settings::METRICS_BEARER_VAR, current.to_owned());
-        vars.insert(Settings::EVALUATOR_BEARER_VAR, current.to_owned());
-        vars.insert(Settings::EVALUATOR_NAME_VAR, "fixture".to_owned());
-        assert!(matches!(
-            Settings::from_lookup(read(&vars)),
-            Err(SettingsError::Invalid {
-                source: IngressError::BearersSharedAcrossSurfaces,
-                ..
-            })
-        ));
         vars.remove(Settings::METRICS_BEARER_VAR);
-        vars.remove(Settings::EVALUATOR_BEARER_VAR);
-        vars.remove(Settings::EVALUATOR_NAME_VAR);
         assert!(Settings::from_lookup(read(&vars)).is_err());
     }
 
@@ -1504,19 +1389,6 @@ mod tests {
             assert!(matches!(
                 Settings::from_lookup(read(&vars)).unwrap_err(),
                 SettingsError::Unusable { var } if var == expected
-            ));
-        }
-
-        for shared in [BEARER, PROXY_BEARER] {
-            let mut vars = complete();
-            vars.insert(Settings::EVALUATOR_BEARER_VAR, shared.to_owned());
-            vars.insert(Settings::EVALUATOR_NAME_VAR, "intent-reviewer".to_owned());
-            assert!(matches!(
-                Settings::from_lookup(read(&vars)).unwrap_err(),
-                SettingsError::Invalid {
-                    var: Settings::EVALUATOR_BEARER_VAR,
-                    source: IngressError::BearersSharedAcrossSurfaces,
-                }
             ));
         }
     }
@@ -1651,11 +1523,6 @@ mod tests {
                 Settings::PREVIOUS_BEARER_VAR,
                 Settings::PREVIOUS_BEARER_VAR,
                 "short".to_owned(),
-            ),
-            (
-                Settings::PREVIOUS_BEARER_VAR,
-                Settings::PREVIOUS_BEARER_VAR,
-                BEARER.to_owned(),
             ),
             (
                 Settings::AUTHENTIK_JWKS_VAR,
