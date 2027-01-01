@@ -203,10 +203,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for BoundedSftpStream<S> {
 
 /// A path on the target.
 ///
-/// Absolute and free of traversal. Not because the target would be confused by
-/// `..` — it would resolve it correctly — but because the path is what policy
-/// decided about, and the record should hold one spelling of it. Links on the
-/// target are followed, so this does not say which file is reached.
+/// Absolute, and kept exactly as the caller wrote it: the target resolves `..`,
+/// `.`, repeated slashes and links. Simplifying the text here could name a
+/// different file, because `a/link/../b` depends on where `link` leads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct RemotePath(String);
@@ -229,46 +228,12 @@ impl RemotePath {
         if raw.contains('\0') {
             return Err(PathError::InteriorNul);
         }
-        // One spelling per object, and the one that was written. `..` is the
-        // obvious way to name one file and reach another; `.` and an empty
-        // component are the quiet ways, because the target resolves
-        // `/etc/./shadow` and `/etc//shadow` to exactly what `/etc/shadow`
-        // resolves to while a decision, and the record of it, would carry a
-        // different string. Refused rather than rewritten: this is what policy
-        // will be asked about, and rewriting it here would mean the answer was
-        // about something the caller did not say.
-        let mut components = raw.split('/');
-        // The first is empty because the path is absolute, and a bare "/" ends
-        // with an empty last one — neither is a redundant spelling.
-        components.next();
-        let components: Vec<&str> = components.collect();
-        let last_position = components.len().saturating_sub(1);
-        for (position, component) in components.iter().enumerate() {
-            let last = position == last_position;
-            match *component {
-                ".." => return Err(PathError::Traversal),
-                "." => return Err(PathError::NotOneSpelling),
-                "" if !(last && raw == "/") => return Err(PathError::NotOneSpelling),
-                _ => {}
-            }
-        }
         Ok(Self(raw.to_owned()))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    /// The directory this path names something in.
-    ///
-    /// The root is its own parent: there is nothing above it to resolve.
-    #[must_use]
-    pub fn parent(&self) -> &str {
-        match self.0.rsplit_once('/') {
-            Some((parent, _)) if !parent.is_empty() => parent,
-            _ => "/",
-        }
     }
 }
 
@@ -288,14 +253,8 @@ pub enum PathError {
     TooLong { max: usize },
     #[error("a path must be absolute; the working directory is not something this service defines")]
     NotAbsolute,
-    #[error("a path containing `..` would be decided about as one file and read as another")]
-    Traversal,
     #[error("a path contains a NUL, which cannot cross the wire intact")]
     InteriorNul,
-    #[error(
-        "a path may be written only one way; `.`, `//` and a trailing `/` name the same file as a different string"
-    )]
-    NotOneSpelling,
 }
 
 async fn binary_stream(
@@ -387,12 +346,12 @@ async fn download_bounded(
         }
         let received = sink.receive(&mut reader).await;
         // The sink only learns that its stream broke. The reader knows why.
-        let received = received.map_err(|cause| match reader.failure.take() {
+        let received = received.map_err(|error| match reader.failure.take() {
             Some(reason) => FileError {
-                cause,
+                cause: error.cause,
                 detail: format!("Reading {:?} failed; {reason}.", path.as_str()),
             },
-            None => cause.into(),
+            None => error,
         });
         drop(reader);
         // This dedicated session releases its read handle on teardown. Do not
@@ -516,8 +475,8 @@ fn unreadable_source() -> FileError {
     }
 }
 
-/// Names the file an upload wrote when links led somewhere other than the
-/// requested path.
+/// Names the file an upload wrote when the target's path for it differs from
+/// the requested one.
 fn written_elsewhere(requested: &RemotePath, written: &str) -> Option<String> {
     (written != requested.as_str()).then(|| format!("Wrote to {}", quoted(written)))
 }
@@ -570,6 +529,13 @@ fn failed(step: &str, source: &SftpError) -> FileError {
 pub struct FileError {
     pub(crate) cause: Failure,
     pub(crate) detail: String,
+}
+
+impl FileError {
+    #[must_use]
+    pub const fn new(cause: Failure, detail: String) -> Self {
+        Self { cause, detail }
+    }
 }
 
 impl From<Failure> for FileError {
@@ -1550,7 +1516,8 @@ mod tests {
                         Failure::TooLarge
                     } else {
                         Failure::PublicationUnavailable
-                    })
+                    }
+                    .into())
                 })
             }
         }
@@ -1949,25 +1916,13 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    /// A path is what policy decided about, so anything that could resolve
-    /// somewhere else is refused before a decision is made about it.
     #[test]
-    fn a_path_that_could_resolve_elsewhere_is_refused() {
+    fn only_an_unusable_path_is_refused() {
         for (raw, expected) in [
             ("", PathError::Empty),
             ("etc/hosts", PathError::NotAbsolute),
             ("../etc/hosts", PathError::NotAbsolute),
-            ("/etc/../etc/shadow", PathError::Traversal),
-            ("/var/log/..", PathError::Traversal),
             ("/etc/ho\0sts", PathError::InteriorNul),
-            // The quiet spellings: the target resolves each of these to
-            // exactly what `/etc/shadow` resolves to, while a decision about
-            // one of them, and the record of it, would carry a different
-            // string. One object, one way to name it.
-            ("/etc/./shadow", PathError::NotOneSpelling),
-            ("/etc//shadow", PathError::NotOneSpelling),
-            ("/etc/shadow/", PathError::NotOneSpelling),
-            ("/.", PathError::NotOneSpelling),
         ] {
             assert_eq!(RemotePath::parse(raw), Err(expected), "accepted {raw:?}");
         }
@@ -1976,16 +1931,80 @@ mod tests {
             Err(PathError::TooLong { max: PATH_MAX })
         );
 
-        // A file whose own name contains dots is not traversal, and the root
-        // is the one path whose last component is legitimately empty.
-        assert!(RemotePath::parse("/").is_ok());
-        assert!(RemotePath::parse("/etc/hosts").is_ok());
-        assert!(RemotePath::parse("/etc/.hidden").is_ok());
-        assert!(RemotePath::parse("/etc/..hidden").is_ok());
-        assert!(RemotePath::parse("/var/log/syslog.1").is_ok());
-        assert!(
-            serde_json::from_str::<RemotePath>(r#""../etc/passwd""#).is_err(),
-            "a traversing path deserialized"
+        assert!(serde_json::from_str::<RemotePath>(r#""../etc/passwd""#).is_err());
+    }
+
+    /// `/app/link/../file` is `/real/file`; simplified as text it would be
+    /// `/app/file`, so the contents show which path the target was sent.
+    #[tokio::test]
+    async fn the_target_resolves_paths_as_written() {
+        let root = scratch();
+        for directory in ["app", "real/sub"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        std::os::unix::fs::symlink("../real/sub", root.join("app/link")).unwrap();
+        std::fs::write(root.join("app/file"), b"decoy").unwrap();
+        std::fs::write(root.join("real/file"), b"right").unwrap();
+        let connection = served(&root).await;
+        let odd = path("/app//link/./../file");
+        let read = download(&connection, &odd, &HashSink, DownloadWindow::default());
+        assert_eq!(
+            read.await.unwrap(),
+            crate::transfer::identity(String::new(), b"right")
         );
+        let listing = inspect(
+            &connection,
+            &path("/app/"),
+            InfoOperation::List,
+            64,
+            1 << 20,
+            DownloadWindow::default(),
+            Arc::default(),
+        )
+        .await;
+        assert!(matches!(
+            listing.unwrap(),
+            FileInfo::List { entries, .. } if entries.len() == 2
+        ));
+
+        let replace = async |remote: &str, stage: &str| {
+            let mut input =
+                crate::transfer::PreparedUpload::new(String::new(), b"new".to_vec()).unwrap();
+            let progress = Progress::default();
+            let (remote, stage) = (path(remote), path(stage));
+            let result = upload_with_staging(
+                &connection,
+                &remote,
+                &mut input,
+                true,
+                Some(&stage),
+                &progress,
+            );
+            (result.await, progress.writing.load(Ordering::Acquire))
+        };
+        let contents = |file: &str| std::fs::read(root.join(file)).unwrap();
+
+        // One file under two spellings: an existing one is kept, and a new one
+        // survives being renamed to itself.
+        let (refused, _) = replace(odd.as_str(), "/real/file").await;
+        assert_eq!(refused.unwrap_err().cause, Failure::AlreadyExists);
+        assert_eq!(contents("real/file"), b"right");
+        replace("/real/fresh", "/real/./fresh").await.0.unwrap();
+        assert_eq!(contents("real/fresh"), b"new");
+
+        // One directory under two spellings.
+        replace(odd.as_str(), "/real/stage").await.0.unwrap();
+        assert_eq!(contents("real/file"), b"new");
+        assert_eq!(contents("app/file"), b"decoy");
+
+        // These name no file to write.
+        for directory in ["/real/file/", "/real/", "/real/.", "/real/sub/..", "/gone/"] {
+            let (refused, may_be_partial) = replace(directory, "/real/stage").await;
+            assert!(refused.is_err(), "{directory}");
+            assert!(!may_be_partial, "{directory}");
+        }
+        assert!(!root.join("real/stage").exists());
+        assert_eq!(contents("real/file"), b"new");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

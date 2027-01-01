@@ -291,6 +291,72 @@ async fn progress_without_a_run_lists_the_runs_of_the_session() {
     assert!(ssh_core::run::RunId::parse(newest("run")).is_ok());
 }
 
+/// A file must still be there when its approval is given, however long that
+/// takes, and must not hold a slot once the approval is out of the question.
+#[tokio::test]
+async fn a_file_waiting_on_an_approval_lasts_as_long_as_the_approval_can() {
+    let (bastion, approved) = populated().await;
+    let caller = PrincipalId::parse("demo-agent").unwrap();
+    let session = bastion
+        .recent_session_snapshots(8)
+        .into_iter()
+        .map(|snapshot| snapshot.session.id)
+        .find(|id| *id != approved)
+        .unwrap();
+    let clock = Arc::new(ssh_core::clock::TestClock::at(0));
+    let files =
+        Arc::new(crate::transfer::Transfers::new(clock.clone(), "https://ssh.example").unwrap());
+    let staged = async || {
+        let sink = files.file_destination(&caller, None, false).await.unwrap();
+        let mut bytes = std::io::Cursor::new(b"waiting");
+        sink.receive(&mut bytes).await.unwrap().uri
+    };
+    let upload = async |source: &str| {
+        let arguments = serde_json::json!({
+            "host": "demo-web", "role": "operator", "access_class": "privileged",
+            "session": session.as_str(), "intent": "place the report",
+            "path": "/tmp/report", "source": source, "overwrite": false,
+        });
+        crate::tools::dispatch_with_files(
+            Some(&files),
+            &bastion,
+            &crate::notify::Silence,
+            None,
+            &crate::mcp::AuthenticatedPrincipal::new(caller.clone()),
+            rmcp::model::CallToolRequestParams::new("ssh_upload")
+                .with_arguments(arguments.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap()
+    };
+    let (earlier, newest) = (staged().await, staged().await);
+    for source in [&earlier, &newest] {
+        let waiting = upload(source).await;
+        assert_eq!(waiting.get("outcome").unwrap(), "awaiting_approval");
+        let why = waiting.get("why").unwrap().as_str().unwrap();
+        assert!(why.contains("3600 seconds") && why.contains("900 seconds"));
+    }
+
+    // Nearly the whole hour to decide and fifteen minutes to collect.
+    clock.advance(4_400_000);
+    files.sweep().await;
+    assert!(
+        files.input(&caller, &earlier).await.is_err(),
+        "a retry under a new reference kept both"
+    );
+    assert!(files.input(&caller, &newest).await.is_ok());
+
+    let request = bastion.waiting_for_approval().pop().unwrap().id;
+    let operator = ssh_core::approval::Approver::Human {
+        who: "demo-operator".into(),
+    };
+    bastion.decide(&request, operator, false).unwrap();
+    assert_eq!(upload(&newest).await.get("outcome").unwrap(), "refused");
+    assert!(files.input(&caller, &newest).await.is_err());
+}
+
 #[tokio::test]
 async fn commands_after_session_approval_are_present_in_history() {
     let (bastion, session) = populated().await;

@@ -135,7 +135,9 @@ where
         Router::new()
             .nest_service(MCP_PATH, mcp)
             .layer(axum::middleware::from_fn_with_state(
-                crate::request_limits::Limits::default().with_metrics(bastion.metrics()),
+                crate::request_limits::Limits::default()
+                    .for_commands(bastion.command_bytes())
+                    .with_metrics(bastion.metrics()),
                 crate::request_limits::admit,
             ))
             .layer(axum::middleware::from_fn_with_state(
@@ -750,7 +752,7 @@ mod tests {
                     .method("POST")
                     .uri(MCP_PATH)
                     .header("authorization", format!("Bearer {token}"))
-                    .body(Body::from(vec![b' '; 256 * 1024 + 1]))
+                    .body(Body::from(vec![b' '; 1_048_571]))
                     .unwrap(),
             )
             .await

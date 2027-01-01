@@ -486,7 +486,8 @@ pub fn catalog() -> ListToolsResult {
                 POLL,
                 "Read a run without executing it again. Waits briefly for a running command, then \
                  returns its output so far as still_running. A finished result can be read again \
-                 until the session ends or newer results need its memory; a dropped result says so. \
+                 until the session closes, or for ten minutes after an expired session's last command \
+                 ends, unless newer results need its memory; a dropped result says so. \
                  One larger than the service's whole memory budget for results is returned only once. \
                  Returns the same shape as ssh_exec.",
                 ToolAnnotations::new()
@@ -630,7 +631,7 @@ pub struct UploadArgs<T = String> {
     pub source: T,
     /// Explicitly permit replacement of an existing file. Interrupted writes may be partial.
     pub overwrite: bool,
-    /// Optional distinct temporary path in the destination directory. It is renamed over the destination, or over the file a destination link points to, which must be on the same filesystem. The new file has mode 0600. Requires overwrite and POSIX rename support. Cancellation may leave this temporary file behind.
+    /// Optional distinct temporary path on the same filesystem as the destination. It is renamed over the destination, or over the file a destination link points to. The new file has mode 0600. Requires overwrite and POSIX rename support. Cancellation may leave this temporary file behind.
     #[serde(default)]
     pub staging_path: Option<String>,
 }
@@ -650,7 +651,7 @@ pub fn catalog_with_files(files: Option<&crate::transfer::Transfers>) -> ListToo
             ToolAnnotations::new().read_only(false).destructive(false).idempotent(false).open_world(true),
         ));
         catalog.tools.push(tool::<UploadArgs, ExecResult>(
-            "ssh_upload", "Place an uploaded file reference on the SSH target. No inline or base64 content. Set overwrite explicitly. Writes through symbolic links; stdout names the file written when links led to a different path. With staging_path, the new file has mode 0600 whatever the old mode was. Success releases an uploaded reference. Unknown outcomes require investigation before retrying.",
+            "ssh_upload", "Place an uploaded file reference on the SSH target. No inline or base64 content. Set overwrite explicitly. Writes through symbolic links; stdout names the file written when its path differs from the one requested. With staging_path, the new file has mode 0600 whatever the old mode was. Success releases an uploaded reference. Unknown outcomes require investigation before retrying.",
             ToolAnnotations::new().read_only(false).destructive(true).idempotent(false).open_world(true),
         ));
     }
@@ -837,6 +838,10 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 .map(ssh_core::files::RemotePath::parse)
                 .transpose()
                 .map_err(bad_request)?;
+            let source = match &args.source {
+                Source::Native(uri) => uri.clone(),
+                Source::S3(file) => file.uri.clone(),
+            };
             let input = match args.source {
                 Source::Native(uri) if uri.starts_with(s3::PREFIX) => {
                     return Err(bad_request("use the original S3 file reference"));
@@ -858,6 +863,20 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 .await
             {
                 Ok(executed) => {
+                    match &executed {
+                        Executed::AwaitingApproval { asked, .. }
+                        | Executed::ApprovalLapsed { asked, .. } => {
+                            let asked = asked.asked();
+                            let last_use = asked.decide_by.saturating_add(asked.collect_within);
+                            let remaining = last_use.saturating_sub(bastion.now());
+                            store.keep_for_approval(&source, asked.id.as_str(), remaining);
+                        }
+                        Executed::Refused {
+                            request: Some(request),
+                            ..
+                        } => store.keep_for_approval(&source, request.as_str(), 0),
+                        Executed::Ran { .. } | Executed::Refused { .. } => {}
+                    }
                     announce(notifier, dashboard, &executed);
                     ok(&exec_result(executed, dashboard))
                 }
@@ -1112,7 +1131,16 @@ fn exec_result(executed: Executed, dashboard: Option<&url::Url>) -> ExecResult {
         }
         Executed::AwaitingApproval { decision, asked } => ExecResult::AwaitingApproval {
             request: asked.asked().id.as_str().to_owned(),
-            why: decision.explanation().to_owned(),
+            why: format!(
+                "{}; it must be decided within {} seconds of being asked, and then collected within {} seconds",
+                decision.explanation(),
+                asked
+                    .asked()
+                    .decide_by
+                    .saturating_sub(asked.asked().asked_at)
+                    / 1_000,
+                asked.asked().collect_within / 1_000
+            ),
             decide_at: decide_at(dashboard, &asked),
         },
         Executed::ApprovalLapsed {
@@ -1123,12 +1151,16 @@ fn exec_result(executed: Executed, dashboard: Option<&url::Url>) -> ExecResult {
             // somebody, which is true of the new request but says nothing of
             // the answer that was already given and went uncollected. That is
             // the part a caller cannot work out for itself.
-            why: held_and(&agreement_lapsed(&lapsed_from)),
+            why: held_and(&agreement_lapsed(
+                &lapsed_from,
+                asked.asked().collect_within,
+            )),
             decide_at: decide_at(dashboard, &asked),
         },
         Executed::Refused {
             decision,
             refused_by,
+            ..
         } => ExecResult::Refused {
             // A person's no is final, and saying it while repeating that the
             // command is waiting for one would read as something still to come
@@ -1171,10 +1203,11 @@ fn approved_by(approver: &ssh_core::approval::Approver) -> String {
 ///
 /// Names the person rather than the window: what a caller has to pass on is
 /// that somebody's decision did not take effect, and whose it was.
-fn agreement_lapsed(approver: &ssh_core::approval::Approver) -> String {
+fn agreement_lapsed(approver: &ssh_core::approval::Approver, collect_within: u64) -> String {
     format!(
-        "{}, and that agreement expired before it was collected, so the command did not run and is waiting for a person again",
-        approved_by(approver)
+        "{}, and that agreement expired because it was not collected within {} seconds, so the command did not run and is waiting for a person again",
+        approved_by(approver),
+        collect_within / 1_000
     )
 }
 
@@ -1812,6 +1845,7 @@ mod tests {
         // answer could be built without.
         let ExecResult::Refused { why } = exec_result(
             Executed::Refused {
+                request: None,
                 decision: held_for_a_person(),
                 refused_by: Some(Approver::Human {
                     who: "chris".to_owned(),

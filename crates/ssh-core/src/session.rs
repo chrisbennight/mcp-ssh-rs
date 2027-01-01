@@ -5,7 +5,7 @@
 //! happens inside one, so that a record of what happened has something to
 //! attribute it to and a human approving work has something to approve.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -141,7 +141,7 @@ pub enum PurposeError {
 /// a command.
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 #[error(
-    "you hold {limit} of {limit} session slots (open or connecting); wait for connection setup to finish, close an unused session with ssh_close_session using its session, host, role, and access_class, or inspect Sessions in the dashboard. Closing a session may interrupt its running work"
+    "you hold {limit} of {limit} session slots (open, connecting, or expired with a command still running); wait for connection setup to finish, close an unused session with ssh_close_session using its session, host, role, and access_class, or inspect Sessions in the dashboard. Closing a session may interrupt its running work"
 )]
 pub struct TooManySessions {
     pub limit: usize,
@@ -190,6 +190,10 @@ pub struct Session {
     opened_at: Millis,
     last_used: Millis,
     lifetime: Lifetime,
+    /// Whether a command was running when last noted, and the latest it can
+    /// have ended.
+    working: bool,
+    worked_at: Millis,
 }
 
 impl Session {
@@ -213,7 +217,12 @@ impl Session {
 
     /// Whether the session is old enough to stop remembering.
     fn forgettable(&self, now: Millis) -> bool {
-        self.expiry(now).is_some() && now >= self.lapsed_at().saturating_add(self.lifetime.grace)
+        // Counted from the end of its last command, so that a command which
+        // outlived the session leaves its owner time to read the result.
+        let over = self.lapsed_at().max(self.worked_at);
+        self.expiry(now).is_some()
+            && !self.working
+            && now >= over.saturating_add(self.lifetime.grace)
     }
 }
 
@@ -268,9 +277,14 @@ pub enum SessionError {
     /// other principals' sessions by comparing error messages.
     #[error("no such session")]
     Unknown,
-    #[error("session expired")]
+    #[error(
+        "the session expired because it {} {} seconds; open a new session to run more. Commands it already started are not stopped, and ssh_poll still reads them in this session for a while",
+        match why { Expiry::MaxLifetime => "reached its lifetime of", Expiry::Idle => "went unused for" },
+        limit / 1_000
+    )]
     Expired {
         why: Expiry,
+        limit: Millis,
         context: Box<LapsedContext>,
     },
 }
@@ -335,6 +349,8 @@ impl<C: Clock> Opening<'_, C> {
             opened_at: now,
             last_used: now,
             lifetime: self.store.lifetime,
+            working: false,
+            worked_at: now,
         };
         sessions.insert(session.id.0.clone(), session.clone());
         self.reservation.fetch_sub(1, Ordering::Relaxed);
@@ -435,7 +451,9 @@ impl<C: Clock> SessionStore<C> {
             // likely to still be coming back for it.
             let stale = sessions
                 .values()
-                .filter(|held| held.principal == principal && held.expiry(now).is_some())
+                .filter(|held| {
+                    held.principal == principal && held.expiry(now).is_some() && !held.working
+                })
                 .min_by_key(|held| held.lapsed_at())
                 .map(|held| held.id.0.clone());
             let Some(stale) = stale else {
@@ -491,6 +509,25 @@ impl<C: Clock> SessionStore<C> {
         sessions.retain(|_, held| !held.forgettable(now));
     }
 
+    /// Notes which sessions have a command running.
+    ///
+    /// A command is not stopped because its session expired, so an expired
+    /// session with one running still holds a connection. It keeps its slot and
+    /// is remembered until the command ends.
+    pub(crate) fn note_work(&self, working: &HashSet<SessionId>) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.clock.now();
+        for held in sessions.values_mut() {
+            let working = working.contains(&held.id);
+            // Also when it has just stopped: it may have ended only now, and its
+            // owner is promised the whole time to read the result.
+            if working || held.working {
+                held.worked_at = now;
+            }
+            held.working = working;
+        }
+    }
+
     /// Every session that can still be used.
     ///
     /// For whoever holds something *per* session — a connection, most
@@ -503,9 +540,9 @@ impl<C: Clock> SessionStore<C> {
     /// eventually miss one.
     ///
     /// A lapsed session is still *held* — that is what tells its owner it
-    /// lapsed and what it was for — but it refuses every command from the
-    /// instant it expires, so anything held on its behalf is already
-    /// unreachable and this does not report it as a reason to keep it.
+    /// lapsed and what it was for — but it refuses every new command from the
+    /// instant it expires, so this does not report it. What a command already
+    /// running in it still needs is for the holder to ask about separately.
     #[must_use]
     pub fn live(&self) -> Vec<SessionId> {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -621,7 +658,7 @@ impl<C: Clock> SessionStore<C> {
         })
     }
 
-    /// Live sessions and pending opens against the configured principal limit.
+    /// Live or still-working sessions and pending opens against the configured principal limit.
     #[must_use]
     pub fn usage(&self, principal: &PrincipalId) -> (usize, usize) {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -630,7 +667,10 @@ impl<C: Clock> SessionStore<C> {
         (
             sessions
                 .values()
-                .filter(|session| &session.principal == principal && session.expiry(now).is_none())
+                .filter(|session| {
+                    &session.principal == principal
+                        && (session.working || session.expiry(now).is_none())
+                })
                 .count()
                 .saturating_add(
                     pending
@@ -716,15 +756,53 @@ impl<C: Clock> SessionStore<C> {
             // that nothing else touches would otherwise keep answering
             // `Expired` from a session past its grace period, and keep its
             // context in memory, forever.
+            let limit = match why {
+                Expiry::MaxLifetime => session.lifetime.max,
+                Expiry::Idle => session.lifetime.idle,
+            };
             if session.forgettable(now) {
                 sessions.remove(id.as_str());
             }
-            return Err(SessionError::Expired { why, context });
+            return Err(SessionError::Expired {
+                why,
+                limit,
+                context,
+            });
         }
 
         let session = sessions.get_mut(id.as_str()).ok_or(SessionError::Unknown)?;
         session.last_used = now;
         Ok(session.clone())
+    }
+
+    /// Retrieves a session to read or stop what it already started.
+    ///
+    /// Answers for an expired session too, for as long as it is remembered:
+    /// expiry ends the right to start work, not the owner's access to results.
+    pub fn owned_session(
+        &self,
+        id: &SessionId,
+        principal: &PrincipalId,
+    ) -> Result<Session, SessionError> {
+        match self.use_session(id, principal) {
+            Err(expired @ SessionError::Expired { .. }) => self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id.as_str())
+                .cloned()
+                .ok_or(expired),
+            other => other,
+        }
+    }
+
+    /// Whether a session is still held, live or expired.
+    #[must_use]
+    pub fn remembers(&self, id: &SessionId) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id.as_str())
     }
 
     /// Ends a session early.
@@ -966,7 +1044,7 @@ mod tests {
         let err = store
             .use_session(&session.id, &principal("alice"))
             .unwrap_err();
-        let SessionError::Expired { why, context } = err else {
+        let SessionError::Expired { why, context, .. } = err else {
             panic!("expected expiry, got {err:?}");
         };
         assert_eq!(why, Expiry::Idle);
@@ -1248,10 +1326,42 @@ mod tests {
         open(&store, "alice");
     }
 
+    /// Giving its slot away would forget a command that is still running and
+    /// still holds a connection.
+    #[test]
+    fn an_expired_session_keeps_its_slot_while_its_command_runs() {
+        let store = SessionStore::new(TestClock::at(1_000), LIFETIME, 1);
+        let session = open(&store, "alice");
+        store.note_work(&HashSet::from([session.id.clone()]));
+        store.clock.advance(LIFETIME.max + LIFETIME.grace);
+        assert!(store.reserve(principal("alice")).is_err());
+        assert_eq!(store.usage(&principal("alice")), (1, 1));
+
+        store.note_work(&HashSet::new());
+        assert!(store.reserve(principal("alice")).is_ok());
+    }
+
+    /// Nobody may have looked since long before the command ended.
+    #[test]
+    fn an_expired_session_is_remembered_from_when_its_command_is_seen_to_end() {
+        let store = SessionStore::new(TestClock::at(1_000), LIFETIME, 1);
+        let session = open(&store, "alice");
+        store.note_work(&HashSet::from([session.id.clone()]));
+        store.clock.advance(LIFETIME.max + LIFETIME.grace);
+
+        store.note_work(&HashSet::new());
+        store.clock.advance(LIFETIME.grace - 1);
+        store.sweep();
+        assert!(store.remembers(&session.id));
+        store.clock.advance(1);
+        store.sweep();
+        assert!(!store.remembers(&session.id));
+    }
+
     #[test]
     fn session_exhaustion_explains_ownership_and_how_to_release_a_slot() {
         let message = TooManySessions { limit: 8 }.to_string();
-        assert!(message.contains("you hold 8 of 8 session slots (open or connecting)"));
+        assert!(message.contains("you hold 8 of 8 session slots (open, connecting, or expired with a command still running)"));
         for field in [
             "ssh_close_session",
             "session",

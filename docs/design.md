@@ -16,7 +16,9 @@ bastion or fleet orchestrator. It does not provide port forwarding, tunneling,
 or protocols other than SSH. A session works with one configured host and
 account; there is no arbitrary destination supplied by the caller.
 
-Account permissions are enforced by the target operating system. An account
+Account permissions are enforced by the target operating system. The service
+does not defend against other users on the target: its file tools have the same
+exposure as running `mv` or `cp` through the same account. An account
 label does not configure or prove those permissions. Operators must verify the
 restrictions they intend, including filesystem access, sudo, and access to
 privileged sockets. The service cannot prevent an agent with independent SSH
@@ -77,19 +79,21 @@ Connections verify the configured host key and use the configured credential.
 A lost connection may be established again for the same session between
 commands. Reconnecting never changes accounts or replays a command whose
 outcome is unknown. Results distinguish confirmed completion, refusal to start,
-still-running work, and an unknown outcome. A signal is reported by name. A
-connection lost before the target reports an ending leaves the outcome unknown.
+still-running work, and an unknown outcome. Expiry ends a session's right to
+start work, not work it has started: a running command finishes on its
+connection, and its owner can read or cancel it until the session is forgotten
+shortly afterwards. A signal is reported by name. A connection lost before the target reports an ending leaves the outcome unknown.
 
 Output is visible while a command runs. A delivered result can be read again
-until its session ends or a shared memory budget drops it, so a lost response is
-never a reason to run a command again. Unread results are not dropped to make
+until its session is forgotten or a shared memory budget drops it, so a lost
+response is never a reason to run a command again. Unread results are not dropped to make
 room, and reading a dropped one says what happened to it. The session's owner
 can list its runs. Reading a result never executes or records it again.
 
 Commands are argument vectors quoted for the target's POSIX shell. Quoting
 preserves argument boundaries; it does not make a program or a shell payload
-safe. Agents also provide bounded command intent, recorded as agent-supplied
-evidence rather than trusted user authorization.
+safe. Command size is limited as sent, after quoting. Agents also provide
+bounded command intent, recorded as agent-supplied evidence rather than trusted user authorization.
 
 ## Local human review
 
@@ -177,7 +181,8 @@ partial and are not replayed.
 Storage is a transfer buffer, not an archive. It reserves bounded capacity
 before transfers, validates complete uploads before use, releases an upload
 reference once its upload succeeds and a native HTTP download
-reference once its bytes have been sent in full, and expires the rest.
+reference once its bytes have been sent in full, and expires the rest. A file
+whose upload waits for approval is kept until that approval can no longer be used.
 The server cannot observe client GET completion at the object store, so
 S3 downloads remain renewable until the snapshot expires. Exact file size and digest metadata are
 ordinary protected metadata, not credential values. Local outputs publish after
