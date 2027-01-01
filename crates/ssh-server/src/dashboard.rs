@@ -2384,7 +2384,7 @@ fn decision_failure(
 ) -> Response {
     if let MediationError::SessionApprovalNotActivated(error) = why {
         tracing::error!(%error, request=id.as_str(), "one-time approval recorded but session approval not activated");
-        return (StatusCode::INTERNAL_SERVER_ERROR, message_html("This request was approved and its answer was recorded. The session approval was not activated. Any previous session approval was not changed by this attempt. Inspect the request and current session activity before trying another action.")).into_response();
+        return (StatusCode::INTERNAL_SERVER_ERROR, message_html(&format!("This request was approved and its answer was recorded. The session approval was not activated, because {error}. Any previous session approval was not changed by this attempt. Inspect the request and current session activity before trying another action."))).into_response();
     }
     if let MediationError::Audit(why) = why {
         let told = if agreed {
@@ -3035,11 +3035,18 @@ mod tests {
         let unrecorded = MediationError::Audit(ssh_core::audit::AuditError::NotRecorded {
             reason: "disk full".to_owned(),
         });
-        for (agreed, told) in [
-            (true, "You can answer the request again"),
-            (false, "Your refusal stands"),
+        let not_activated =
+            MediationError::SessionApprovalNotActivated(Box::new(unrecorded.clone()));
+        for (agreed, why, told) in [
+            (true, &unrecorded, "You can answer the request again"),
+            (false, &unrecorded, "Your refusal stands"),
+            (
+                true,
+                &not_activated,
+                "The session approval was not activated",
+            ),
         ] {
-            let response = decision_failure(&id, agreed, &unrecorded);
+            let response = decision_failure(&id, agreed, why);
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
             let body = axum::body::to_bytes(response.into_body(), 64 << 10)
                 .await
