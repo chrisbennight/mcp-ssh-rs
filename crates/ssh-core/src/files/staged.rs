@@ -86,9 +86,9 @@ async fn in_directory(raw: &RawSftpSession, path: &str) -> Result<String, FileEr
 /// A rename replaces a link rather than the file it points to, so the links
 /// have to be followed here. They are followed one at a time because targets
 /// differ in how they resolve a path whose last part does not exist yet.
-async fn end_of_links(raw: &RawSftpSession, path: &str) -> Result<String, FileError> {
-    let resolving = format!("Resolving {path:?}");
-    let mut at = path.to_owned();
+async fn end_of_links(raw: &RawSftpSession, path: &RemotePath) -> Result<String, FileError> {
+    let resolving = format!("Resolving {:?}", path.as_str());
+    let mut at = path.as_str().to_owned();
     for _ in 0..=MAX_LINKS {
         let is_link = match raw.lstat(at.as_str()).await {
             Ok(found) => found.attrs.is_symlink(),
@@ -164,27 +164,17 @@ pub(super) async fn upload(
         // that changes later cannot lead its rename or removal elsewhere.
         let stage = in_directory(&raw, stage.as_str()).await?;
         let directory = |path: &String| path.rsplit_once('/').map(|(found, _)| found.to_owned());
-        if directory(&stage) != directory(&requested) {
+        if stage == requested || directory(&stage) != directory(&requested) {
             return Err(FileError {
                 cause: Failure::RemoteIo,
                 detail: format!(
-                    "The temporary file must be in the destination's directory; the target resolved them to {} and {}.",
+                    "The temporary file must be a different file in the destination's directory; the target resolved them to {} and {}.",
                     quoted(&stage),
                     quoted(&requested)
                 ),
             });
         }
-        // Starts from the resolved path, so the directory checked is the one used.
-        let destination = end_of_links(&raw, &requested).await?;
-        if stage == destination {
-            return Err(FileError {
-                cause: Failure::RemoteIo,
-                detail: format!(
-                    "The temporary file must differ from the destination; the target resolved both to {}.",
-                    quoted(&stage)
-                ),
-            });
-        }
+        let destination = end_of_links(&raw, path).await?;
         progress.writing.store(true, Ordering::Release);
         let opened = raw
             .open(

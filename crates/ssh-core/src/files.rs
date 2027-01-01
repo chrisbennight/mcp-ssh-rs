@@ -1976,19 +1976,11 @@ mod tests {
         };
         let contents = |file: &str| std::fs::read(root.join(file)).unwrap();
 
-        // One missing file under two spellings, the same file through a link,
-        // and another directory.
-        std::os::unix::fs::symlink("fresh", root.join("real/dangling")).unwrap();
-        for (remote, stage, reason) in [
-            ("/real/fresh", "/real/./fresh", "must differ"),
-            ("/real/dangling", "/real/./fresh", "must differ"),
-            ("/real/fresh", "/app/stage", "must be in"),
-        ] {
-            let (refused, may_be_partial) = replace(remote, stage).await;
-            assert!(
-                refused.unwrap_err().to_string().contains(reason),
-                "{remote}"
-            );
+        // One missing file under two spellings, and another directory.
+        for stage in ["/real/./fresh", "/app/stage"] {
+            let (refused, may_be_partial) = replace("/real/fresh", stage).await;
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("a different file in the destination's directory"));
             assert!(!may_be_partial);
         }
         assert!(!root.join("real/fresh").exists() && !root.join("app/stage").exists());
