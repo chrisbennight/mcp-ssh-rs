@@ -27,7 +27,7 @@ use russh::ChannelMsg;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
-use crate::audit::{Authorization, LONGEST_SECRET_SHAPE, Receipt, secret_shape};
+use crate::audit::{Authorization, Receipt};
 use crate::connect::Connection;
 use crate::session::SessionId;
 
@@ -115,7 +115,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            output_bytes: 1 << 20,
+            output_bytes: 16 << 20,
             transfer_timeout: Duration::from_secs(1800),
             download_window: crate::files::DownloadWindow::default(),
             checksum_bytes: 64 << 20,
@@ -132,13 +132,6 @@ pub struct Stream {
     pub truncated: bool,
     /// How much the target produced, including what was discarded.
     pub bytes: u64,
-    /// What this stream looked like, if it looked like credential material.
-    ///
-    /// Decided as the output arrives rather than from what survived the bound,
-    /// because that is the only moment all of it exists. A stream can carry a
-    /// key past the point where retention of its bytes stops, and a reader of
-    /// the record has to be told that whether or not the bytes were kept.
-    pub matched: Option<&'static str>,
 }
 
 /// Where an execution has got to.
@@ -249,10 +242,6 @@ pub struct Outcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<Transferred>,
     info: Option<crate::files::FileInfo>,
-    #[serde(skip)]
-    stdout_bytes: Option<Arc<Vec<u8>>>,
-    #[serde(skip)]
-    stderr_bytes: Option<Arc<Vec<u8>>>,
 }
 
 /// A file a transfer moved, and which way it went.
@@ -266,17 +255,6 @@ enum Transferred {
 }
 
 impl Outcome {
-    pub fn stdout_bytes(&self) -> &[u8] {
-        self.stdout_bytes
-            .as_ref()
-            .map_or(&[], |bytes| bytes.as_slice())
-    }
-    pub fn stderr_bytes(&self) -> &[u8] {
-        self.stderr_bytes
-            .as_ref()
-            .map_or(&[], |bytes| bytes.as_slice())
-    }
-
     pub const fn info(&self) -> Option<&crate::files::FileInfo> {
         self.info.as_ref()
     }
@@ -346,8 +324,6 @@ impl Outcome {
             run,
             authorization,
             state,
-            stdout_bytes: Some(Arc::new(stdout.text.as_bytes().to_vec())),
-            stderr_bytes: None,
             stdout,
             file: None,
             info: None,
@@ -355,7 +331,6 @@ impl Outcome {
                 text: String::new(),
                 truncated: false,
                 bytes: 0,
-                matched: None,
             },
         }
     }
@@ -466,11 +441,6 @@ struct Collected {
     kept: Arc<Vec<u8>>,
     seen: u64,
     limit: usize,
-    /// What the whole stream looked like, decided as it went past.
-    matched: Option<&'static str>,
-    /// The tail of the last piece, so a shape falling across the join between
-    /// two of them is still seen.
-    carried: Vec<u8>,
 }
 
 impl Collected {
@@ -479,22 +449,11 @@ impl Collected {
             kept: Arc::default(),
             seen: 0,
             limit,
-            matched: None,
-            carried: Vec::new(),
         }
     }
 
     fn push(&mut self, data: &[u8]) {
         self.seen = self.seen.saturating_add(data.len() as u64);
-        // Every byte is looked at here, kept or not: this is the only point at
-        // which the whole stream exists.
-        if self.matched.is_none() {
-            let mut window = std::mem::take(&mut self.carried);
-            window.extend_from_slice(data);
-            self.matched = secret_shape(&String::from_utf8_lossy(&window));
-            let overlap = window.len().saturating_sub(LONGEST_SECRET_SHAPE);
-            self.carried = window.split_off(overlap.min(window.len()));
-        }
         let room = self.limit.saturating_sub(self.kept.len());
         if room > 0 {
             Arc::make_mut(&mut self.kept).extend_from_slice(data.get(..room).unwrap_or(data));
@@ -506,7 +465,6 @@ impl Collected {
             text: String::new(),
             truncated: self.seen > self.kept.len() as u64,
             bytes: self.seen,
-            matched: self.matched,
         }
     }
 }
@@ -942,9 +900,7 @@ impl Runs {
                     // And in that case the reading continues. Stopping here
                     // would settle the run while the channel is still open,
                     // which says the stream is complete when more of it may be
-                    // coming — including the bytes that would have shown it to
-                    // be a credential. What is withheld is decided from a whole
-                    // stream, so the stream has to be whole first.
+                    // coming.
                     ChannelMsg::Failure if !began => {
                         record.state = RunState::Refused;
                         break;
@@ -1284,27 +1240,19 @@ fn snapshot_of(id: &RunId, live: &Live) -> Outcome {
         stderr: record.stderr.snapshot(),
         file: record.file.clone(),
         info: record.info.clone(),
-        stdout_bytes: if complete {
-            Some(Arc::clone(&record.stdout.kept))
-        } else {
-            None
-        },
-        stderr_bytes: if complete {
-            Some(Arc::clone(&record.stderr.kept))
-        } else {
-            None
-        },
     };
+    let kept = complete.then(|| {
+        (
+            Arc::clone(&record.stdout.kept),
+            Arc::clone(&record.stderr.kept),
+        )
+    });
     drop(record);
     // Terminal streams are immutable. Decode only after releasing the record
-    // mutex; withheld audit output needs counters rather than a text copy.
-    if complete {
-        if outcome.stdout.matched.is_none() {
-            outcome.stdout.text = String::from_utf8_lossy(outcome.stdout_bytes()).into_owned();
-        }
-        if outcome.stderr.matched.is_none() {
-            outcome.stderr.text = String::from_utf8_lossy(outcome.stderr_bytes()).into_owned();
-        }
+    // mutex.
+    if let Some((stdout, stderr)) = kept {
+        outcome.stdout.text = String::from_utf8_lossy(&stdout).into_owned();
+        outcome.stderr.text = String::from_utf8_lossy(&stderr).into_owned();
     }
     outcome
 }
@@ -1347,13 +1295,13 @@ mod tests {
     use crate::{HostId, RoleId};
 
     #[tokio::test]
-    async fn running_snapshots_copy_no_retained_output_and_completion_preserves_bytes() {
+    async fn running_snapshots_copy_no_output_and_completion_returns_all_of_it() {
         let runs = Arc::new(runs(Limits::default()));
         let id = runs.mint_id();
         let mut stdout = Collected::new(1 << 20);
         let bytes = [0_u8, 255, b'a', b'\n'].repeat(1 << 18);
         stdout.push(&bytes);
-        stdout.push(b"aws_secret_access_key = synthetic");
+        stdout.push(b"past the limit");
         let live = Arc::new(Live {
             record: Mutex::new(Record {
                 file: None,
@@ -1377,10 +1325,8 @@ mod tests {
             assert!(runs.finished(&id).is_none());
             let pending = runs.wait(&id, Duration::ZERO).await.unwrap();
             assert_eq!(pending.stdout.text.capacity(), 0);
-            assert!(pending.stdout_bytes.is_none());
             assert!(pending.stdout.bytes > bytes.len() as u64);
             assert!(pending.stdout.truncated);
-            assert!(pending.stdout.matched.is_some());
         }
         let mut waiters = tokio::task::JoinSet::new();
         for _ in 0..8 {
@@ -1395,25 +1341,18 @@ mod tests {
             while let Some(result) = waiters.join_next().await {
                 let result = result.unwrap();
                 assert_eq!(result.state(), RunState::Exited { code: 0 });
-                assert_eq!(result.stdout_bytes(), bytes);
             }
         })
         .await
         .unwrap();
         let completed = runs.wait(&id, Duration::from_secs(30)).await.unwrap();
-        assert_eq!(completed.stdout_bytes(), bytes);
-        assert!(completed.stdout.text.is_empty());
-        assert!(completed.stdout.matched.is_some());
-        let second = runs.finished(&id).unwrap();
-        assert_eq!(second.stdout_bytes(), bytes);
-        assert!(std::ptr::eq(
-            completed.stdout_bytes(),
-            second.stdout_bytes()
-        ));
+        assert!(completed.stdout.bytes > bytes.len() as u64);
+        assert!(completed.stdout.truncated);
+        assert_eq!(completed.stdout.text, String::from_utf8_lossy(&bytes));
     }
 
     #[test]
-    fn completed_snapshots_share_retained_bytes_and_decode_audit_text() {
+    fn completed_snapshots_repeat_the_same_decoded_text() {
         let mut stdout = Collected::new(4096);
         stdout.push(b"complete output");
         let live = Live {
@@ -1436,7 +1375,6 @@ mod tests {
         let second = snapshot_of(&id, &live);
         assert_eq!(first.stdout.text, "complete output");
         assert_eq!(second.stdout.text, first.stdout.text);
-        assert!(std::ptr::eq(first.stdout_bytes(), second.stdout_bytes()));
     }
 
     #[tokio::test]
@@ -1667,10 +1605,9 @@ mod tests {
         /// a target contradicting itself. Nothing obliges a target to be
         /// coherent, and a caller still has to be told something true.
         Recants,
-        /// The same contradiction, with a secret split across it: half a key,
-        /// the negative reply, then the rest. Neither half is recognisable
-        /// alone, so only a reader that kept going sees what the stream is.
-        RecantsMidSecret,
+        /// The same contradiction, with output on both sides of the reply, so
+        /// only a reader that kept going has all of it.
+        RecantsMidOutput,
     }
 
     #[derive(Clone)]
@@ -1774,28 +1711,17 @@ mod tests {
                     });
                     return Ok(());
                 }
-                Exec::RecantsMidSecret => {
-                    // Half a key, the negative reply, then the rest. A reader
-                    // that stopped at the reply would keep the half it had and
-                    // never learn what it was holding.
+                Exec::RecantsMidOutput => {
                     let handle = session.handle();
                     tokio::spawn(async move {
-                        // Split so that neither half is a shape on its own:
-                        // only the join is one, so recognising it is proof the
-                        // whole stream was read rather than proof the first
-                        // piece happened to look alarming.
-                        let _ = handle
-                            .data(channel, Bytes::from_static(b"aws_secret_"))
-                            .await;
+                        let _ = handle.data(channel, Bytes::from_static(b"before ")).await;
                         let _ = handle.channel_failure(channel).await;
                         // Long enough that a reader which stopped at the reply
                         // has already settled the run: the rest arrives after,
                         // so having it is proof the reading continued rather
                         // than proof it was buffered in time.
                         tokio::time::sleep(Duration::from_millis(200)).await;
-                        let _ = handle
-                            .data(channel, Bytes::from_static(b"access_key = AKIAEXAMPLE"))
-                            .await;
+                        let _ = handle.data(channel, Bytes::from_static(b"after")).await;
                         let _ = handle.close(channel).await;
                     });
                     return Ok(());
@@ -1945,24 +1871,17 @@ mod tests {
         assert_eq!(outcome.stdout().text, "hello");
     }
 
-    /// What a stream is gets decided from the whole stream, so the reader has
-    /// to see the whole stream. A target that declines the request halfway
-    /// through a key would otherwise stop the reading there, and the half
-    /// already collected — unrecognisable on its own — would be released as
-    /// ordinary output while the rest, and what it proves, never arrives.
+    /// A target that declines the request partway through its output has still
+    /// produced the rest of it, and all of it belongs to the caller.
     #[tokio::test]
-    async fn a_secret_split_across_a_refusal_is_still_recognised() {
-        let harness = harness_answering(Exec::RecantsMidSecret).await;
+    async fn output_after_a_refusal_is_still_collected() {
+        let harness = harness_answering(Exec::RecantsMidOutput).await;
         let outcome = runs(Limits::default())
-            .run(&harness.connection, recorded(&["cat", "credentials"]))
+            .run(&harness.connection, recorded(&["echo", "hello"]))
             .await
             .expect("the run is reported, not an error");
 
-        assert!(
-            outcome.stdout().matched.is_some(),
-            "the stream was not recognised as a secret: {:?}",
-            outcome.stdout()
-        );
+        assert_eq!(outcome.stdout().text, "before after");
     }
 
     /// A channel that ends having carried nothing back leaves the question
@@ -2285,61 +2204,6 @@ mod tests {
                 .await
                 .is_ok(),
             "the run cannot be asked about"
-        );
-    }
-
-    /// Output arrives in pieces and a shape can fall across the join between
-    /// two of them. Reading each piece on its own would miss every credential
-    /// that did not happen to arrive whole - which is most of them, since the
-    /// pieces are however the transport chose to split the bytes.
-    #[test]
-    fn a_shape_split_across_two_arrivals_is_one_shape() {
-        // Split so that neither piece is a shape on its own - otherwise the
-        // second piece would match by itself and the join would go untested.
-        let mut collected = Collected::new(1 << 20);
-        collected.push(b"region=us-east-1\naws_secret_");
-        assert!(collected.matched.is_none(), "half a shape is not a shape");
-        collected.push(b"access_key = wJalrXUtnFEMI\n");
-
-        assert!(
-            collected.matched.is_some(),
-            "a shape arriving in two pieces was missed"
-        );
-    }
-
-    /// The output bound decides what is *kept*, not what is *seen*. A key that
-    /// appears past the bound is still a key, and a record that called that
-    /// stream ordinary output which happens to be short would be wrong about
-    /// the one thing this pass exists to be right about.
-    #[tokio::test]
-    async fn a_secret_past_the_output_bound_is_still_recognised() {
-        let harness = harness().await;
-        let runs = runs(Limits {
-            output_bytes: 16,
-            ..Limits::default()
-        });
-
-        let outcome = runs
-            .run(
-                &harness.connection,
-                recorded(&[
-                    "sh",
-                    "-c",
-                    "printf 'x%.0s' $(seq 1 200); printf -- '-----BEGIN OPENSSH PRIVATE KEY-----'",
-                ]),
-            )
-            .await
-            .unwrap();
-
-        assert!(outcome.stdout().truncated, "the bound should have applied");
-        assert!(
-            !outcome.stdout().text.contains("BEGIN"),
-            "the key should be past the retained prefix: {:?}",
-            outcome.stdout().text
-        );
-        assert!(
-            outcome.stdout().matched.is_some(),
-            "output past the bound was not recognised"
         );
     }
 

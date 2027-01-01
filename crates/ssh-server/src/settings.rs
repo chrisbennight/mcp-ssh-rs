@@ -51,6 +51,8 @@ pub struct Settings {
     pub sessions_per_principal: usize,
     pub download_window: ssh_core::files::DownloadWindow,
     pub checksum_bytes: u64,
+    /// Bytes captured from each command output stream.
+    pub output_bytes: usize,
     pub operator_header: axum::http::HeaderName,
     pub(crate) s3: Option<Arc<crate::transfer::s3::Storage>>,
     pub file_origin: Option<Url>,
@@ -119,6 +121,7 @@ impl std::fmt::Debug for Settings {
             .field("sessions_per_principal", &self.sessions_per_principal)
             .field("download_window", &self.download_window)
             .field("checksum_bytes", &self.checksum_bytes)
+            .field("output_bytes", &self.output_bytes)
             .field("registry", &self.registry)
             .field("bearers", &self.bearers)
             .field("proxy_bearers", &self.proxy_bearers)
@@ -143,6 +146,7 @@ impl Settings {
     pub const SESSIONS_PER_PRINCIPAL_VAR: &'static str = "MCP_SSH_SESSIONS_PER_PRINCIPAL";
     pub const DEFAULT_SESSIONS_PER_PRINCIPAL: usize = 32;
     pub const CHECKSUM_BYTES_VAR: &'static str = "MCP_SSH_CHECKSUM_MAX_BYTES";
+    pub const OUTPUT_BYTES_VAR: &'static str = "MCP_SSH_OUTPUT_MAX_BYTES";
     pub const SFTP_READ_AHEAD_VAR: &'static str = "MCP_SSH_SFTP_READ_AHEAD";
     pub const AUTH_MODE_VAR: &'static str = "MCP_SSH_AUTH_MODE";
     pub const STANDALONE_BEARER_VAR: &'static str = "MCP_SSH_BEARER";
@@ -525,8 +529,17 @@ impl Settings {
                 var: Self::CHECKSUM_BYTES_VAR,
             });
         }
+        let output_bytes = usize::try_from(positive(
+            &lookup,
+            Self::OUTPUT_BYTES_VAR,
+            Limits::default().output_bytes as u64,
+        )?)
+        .map_err(|_| SettingsError::Unusable {
+            var: Self::OUTPUT_BYTES_VAR,
+        })?;
         Ok(Self {
             checksum_bytes,
+            output_bytes,
             metrics_bearers,
             download_window,
             sessions_per_principal: usize::try_from(positive(
@@ -566,6 +579,7 @@ impl Settings {
         bounds.run.transfer_timeout = self.transfers.timeout;
         bounds.run.download_window = self.download_window;
         bounds.run.checksum_bytes = self.checksum_bytes;
+        bounds.run.output_bytes = self.output_bytes;
         bounds
     }
 }
@@ -860,6 +874,29 @@ mod tests {
         for invalid in ["0", "-1", "18446744073709551615"] {
             let mut vars = standalone();
             vars.insert(Settings::CHECKSUM_BYTES_VAR, invalid.to_owned());
+            assert!(Settings::from_lookup(read(&vars)).is_err());
+        }
+    }
+
+    #[test]
+    fn output_limit_defaults_and_reaches_the_run_budget() {
+        for (configured, expected) in [(None, 16 << 20), (Some("4096"), 4096)] {
+            let mut vars = standalone();
+            if let Some(value) = configured {
+                vars.insert(Settings::OUTPUT_BYTES_VAR, value.to_owned());
+            }
+            assert_eq!(
+                Settings::from_lookup(read(&vars))
+                    .unwrap()
+                    .bounds()
+                    .run
+                    .output_bytes,
+                expected
+            );
+        }
+        for invalid in ["0", "-1", "16MB", ""] {
+            let mut vars = standalone();
+            vars.insert(Settings::OUTPUT_BYTES_VAR, invalid.to_owned());
             assert!(Settings::from_lookup(read(&vars)).is_err());
         }
     }

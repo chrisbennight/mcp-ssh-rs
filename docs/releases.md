@@ -5,7 +5,7 @@ combined result with the [local checks and container checks](../CONTRIBUTING.md#
 A job that did not start is not a successful check.
 
 Exercise the [Quickstart](quickstart.md) against disposable targets, including
-configured account access, human approval, file upload/download, and bulk output.
+configured account access, human approval, file upload/download, and large command output.
 Verify teardown and record the platform and client actually tested.
 
 ## Source and licensing

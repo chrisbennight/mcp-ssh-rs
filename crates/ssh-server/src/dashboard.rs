@@ -768,7 +768,7 @@ fn wire_output(label: &'static str, output: &serde_json::Value) -> Option<Output
                 note.push_str("; dashboard preview truncated");
             }
             if output.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) {
-                note.push_str("; execution capture truncated");
+                note.push_str("; recorded output truncated");
             }
             Some(OutputShown {
                 label,
@@ -812,7 +812,7 @@ fn wire_retained_output(label: &'static str, output: &serde_json::Value) -> Opti
         text.len()
     );
     if output.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) {
-        note.push_str("; execution capture truncated");
+        note.push_str("; recorded output truncated");
     }
     Some(OutputShown {
         label,
@@ -3904,7 +3904,7 @@ mod tests {
             "the retained tail was omitted: {body}"
         );
         assert!(body.contains("target produced 9000 bytes"));
-        assert!(body.contains("execution capture truncated"));
+        assert!(body.contains("recorded output truncated"));
         assert!(body.contains("Saved history"));
     }
 
@@ -3925,7 +3925,7 @@ mod tests {
         assert_eq!(shown.preview.len(), OPERATIONS_OUTPUT_PREVIEW_BYTES - 1);
         assert!(shown.preview.chars().all(|ch| ch == 'x'));
         assert!(shown.note.contains("dashboard preview truncated"));
-        assert!(shown.note.contains("execution capture truncated"));
+        assert!(shown.note.contains("recorded output truncated"));
         assert!(shown.note.contains("target produced 9000 bytes"));
 
         let controls = wire_output(

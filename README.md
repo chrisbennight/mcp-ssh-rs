@@ -53,9 +53,8 @@ limit. Clients can also use temporary S3 links for ordinary files.
 checksum without returning file contents. Uploads can request staged replacement
 when the SFTP peer supports it. [File operations](docs/file-transfers.md#metadata-listings-and-checksums).
 
-**Collect large command results as files.** Keep bulk output outside the model's
-context and retrieve it through the configured byte channel.
-[Choose a file channel](docs/file-transfers.md).
+**Read command results inline.** Results include everything captured from
+the command, up to a configurable limit per output stream. [Command output](docs/file-transfers.md#command-output).
 
 **Measure service load.** Export connection and audit latency, active work,
 completed transfer bytes, and reserved storage through an optional authenticated

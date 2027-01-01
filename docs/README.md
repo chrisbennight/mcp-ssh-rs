@@ -15,7 +15,7 @@ before configuring any existing SSH host.
 | Connect an MCP client | [Tested client walkthrough](clients.md) | A running demo; Node.js for MCP Inspector CLI |
 | Choose standalone or gateway access | [Authentication](operations.md#choose-authentication-explicitly) | An operator-controlled deployment |
 | Configure my own SSH host | [Add a host](operations.md#add-a-host) | A target account, its credential, and a verified host key |
-| Upload files or retrieve large output | [File transfers](file-transfers.md) | A configured byte channel and an authorized SSH session |
+| Upload or download files | [File transfers](file-transfers.md) | A configured byte channel and an authorized SSH session |
 | Review requests and recover interrupted work | [Approvals and recovery](operations.md#approvals-and-recovery) | Access to the operator surface and target administration when needed |
 | Collect records or enable optional integrations | [Logs and integrations](operations.md#logs-and-optional-integrations) | An operator-managed destination |
 | Configure outbound certificate trust | [Outbound connections](outbound-connections.md) | Your deployment's certificate authorities |
