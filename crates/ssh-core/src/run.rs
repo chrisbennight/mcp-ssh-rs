@@ -11,6 +11,10 @@
 //! the same outcome shape with the work still identified, and can ask again.
 //! Nothing is orphaned by being slow.
 //!
+//! A delivered result is kept and can be read again, because a response can be
+//! lost and running the command again may be unsafe or need a new approval.
+//! Delivered results share one memory budget, and the oldest are dropped first.
+//!
 //! Output is bounded, because a command's output arrives on a connection this
 //! service holds and a caller cannot be trusted to have picked a command that
 //! produces a sensible amount of it. When the bound is reached the response says
@@ -18,11 +22,12 @@
 //! looks complete.
 
 use std::collections::BTreeSet;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use arrayvec::ArrayString;
 use russh::ChannelMsg;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -103,6 +108,8 @@ pub struct MalformedRunId;
 pub struct Limits {
     /// Bytes retained per stream before output is truncated.
     pub output_bytes: usize,
+    /// Bytes of delivered results kept, across every session, for reading again.
+    pub delivered_bytes: usize,
     /// Maximum elapsed time for one file operation.
     pub transfer_timeout: Duration,
     /// Bounded read-ahead for each SFTP download.
@@ -116,6 +123,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             output_bytes: 16 << 20,
+            delivered_bytes: 64 << 20,
             transfer_timeout: Duration::from_secs(1800),
             download_window: crate::files::DownloadWindow::default(),
             checksum_bytes: 64 << 20,
@@ -143,6 +151,12 @@ pub enum RunState {
     Exited {
         code: u32,
     },
+    /// The target reported that a signal killed the command.
+    Signaled {
+        /// As the target sent it, such as `TERM`. One over 32 bytes is
+        /// cut and ends in `…`.
+        signal: ArrayString<32>,
+    },
     /// The target closed the channel without reporting an exit status.
     ///
     /// Distinct from an exit code, because "the command ended somehow" and "the
@@ -155,19 +169,16 @@ pub enum RunState {
     /// negative one. A caller can send the command somewhere else, or send a
     /// different command, knowing this one did not happen.
     Refused,
-    /// Nobody said whether it ran.
+    /// Nobody said how it ended, or whether it ran at all.
     ///
-    /// The channel ended without the target answering the request, producing
-    /// output, reporting a status, or naming a signal — or the request could
-    /// not be sent at all, which is the same silence one step earlier. The
-    /// command may have run; it may never have started.
+    /// The connection was lost before the target reported an ending, the
+    /// channel closed without any sign that the command began, or the request
+    /// could not be sent. The command may have finished, failed, still be
+    /// running, or never have started. Any output captured first is kept.
     ///
-    /// This exists because the alternatives are both claims nobody can support.
-    /// Calling it ended says the work happened, and a caller then does not
-    /// redo work that may still be undone. Calling it refused says the work did
-    /// not happen, and a caller then repeats a command that may have already
-    /// changed the target — the worse of the two, which is why silence is not
-    /// quietly folded into either.
+    /// Calling it ended or refused would be a claim nobody can support, and a
+    /// caller told nothing ran would repeat a command that may have already
+    /// changed the target.
     Indeterminate,
     /// The transfer failed; a remote write may already have changed its target.
     TransferFailed {
@@ -188,8 +199,9 @@ impl RunState {
         match self {
             Self::Running => "is still running",
             Self::Exited { .. } | Self::Ended => "ran",
+            Self::Signaled { .. } => "ran and was killed by a signal",
             Self::Refused => "did not run",
-            Self::Indeterminate => "may or may not have run",
+            Self::Indeterminate => "may or may not have run to completion",
             Self::TransferFailed { .. } => "failed to transfer",
         }
     }
@@ -199,6 +211,8 @@ impl RunState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Progress {
     pub run: RunId,
+    /// The start of the command line, to tell one run from another.
+    pub command: String,
     pub state: RunState,
     pub elapsed_ms: u64,
     pub stdout_bytes: u64,
@@ -228,11 +242,21 @@ pub enum Cancellation {
 /// say what a run did is the store that watched it.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Outcome {
-    run: RunId,
     /// What permitted this run: which entry, in which record, for whom. Copied
     /// from the receipt when the run is registered, so recording what happened
     /// never has to look the decision back up or be told who it was for.
     authorization: Authorization,
+    #[serde(flatten)]
+    report: Report,
+}
+
+/// What a run did, without what authorized it.
+///
+/// Separate so that a result kept for reading again does not hold on to its
+/// authorization, which occupies one of the record's limited active proofs.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Report {
+    run: RunId,
     state: RunState,
     /// Kept separate rather than interleaved: a caller checking whether a
     /// command complained cannot do so if the complaint is mixed into its
@@ -254,7 +278,35 @@ enum Transferred {
     Source(crate::action::FileIdentity),
 }
 
-impl Outcome {
+impl std::ops::Deref for Outcome {
+    type Target = Report;
+
+    fn deref(&self) -> &Report {
+        &self.report
+    }
+}
+
+impl Report {
+    /// What keeping this costs: output as decoded, any directory listing, and
+    /// a file's URI, whose length a caller can choose.
+    fn held_bytes(&self) -> usize {
+        let listing = match &self.info {
+            Some(crate::files::FileInfo::List { entries, .. }) => {
+                entries.iter().fold(0_usize, |sum, entry| {
+                    sum.saturating_add(size_of_val(entry))
+                        .saturating_add(entry.name.as_ref().map_or(0, String::len))
+                })
+            }
+            _ => 0,
+        };
+        self.stdout
+            .text
+            .len()
+            .saturating_add(self.stderr.text.len())
+            .saturating_add(listing)
+            .saturating_add(self.moved_file().map_or(0, |file| file.uri.len()))
+    }
+
     pub const fn info(&self) -> Option<&crate::files::FileInfo> {
         self.info.as_ref()
     }
@@ -281,18 +333,6 @@ impl Outcome {
         &self.run
     }
 
-    /// What permitted this run.
-    #[must_use]
-    pub const fn authorization(&self) -> &Authorization {
-        &self.authorization
-    }
-
-    /// The record entry that authorized this run.
-    #[must_use]
-    pub const fn decided(&self) -> u64 {
-        self.authorization.sequence()
-    }
-
     #[must_use]
     pub const fn state(&self) -> RunState {
         self.state
@@ -308,6 +348,33 @@ impl Outcome {
         &self.stderr
     }
 
+    /// Whether this execution outlived the wait it was given.
+    ///
+    /// Policy needs this distinct from a finished run: work that outlives its
+    /// caller can also outlive the window that authorized it.
+    #[must_use]
+    pub fn still_running(&self) -> bool {
+        self.state == RunState::Running
+    }
+}
+
+impl Outcome {
+    /// What permitted this run.
+    #[must_use]
+    pub const fn authorization(&self) -> &Authorization {
+        &self.authorization
+    }
+
+    /// The record entry that authorized this run.
+    #[must_use]
+    pub const fn decided(&self) -> u64 {
+        self.authorization.sequence()
+    }
+
+    pub(crate) fn into_report(self) -> Report {
+        self.report
+    }
+
     /// An outcome for a run authorized by a given record entry, for tests that
     /// need one without starting a process. Compiled out of every non-test
     /// build: outside them this is minted by the store from a receipt, and
@@ -321,27 +388,20 @@ impl Outcome {
         stdout: Stream,
     ) -> Self {
         Self {
-            run,
             authorization,
-            state,
-            stdout,
-            file: None,
-            info: None,
-            stderr: Stream {
-                text: String::new(),
-                truncated: false,
-                bytes: 0,
+            report: Report {
+                run,
+                state,
+                stdout,
+                file: None,
+                info: None,
+                stderr: Stream {
+                    text: String::new(),
+                    truncated: false,
+                    bytes: 0,
+                },
             },
         }
-    }
-
-    /// Whether this execution outlived the wait it was given.
-    ///
-    /// Policy needs this distinct from a finished run: work that outlives its
-    /// caller can also outlive the window that authorized it.
-    #[must_use]
-    pub fn still_running(&self) -> bool {
-        self.state == RunState::Running
     }
 }
 
@@ -377,6 +437,9 @@ pub struct Runs {
     /// account for it.
     minted_by: String,
     records: Mutex<HashMap<String, Arc<Live>>>,
+    /// Recorded runs whose result a caller has been given. Taken after
+    /// `records` when both are held.
+    delivered: Mutex<Delivered>,
     /// Set when the service is stopping.
     ///
     /// Read while the records are held, so refusing and registering cannot
@@ -397,6 +460,46 @@ pub struct Runs {
     /// those are the ones whose outcome the record will not have, and a number
     /// tells whoever reads that log nothing they can act on.
     reading: Arc<Mutex<BTreeSet<String>>>,
+}
+
+/// Results callers have been given, kept so that they can be read again.
+#[derive(Default)]
+struct Delivered {
+    runs: HashMap<String, Kept>,
+    /// Runs whose report is still held, oldest delivery first.
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+struct Kept {
+    session: SessionId,
+    started: Instant,
+    progress: Progress,
+    /// Absent once dropped, or if too large to keep. The rest stays until the session
+    /// ends, so a later read is told what happened to the result.
+    report: Option<Arc<Report>>,
+}
+
+impl Kept {
+    fn progress(&self) -> Progress {
+        Progress {
+            elapsed_ms: elapsed_ms(self.started),
+            ..self.progress.clone()
+        }
+    }
+}
+
+impl Delivered {
+    /// Drops the oldest results until the rest fit.
+    fn fit(&mut self, budget: usize) {
+        while self.bytes > budget
+            && let Some(oldest) = self.order.pop_front()
+        {
+            if let Some(report) = self.runs.get_mut(&oldest).and_then(|run| run.report.take()) {
+                self.bytes = self.bytes.saturating_sub(report.held_bytes());
+            }
+        }
+    }
 }
 
 /// Takes a run out of the reading set however its reader ends.
@@ -420,6 +523,7 @@ struct Live {
     /// What permitted this run. Fixed when the run is registered, so asking
     /// about it later still says what permitted it and which record said so.
     authorization: Authorization,
+    command: String,
     /// Signalled when the execution reaches a terminal state.
     settled: Notify,
     started: Instant,
@@ -487,6 +591,7 @@ impl Runs {
             completions: Arc::new(tokio::sync::Semaphore::new(64)),
             minted_by: hex(&bytes),
             records: Mutex::new(HashMap::new()),
+            delivered: Mutex::default(),
             stopping: AtomicBool::new(false),
             reading: Arc::new(Mutex::new(BTreeSet::new())),
         }
@@ -579,6 +684,7 @@ impl Runs {
                 state: RunState::Running,
             }),
             authorization: recorded.authorization().clone(),
+            command: command_start(recorded.command()),
             settled: Notify::new(),
             started: Instant::now(),
             cancel: Notify::new(),
@@ -784,6 +890,7 @@ impl Runs {
                 state: RunState::Running,
             }),
             authorization: recorded.authorization().clone(),
+            command: command_start(recorded.command()),
             settled: Notify::new(),
             started: Instant::now(),
             cancel: Notify::new(),
@@ -837,15 +944,17 @@ impl Runs {
                 announce(settled_id, live, watcher, reading, completions).await;
                 return;
             }
-            let mut code = None;
+            let mut ending = None;
+            // A lost connection ends the channel without this, and only then is
+            // it unknown whether the command is over.
+            let mut closed = false;
             // Whether anything says the command began.
             //
             // The request is made with a reply asked for, so a target that
             // takes it says so — but the reply is not the only evidence, and
             // treating it as the only evidence would report a command that
             // produced output as one that never started. Anything only a
-            // running command can produce counts: its output, its exit status,
-            // the signal that killed it.
+            // running command can produce counts as well.
             let mut began = false;
             loop {
                 let message = tokio::select! {
@@ -873,18 +982,19 @@ impl Runs {
                         began = true;
                         record.stderr.push(&data);
                     }
-                    // Only a process that ran is killed by a signal. The state
-                    // stays `Ended` — there is no exit status to report — but
-                    // this is not a command that failed to start.
-                    ChannelMsg::ExitSignal { .. } => began = true,
+                    ChannelMsg::ExitSignal { signal_name, .. } => {
+                        ending = Some(RunState::Signaled {
+                            signal: signal_name_of(&signal_name),
+                        });
+                    }
                     // Recorded, not settled. Output can still arrive after the
                     // status does, and reporting a finished run whose streams
                     // are still filling would hand back an outcome that looks
                     // complete and is not.
                     ChannelMsg::ExitStatus { exit_status } => {
-                        began = true;
-                        code = Some(exit_status);
+                        ending = Some(RunState::Exited { code: exit_status });
                     }
+                    ChannelMsg::Close => closed = true,
                     // The negative reply to the exec request. Discarding it
                     // leaves a command that never started looking like one that
                     // is merely slow. Nothing further is coming on this channel
@@ -901,31 +1011,26 @@ impl Runs {
                     // would settle the run while the channel is still open,
                     // which says the stream is complete when more of it may be
                     // coming.
-                    ChannelMsg::Failure if !began => {
+                    ChannelMsg::Failure if !began && ending.is_none() => {
                         record.state = RunState::Refused;
                         break;
                     }
                     _ => {}
                 }
             }
-            // The channel is closed, and what to call the run is decided by
-            // what arrived on it rather than by guessing.
-            //
-            // An exit status settles it: only a command that ran has one.
-            // Anything else a running command produces — its output, the reply
-            // taking the request, the signal that killed it — says it began,
-            // and it ended without saying how. If none of that arrived, nobody
-            // said anything: the target may have started the command and lost
-            // the connection before its reply left, or may never have taken it.
-            // That is not a fact this can supply, so it does not.
+            // No more messages are coming, and what to call the run is decided
+            // by what arrived rather than by guessing. Only a command that ran
+            // has an exit status or a signal. Without either, a channel the
+            // target closed after the command began has ended; anything else
+            // leaves the outcome unknown.
             {
                 let mut record = live.record.lock().unwrap_or_else(|e| e.into_inner());
                 if record.state == RunState::Running {
-                    record.state = match (code, began) {
-                        (Some(code), _) => RunState::Exited { code },
-                        (None, true) => RunState::Ended,
-                        (None, false) => RunState::Indeterminate,
-                    };
+                    record.state = ending.unwrap_or(if began && closed {
+                        RunState::Ended
+                    } else {
+                        RunState::Indeterminate
+                    });
                 }
             }
             drop(active);
@@ -953,35 +1058,55 @@ impl Runs {
             .unwrap_or_else(|e| e.into_inner())
             .get(id.as_str())
             .is_some_and(|live| live.authorization.session() == session)
+            || self
+                .delivered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .runs
+                .get(id.as_str())
+                .is_some_and(|kept| &kept.session == session)
     }
 
-    /// Reads counters and status without copying output or releasing the run.
+    /// The runs of `session`, newest first.
+    #[must_use]
+    pub fn of_session(&self, session: &SessionId) -> Vec<Progress> {
+        let records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let delivered = self.delivered.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runs: Vec<(Instant, Progress)> = records
+            .iter()
+            .filter(|(_, live)| live.authorization.session() == session)
+            .map(|(id, live)| (live.started, progress_of(&RunId(id.clone()), live)))
+            .chain(
+                delivered
+                    .runs
+                    .values()
+                    .filter(|kept| &kept.session == session)
+                    .map(|kept| (kept.started, kept.progress())),
+            )
+            .collect();
+        runs.sort_by_key(|(started, _)| std::cmp::Reverse(*started));
+        runs.into_iter().map(|(_, run)| run).collect()
+    }
+
+    /// Reads counters and status without copying output.
     pub fn progress(&self, id: &RunId) -> Result<Progress, RunError> {
-        let live = self
+        if let Some(live) = self
             .records
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(id.as_str())
-            .cloned()
+        {
+            return Ok(progress_of(id, live));
+        }
+        self.delivered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runs
+            .get(id.as_str())
+            .map(Kept::progress)
             .ok_or_else(|| RunError::Unknown {
                 run: id.as_str().to_owned(),
-            })?;
-        let record = live.record.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(Progress {
-            run: id.clone(),
-            state: record.state,
-            elapsed_ms: u64::try_from(live.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            stdout_bytes: record.stdout.seen,
-            stderr_bytes: record.stderr.seen,
-            transfer_bytes_read: live.transfer_bytes.load(Ordering::Relaxed),
-            cancellation: match live.cancellation.load(Ordering::Acquire) {
-                0 => Cancellation::NotRequested,
-                1 => Cancellation::Requested,
-                2 => Cancellation::SignalSent,
-                3 => Cancellation::SignalFailed,
-                _ => Cancellation::TransferStopped,
-            },
-        })
+            })
     }
 
     /// Called only after the owner check and required cancellation record.
@@ -1080,7 +1205,66 @@ impl Runs {
         settled
     }
 
-    /// Every run this store is holding.
+    /// Keeps a recorded run's result for reading again, in place of the run.
+    ///
+    /// The result is findable throughout: it is kept before the run is let go.
+    /// A second caller holding the same outcome changes nothing.
+    pub(crate) fn deliver(&self, outcome: Outcome) -> Arc<Report> {
+        let report = Arc::new(outcome.into_report());
+        let id = report.run.as_str();
+        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = records.get(id) {
+            let mut delivered = self.delivered.lock().unwrap_or_else(|e| e.into_inner());
+            let cost = report.held_bytes();
+            // One that can never fit must not push out the results that do.
+            let fits = cost <= self.limits.delivered_bytes;
+            delivered.runs.insert(
+                id.to_owned(),
+                Kept {
+                    session: live.authorization.session().clone(),
+                    started: live.started,
+                    progress: progress_of(&report.run, live),
+                    report: fits.then(|| Arc::clone(&report)),
+                },
+            );
+            if fits {
+                delivered.order.push_back(id.to_owned());
+                delivered.bytes = delivered.bytes.saturating_add(cost);
+                delivered.fit(self.limits.delivered_bytes);
+            }
+            drop(delivered);
+            records.remove(id);
+        }
+        report
+    }
+
+    /// A result some caller has already been given.
+    pub(crate) fn delivered(&self, id: &RunId) -> Result<Arc<Report>, RunError> {
+        let delivered = self.delivered.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(kept) = delivered.runs.get(id.as_str()) else {
+            return Err(RunError::Unknown {
+                run: id.as_str().to_owned(),
+            });
+        };
+        kept.report.clone().ok_or_else(|| RunError::Dropped {
+            run: id.as_str().to_owned(),
+            happened: kept.progress.state.what_happened(),
+        })
+    }
+
+    /// Lets go of delivered results whose session has ended.
+    pub(crate) fn retain_sessions(&self, holds: impl Fn(&SessionId) -> bool) {
+        let mut delivered = self.delivered.lock().unwrap_or_else(|e| e.into_inner());
+        let Delivered { runs, order, bytes } = &mut *delivered;
+        runs.retain(|_, kept| holds(&kept.session));
+        order.retain(|id| runs.contains_key(id));
+        *bytes = runs
+            .values()
+            .filter_map(|kept| kept.report.as_ref())
+            .fold(0, |sum, report| sum.saturating_add(report.held_bytes()));
+    }
+
+    /// Every run whose result has not been delivered.
     ///
     /// A caller that never received an identifier has one way back to a run
     /// that is nonetheless real: `run` can be abandoned after the command has
@@ -1149,6 +1333,53 @@ impl Runs {
             .keys()
             .map(|name| RunId(name.clone()))
             .collect()
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Enough of a command line to recognize it in a list.
+fn command_start(command: &crate::command::Command) -> String {
+    let line = command.to_wire();
+    match line.char_indices().nth(200) {
+        Some((end, _)) => format!("{}…", line.get(..end).unwrap_or_default()),
+        None => line,
+    }
+}
+
+fn signal_name_of(signal: &russh::Sig) -> ArrayString<32> {
+    let sent = match signal {
+        russh::Sig::Custom(name) => name.clone(),
+        standard => format!("{standard:?}"),
+    };
+    let mut name = ArrayString::new();
+    if name.try_push_str(&sent).is_err() {
+        // Marked, so that a cut name never passes for a whole one.
+        name.push_str(sent.get(..sent.floor_char_boundary(29)).unwrap_or_default());
+        name.push('…');
+    }
+    name
+}
+
+fn progress_of(id: &RunId, live: &Live) -> Progress {
+    let record = live.record.lock().unwrap_or_else(|e| e.into_inner());
+    Progress {
+        run: id.clone(),
+        command: live.command.clone(),
+        state: record.state,
+        elapsed_ms: elapsed_ms(live.started),
+        stdout_bytes: record.stdout.seen,
+        stderr_bytes: record.stderr.seen,
+        transfer_bytes_read: live.transfer_bytes.load(Ordering::Relaxed),
+        cancellation: match live.cancellation.load(Ordering::Acquire) {
+            0 => Cancellation::NotRequested,
+            1 => Cancellation::Requested,
+            2 => Cancellation::SignalSent,
+            3 => Cancellation::SignalFailed,
+            _ => Cancellation::TransferStopped,
+        },
     }
 }
 
@@ -1229,32 +1460,24 @@ async fn supervise_transfer<T: Send + 'static>(
 /// something that also holds it.
 fn snapshot_of(id: &RunId, live: &Live) -> Outcome {
     let record = live.record.lock().unwrap_or_else(|e| e.into_inner());
-    // Running output is never delivered. Retain its counters without copying
-    // the potentially large byte buffers or decoding text nobody can receive.
-    let complete = record.state != RunState::Running;
-    let mut outcome = Outcome {
+    let mut report = Report {
         run: id.clone(),
-        authorization: live.authorization.clone(),
         state: record.state,
         stdout: record.stdout.snapshot(),
         stderr: record.stderr.snapshot(),
         file: record.file.clone(),
         info: record.info.clone(),
     };
-    let kept = complete.then(|| {
-        (
-            Arc::clone(&record.stdout.kept),
-            Arc::clone(&record.stderr.kept),
-        )
-    });
+    let stdout = Arc::clone(&record.stdout.kept);
+    let stderr = Arc::clone(&record.stderr.kept);
     drop(record);
-    // Terminal streams are immutable. Decode only after releasing the record
-    // mutex.
-    if let Some((stdout, stderr)) = kept {
-        outcome.stdout.text = String::from_utf8_lossy(&stdout).into_owned();
-        outcome.stderr.text = String::from_utf8_lossy(&stderr).into_owned();
+    // Decode only after releasing the record mutex.
+    report.stdout.text = String::from_utf8_lossy(&stdout).into_owned();
+    report.stderr.text = String::from_utf8_lossy(&stderr).into_owned();
+    Outcome {
+        authorization: live.authorization.clone(),
+        report,
     }
-    outcome
 }
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
@@ -1265,6 +1488,10 @@ pub enum RunError {
     Stopping,
     #[error("no run named {run}")]
     Unknown { run: String },
+    #[error(
+        "{run} {happened}; its result was already delivered and was not kept, because delivered results share a limited memory budget"
+    )]
+    Dropped { run: String, happened: &'static str },
     #[error("the record at entry {recorded} did not authorize {role} on {host}")]
     WrongTarget {
         recorded: u64,
@@ -1295,7 +1522,7 @@ mod tests {
     use crate::{HostId, RoleId};
 
     #[tokio::test]
-    async fn running_snapshots_copy_no_output_and_completion_returns_all_of_it() {
+    async fn a_running_command_shows_its_output_so_far_and_completion_returns_all_of_it() {
         let runs = Arc::new(runs(Limits::default()));
         let id = runs.mint_id();
         let mut stdout = Collected::new(1 << 20);
@@ -1311,6 +1538,7 @@ mod tests {
                 state: RunState::Running,
             }),
             authorization: recorded(&["true"]).authorization().clone(),
+            command: String::new(),
             settled: Notify::new(),
             started: Instant::now(),
             cancel: Notify::new(),
@@ -1321,13 +1549,10 @@ mod tests {
             .lock()
             .unwrap()
             .insert(id.as_str().to_owned(), Arc::clone(&live));
-        for _ in 0..32 {
-            assert!(runs.finished(&id).is_none());
-            let pending = runs.wait(&id, Duration::ZERO).await.unwrap();
-            assert_eq!(pending.stdout.text.capacity(), 0);
-            assert!(pending.stdout.bytes > bytes.len() as u64);
-            assert!(pending.stdout.truncated);
-        }
+        assert!(runs.finished(&id).is_none());
+        let pending = runs.wait(&id, Duration::ZERO).await.unwrap();
+        assert!(pending.still_running());
+        assert_eq!(pending.stdout.text, String::from_utf8_lossy(&bytes));
         let mut waiters = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let runs = Arc::clone(&runs);
@@ -1352,6 +1577,24 @@ mod tests {
     }
 
     #[test]
+    fn a_long_file_uri_counts_toward_what_a_result_costs() {
+        let stream = || Collected::new(0).snapshot();
+        let report = Report {
+            run: Runs::new(Limits::default()).mint_id(),
+            state: RunState::Exited { code: 0 },
+            stdout: stream(),
+            stderr: stream(),
+            file: Some(Transferred::Source(crate::action::FileIdentity {
+                uri: "/.".repeat(500),
+                bytes: 0,
+                sha256: String::new(),
+            })),
+            info: None,
+        };
+        assert_eq!(report.held_bytes(), 1000);
+    }
+
+    #[test]
     fn completed_snapshots_repeat_the_same_decoded_text() {
         let mut stdout = Collected::new(4096);
         stdout.push(b"complete output");
@@ -1364,6 +1607,7 @@ mod tests {
                 state: RunState::Exited { code: 0 },
             }),
             authorization: recorded(&["true"]).authorization().clone(),
+            command: String::new(),
             settled: Notify::new(),
             started: Instant::now(),
             cancel: Notify::new(),
@@ -1417,6 +1661,7 @@ mod tests {
                 state: RunState::Running,
             }),
             authorization: recorded(&["true"]).authorization().clone(),
+            command: String::new(),
             settled: Notify::new(),
             started: Instant::now(),
             cancel: Notify::new(),
@@ -1482,96 +1727,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "poll allocation and record-lock contention measurement; run explicitly with --nocapture"]
-    fn polling_benchmark() {
-        use std::io::Write as _;
-        for retained in [32, 1 << 20] {
-            for path in [
-                "previous_eager_status",
-                "metadata_status",
-                "completed_shared_bytes",
-            ] {
-                let mut stdout = Collected::new(retained);
-                let mut stderr = Collected::new(retained);
-                stdout.push(&vec![b'x'; retained]);
-                stderr.push(&vec![b'x'; retained]);
-                let live = Live {
-                    record: Mutex::new(Record {
-                        file: None,
-                        info: None,
-                        stdout,
-                        stderr,
-                        state: if path == "completed_shared_bytes" {
-                            RunState::Exited { code: 0 }
-                        } else {
-                            RunState::Running
-                        },
-                    }),
-                    authorization: recorded(&["true"]).authorization().clone(),
-                    settled: Notify::new(),
-                    started: Instant::now(),
-                    cancel: Notify::new(),
-                    cancellation: AtomicU8::new(0),
-                    transfer_bytes: Arc::new(AtomicU64::new(0)),
-                };
-                let id = Runs::new(Limits::default()).mint_id();
-                let start = std::sync::Barrier::new(2);
-                let started = Instant::now();
-                let (allocated, writer_wait) = std::thread::scope(|scope| {
-                    let writer = scope.spawn(|| {
-                        start.wait();
-                        let mut waited = Duration::ZERO;
-                        for _ in 0..100 {
-                            let started = Instant::now();
-                            let record = live.record.lock().unwrap();
-                            waited = waited.saturating_add(started.elapsed());
-                            std::hint::black_box(&record.state);
-                            drop(record);
-                            std::thread::yield_now();
-                        }
-                        waited
-                    });
-                    start.wait();
-                    let mut allocated = 0_usize;
-                    for _ in 0..100 {
-                        let copied = if path == "previous_eager_status" {
-                            // Reproduce the former status path's output copies
-                            // under the same lock; exclude common metadata.
-                            let record = live.record.lock().unwrap();
-                            let raw_out = record.stdout.kept.as_ref().clone();
-                            let raw_err = record.stderr.kept.as_ref().clone();
-                            let stdout = String::from_utf8_lossy(&raw_out).into_owned();
-                            let stderr = String::from_utf8_lossy(&raw_err).into_owned();
-                            let size = stdout
-                                .capacity()
-                                .saturating_add(stderr.capacity())
-                                .saturating_add(raw_out.capacity())
-                                .saturating_add(raw_err.capacity());
-                            std::hint::black_box((stdout, stderr, raw_out, raw_err));
-                            size
-                        } else {
-                            let outcome = snapshot_of(&id, &live);
-                            let size = outcome
-                                .stdout
-                                .text
-                                .capacity()
-                                .saturating_add(outcome.stderr.text.capacity());
-                            std::hint::black_box(outcome);
-                            size
-                        };
-                        allocated = allocated.saturating_add(copied);
-                    }
-                    (allocated, writer.join().unwrap())
-                });
-                let result = serde_json::json!({"path":path, "retained_bytes_per_stream":retained, "polls":100, "output_allocation_capacity_bytes":allocated, "seconds":started.elapsed().as_secs_f64(), "writer_lock_wait_seconds":writer_wait.as_secs_f64()});
-                let mut output = std::io::stdout().lock();
-                serde_json::to_writer(&mut output, &result).unwrap();
-                output.write_all(b"\n").unwrap();
-            }
-        }
-    }
-
     /// A target that runs what it is asked to run.
     ///
     /// The point of a real shell here is that it closes the loop: an argument
@@ -1608,6 +1763,10 @@ mod tests {
         /// The same contradiction, with output on both sides of the reply, so
         /// only a reader that kept going has all of it.
         RecantsMidOutput,
+        /// Produces output, then reports that a signal killed the command.
+        Killed(&'static str),
+        /// Takes the command, produces output, then drops the connection.
+        Disconnect,
     }
 
     #[derive(Clone)]
@@ -1699,6 +1858,21 @@ mod tests {
                         let _ = handle.close(channel).await;
                     });
                     return Ok(());
+                }
+                Exec::Killed(signal) => {
+                    session.channel_success(channel)?;
+                    session.data(channel, Bytes::from_static(b"hello"))?;
+                    let signal = match signal {
+                        "TERM" => russh::Sig::TERM,
+                        other => russh::Sig::Custom(other.to_owned()),
+                    };
+                    session.exit_signal_request(channel, signal, false, "", "")?;
+                    return session.close(channel);
+                }
+                Exec::Disconnect => {
+                    session.channel_success(channel)?;
+                    session.data(channel, Bytes::from_static(b"hello"))?;
+                    return session.disconnect(russh::Disconnect::ByApplication, "", "");
                 }
                 Exec::Recants => {
                     // Output first, then the negative reply. Both cannot be
@@ -1930,6 +2104,42 @@ mod tests {
             outcome.state
         );
         assert_eq!(outcome.stdout().text, "hello");
+    }
+
+    #[tokio::test]
+    async fn a_signal_is_reported_by_the_name_the_target_sent() {
+        for (name, told) in [
+            ("TERM", "TERM"),
+            ("SIG@example.com", "SIG@example.com"),
+            (
+                "a-very-long-signal-name@example.com",
+                "a-very-long-signal-name@examp…",
+            ),
+        ] {
+            let harness = harness_answering(Exec::Killed(name)).await;
+            let outcome = runs(Limits::default())
+                .run(&harness.connection, recorded(&["echo", "hello"]))
+                .await
+                .unwrap();
+            let RunState::Signaled { signal } = outcome.state else {
+                panic!("the signal was hidden: {:?}", outcome.state);
+            };
+            assert_eq!(signal.as_str(), told);
+            assert_eq!(outcome.stdout.text, "hello");
+        }
+    }
+
+    /// The command may still be running on the target, so this is not an
+    /// ending, and what it printed first is all anyone has to go on.
+    #[tokio::test]
+    async fn a_lost_connection_is_unknown_and_keeps_the_output() {
+        let harness = harness_answering(Exec::Disconnect).await;
+        let outcome = runs(Limits::default())
+            .run(&harness.connection, recorded(&["echo", "hello"]))
+            .await
+            .unwrap();
+        assert_eq!(outcome.state, RunState::Indeterminate);
+        assert_eq!(outcome.stdout.text, "hello");
     }
 
     /// The wait a caller is given covers the whole call. A target that accepts
