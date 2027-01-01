@@ -60,6 +60,36 @@ results for reading again (default 67108864 bytes). See
 `MCP_SSH_AUDIT_OUTPUT_MAX_BYTES` sets how much of each stream the audit record
 stores (default 1048576 bytes).
 
+## Work limits
+
+Each value is a positive whole number, read at startup. An invalid value stops
+startup with a message naming the setting.
+
+| Setting | Default | What it limits |
+| --- | --- | --- |
+| `MCP_SSH_COMMAND_MAX_BYTES` | 131071 | Size of a command as sent, after quoting for the target's shell. |
+| `MCP_SSH_SESSION_LIFETIME_SECONDS` | 86400 | Time from opening a session until it refuses new work. |
+| `MCP_SSH_APPROVAL_DECISION_SECONDS` | 3600 | Time a person has to answer a request. |
+| `MCP_SSH_APPROVAL_COLLECTION_SECONDS` | 900 | Time the agent then has to use an approval. |
+| `MCP_SSH_APPROVALS_WAITING_PER_SESSION` | 4 | Requests one session may have waiting for an answer. |
+| `MCP_SSH_FILE_REFERENCE_SECONDS` | 300 | Time a file reference lasts once issued, and again once its file is complete. |
+| `MCP_SSH_FILE_SLOTS_PER_PRINCIPAL` | 4 | Files one caller may have in transfer storage. |
+| `MCP_SSH_FILE_SLOTS` | 16 | Files all callers together may have in transfer storage. Applies to everyone, whatever the setting per caller. |
+
+The default command size is the longest single argument Linux accepts with
+4 KiB memory pages. A larger value helps only if every target accepts longer
+commands: others fail to start them, and OpenSSH drops a connection that sends
+a packet over 256 KiB.
+
+A file whose upload waits for approval keeps its reference, and its slot, until
+that approval can no longer be used.
+
+A session that expires does not stop a command that is already running. The
+command keeps its connection and the session keeps its slot until the command
+ends. For ten minutes after that, the owner can still read results with
+`ssh_poll`, unless newer sessions need the slot. They can also stop the command
+with `ssh_cancel` or `ssh_close_session`.
+
 ## Choose authentication explicitly
 
 Standalone authentication is the default for HTTP. Set
@@ -104,15 +134,17 @@ bearer. Set all four of these, or none:
 
 The token's `sub` is the caller. Sessions belong to that name.
 
-The authenticated MCP control route accepts request bodies up to 256 KiB,
-allows ten seconds to read a body, and admits at most 64 requests concurrently.
+The authenticated MCP control route accepts request bodies up to 256 KiB plus
+six times the [command size limit](#work-limits), so that any allowed command
+fits however JSON escapes it. It allows ten seconds to read a body, and admits
+at most 64 requests concurrently.
 At most 32 of those requests may be `ssh_poll` calls, leaving capacity for other
 control operations while clients wait for runs to finish.
 It returns HTTP 413 for excess bytes, 408 for a body-read timeout, 400 for a
 body transport error, or 503 when request capacity is occupied. Capacity is
 released when responses are consumed or dropped, including cancelled requests.
 The body and overall concurrency limits apply before MCP dispatch; polling is
-classified from the bounded request body. These are fixed service defaults.
+classified from the bounded request body. The other limits here are fixed.
 They do not limit command runtime or the
 separate streaming file-byte routes; see [file transfer limits](file-transfers.md#limits-and-outcomes).
 
@@ -265,9 +297,7 @@ remains the way to close its connection and all associated work.
 If a connection ends with an unknown execution outcome, inspect the target or
 ask its administrator before repeating a consequential operation. An expired
 or restarted session needs a new session; an approval does not survive restart.
-Default sessions have a day-long maximum and idle limit, with a short grace
-period. Pending human decisions expire after an hour. These limits currently
-come from `settings::bounds`; these time windows are not environment settings.
+See [work limits](#work-limits) for how long sessions and approvals last.
 
 The session limit defaults to 32 per authenticated principal. Set
 `MCP_SSH_SESSIONS_PER_PRINCIPAL` to a positive decimal integer to override it,
@@ -281,9 +311,9 @@ setup, and authentication share a fifteen-second setup deadline.
 When your allowance is full, close an unused session with `ssh_close_session`
 and the session's original `session`, `host`, `role`, and `access_class`.
 The refusal reports your allowance and this recovery call. Expired sessions
-give up their slots when a new session is opened, and housekeeping disconnects
-their SSH connections. Do not close a session whose running work you need to
-preserve.
+with no command running give up their slots when a new session is opened, and
+housekeeping disconnects their SSH connections. Do not close a session whose
+running work you need to preserve.
 
 ## Inspect and end sessions
 

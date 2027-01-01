@@ -2514,6 +2514,7 @@ mod tests {
             why: "held for a test".to_owned(),
             asked_at: 1_000,
             decide_by: 2_000,
+            collect_within: 1_000,
         };
 
         let err = ledger

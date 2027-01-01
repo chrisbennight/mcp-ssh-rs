@@ -387,12 +387,12 @@ async fn download_bounded(
         }
         let received = sink.receive(&mut reader).await;
         // The sink only learns that its stream broke. The reader knows why.
-        let received = received.map_err(|cause| match reader.failure.take() {
+        let received = received.map_err(|error| match reader.failure.take() {
             Some(reason) => FileError {
-                cause,
+                cause: error.cause,
                 detail: format!("Reading {:?} failed; {reason}.", path.as_str()),
             },
-            None => cause.into(),
+            None => error,
         });
         drop(reader);
         // This dedicated session releases its read handle on teardown. Do not
@@ -570,6 +570,13 @@ fn failed(step: &str, source: &SftpError) -> FileError {
 pub struct FileError {
     pub(crate) cause: Failure,
     pub(crate) detail: String,
+}
+
+impl FileError {
+    #[must_use]
+    pub const fn new(cause: Failure, detail: String) -> Self {
+        Self { cause, detail }
+    }
 }
 
 impl From<Failure> for FileError {
@@ -1550,7 +1557,8 @@ mod tests {
                         Failure::TooLarge
                     } else {
                         Failure::PublicationUnavailable
-                    })
+                    }
+                    .into())
                 })
             }
         }

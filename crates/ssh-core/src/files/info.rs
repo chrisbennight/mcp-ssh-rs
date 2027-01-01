@@ -245,7 +245,7 @@ impl DownloadSink for ChecksumSink {
                 }
                 bytes = bytes.checked_add(read as u64).ok_or(Failure::TooLarge)?;
                 if bytes > self.0 {
-                    return Err(Failure::TooLarge);
+                    return Err(Failure::TooLarge.into());
                 }
                 digest.update(buffer.get(..read).ok_or(Failure::RemoteIo)?);
             }

@@ -22,7 +22,7 @@
 //! looks complete.
 
 use std::collections::BTreeSet;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1071,6 +1071,19 @@ impl Runs {
                 .is_some_and(|kept| &kept.session == session)
     }
 
+    /// Sessions with a run still going.
+    pub(crate) fn working_sessions(&self) -> HashSet<SessionId> {
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|live| {
+                live.record.lock().unwrap_or_else(|e| e.into_inner()).state == RunState::Running
+            })
+            .map(|live| live.authorization.session().clone())
+            .collect()
+    }
+
     /// The runs of `session`, newest first.
     #[must_use]
     pub fn of_session(&self, session: &SessionId) -> Vec<Progress> {
@@ -1256,7 +1269,7 @@ impl Runs {
         })
     }
 
-    /// Lets go of delivered results whose session has ended.
+    /// Lets go of delivered results whose session is no longer held.
     pub(crate) fn retain_sessions(&self, holds: impl Fn(&SessionId) -> bool) {
         let mut delivered = self.delivered.lock().unwrap_or_else(|e| e.into_inner());
         let Delivered { runs, order, bytes } = &mut *delivered;
