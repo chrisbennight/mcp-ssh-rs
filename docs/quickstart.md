@@ -102,7 +102,7 @@ its credential configuration. Use your selected port if different. The service
 advertises MCP protocol version `2025-11-25`.
 
 Clients must send the MCP token on every request. They do not send a principal
-argument or `x-mcp-identity` header in standalone mode. Clients sharing the
+argument in standalone mode. Clients sharing the
 token share the configured identity; see the [authentication design](design.md#account-authorization)
 before sharing a deployment. Browser-based MCP clients and OAuth login are not
 part of this setup.

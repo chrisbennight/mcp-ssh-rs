@@ -35,7 +35,7 @@ use ssh_core::registry::Registry;
 
 use crate::credentials::EnvCredentials;
 use crate::dashboard::{DASHBOARD_PATH, Proxy};
-use crate::ingress::{IdentityVerifier, Ingress};
+use crate::ingress::Ingress;
 use crate::mcp::SshMcp;
 use crate::settings::{Authentication, EvaluatorSettings, Settings};
 
@@ -228,20 +228,11 @@ pub async fn serve(
         )),
     ));
     let (ingress, proxy, launch_principal) = match settings.identity {
-        Authentication::Gateway(identity) => {
-            let verifier = match identity {
-                Some(identity) => {
-                    let verifier =
-                        IdentityVerifier::new(identity).context("configuring identity")?;
-                    verifier.warm().await;
-                    Some(Arc::new(verifier))
-                }
-                None => None,
-            };
+        Authentication::Gateway => {
             let bearers = settings
                 .bearers
                 .context("HTTP authentication requires a bearer")?;
-            let mut ingress = Ingress::new(Arc::new(bearers), verifier);
+            let mut ingress = Ingress::new(Arc::new(bearers));
             if let Some(authentik) = settings.authentik {
                 ingress = ingress.with_authentik(
                     crate::ingress::AuthentikVerifier::new(authentik)
@@ -611,23 +602,10 @@ mod tests {
             NoCredentials,
             settings::bounds(),
         ));
-        let ingress = Ingress::new(
-            Arc::new(
-                crate::ingress::SharedBearer::new(
-                    "0123456789abcdef0123456789abcdef".to_owned(),
-                    None,
-                )
+        let ingress = Ingress::new(Arc::new(
+            crate::ingress::SharedBearer::new("0123456789abcdef0123456789abcdef".to_owned(), None)
                 .unwrap(),
-            ),
-            Some(Arc::new(
-                IdentityVerifier::new(crate::ingress::IdentitySettings {
-                    jwks_url: url::Url::parse("http://mcp-gateway:8080/.well-known/jwks.json")
-                        .unwrap(),
-                    issuer: "https://gateway.example".to_owned(),
-                })
-                .unwrap(),
-            )),
-        );
+        ));
         let proxy = Proxy::new(Arc::new(
             crate::ingress::SharedBearer::new("89abcdef0123456789abcdef01234567".to_owned(), None)
                 .unwrap(),
@@ -888,83 +866,7 @@ mod tests {
         assert_eq!(allowed_hosts(&[]), ["localhost", "127.0.0.1", "::1"]);
     }
 
-    // RFC 8037 §A Ed25519 test vector: the PKCS#8 private key and the JWK the
-    // gateway would publish for it. Fixed so the two halves cannot drift and no
-    // key generation is needed; these are published test vectors, not a secret.
-    const SIGNING_KEY_PKCS8: [u8; 48] = [
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-        0x20, 0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
-        0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c,
-        0xae, 0x7f, 0x60,
-    ];
-    const PUBLIC_KEY_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
-    const KEY_ID: &str = "gateway-1";
-    const ISSUER: &str = "https://gateway.example";
     const BEARER: &str = "0123456789abcdef0123456789abcdef";
-    // Named here rather than imported from ingress so a change to either the
-    // wire contract or the header name fails this test instead of silently
-    // agreeing with the code under test.
-    const AUDIENCE: &str = "mcp-ssh-rs";
-    const IDENTITY_HEADER: &str = "x-mcp-identity";
-
-    #[derive(serde::Serialize)]
-    struct Claims {
-        sub: String,
-        iss: String,
-        aud: String,
-        iat: u64,
-        exp: u64,
-    }
-
-    /// Serves the gateway's key set on loopback, the way the real gateway does,
-    /// so the ingress can verify the assertion these tests mint.
-    async fn serve_keys() -> url::Url {
-        let body = serde_json::json!({
-            "keys": [{
-                "kty": "OKP",
-                "crv": "Ed25519",
-                "use": "sig",
-                "alg": "EdDSA",
-                "kid": KEY_ID,
-                "x": PUBLIC_KEY_X,
-            }]
-        })
-        .to_string();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let app = Router::new().route(
-            "/.well-known/jwks.json",
-            get(move || {
-                let body = body.clone();
-                async move { body }
-            }),
-        );
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        url::Url::parse(&format!("http://{address}/.well-known/jwks.json")).unwrap()
-    }
-
-    fn identity_token() -> String {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
-        header.kid = Some(KEY_ID.to_owned());
-        jsonwebtoken::encode(
-            &header,
-            &Claims {
-                sub: "agent-clawde".to_owned(),
-                iss: ISSUER.to_owned(),
-                aud: AUDIENCE.to_owned(),
-                iat: now.saturating_sub(5),
-                exp: now.saturating_add(300),
-            },
-            &jsonwebtoken::EncodingKey::from_ed_der(&SIGNING_KEY_PKCS8),
-        )
-        .unwrap()
-    }
 
     /// The status of a fully-credentialed POST to the MCP surface arriving with
     /// the given Host and the given trusted-host configuration. The credentials
@@ -979,7 +881,6 @@ mod tests {
         host: &str,
         body: &'static str,
     ) -> axum::response::Response {
-        let jwks = serve_keys().await;
         let bastion = Arc::new(Bastion::new(
             Arc::new(ssh_core::clock::TestClock::at(1_000)),
             Registry::from_json("{}").unwrap(),
@@ -987,16 +888,9 @@ mod tests {
             NoCredentials,
             settings::bounds(),
         ));
-        let ingress = Ingress::new(
-            Arc::new(crate::ingress::SharedBearer::new(BEARER.to_owned(), None).unwrap()),
-            Some(Arc::new(
-                IdentityVerifier::new(crate::ingress::IdentitySettings {
-                    jwks_url: jwks,
-                    issuer: ISSUER.to_owned(),
-                })
-                .unwrap(),
-            )),
-        );
+        let ingress = Ingress::new(Arc::new(
+            crate::ingress::SharedBearer::new(BEARER.to_owned(), None).unwrap(),
+        ));
         let proxy = Proxy::new(Arc::new(
             crate::ingress::SharedBearer::new("89abcdef0123456789abcdef01234567".to_owned(), None)
                 .unwrap(),
@@ -1024,7 +918,6 @@ mod tests {
                 axum::http::header::AUTHORIZATION,
                 format!("Bearer {BEARER}"),
             )
-            .header(IDENTITY_HEADER, identity_token())
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .header(
                 axum::http::header::ACCEPT,
