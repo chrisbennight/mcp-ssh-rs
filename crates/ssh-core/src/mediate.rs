@@ -1007,6 +1007,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         let operator = operator.clone();
         let connection = self
             .blocking(move |state| -> Result<_, MediationError> {
+                state.ledger.ready()?;
                 let _publishing = state.publishing.lock().unwrap_or_else(|e| e.into_inner());
                 let held = state
                     .sessions
@@ -1563,6 +1564,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         let session = session.clone();
         let connection = self
             .blocking(move |state| -> Result<_, MediationError> {
+                state.ledger.ready()?;
                 // Claiming the session, writing that it closed, and removing it are
                 // one step. Split apart, two callers closing at once can both find
                 // the session and both write that it closed, leaving a record that
@@ -2150,6 +2152,20 @@ mod tests {
             .await
             .expect("an open waited behind a stalled record");
             assert!(matches!(refused, Err(MediationError::NotStarted(_))));
+            for terminating in [true, false] {
+                let (who, id) = (alice(), session.id.clone());
+                let ending = async {
+                    if terminating {
+                        bastion.terminate_session(&id, &who).await
+                    } else {
+                        bastion.close_session(&who, &id).await
+                    }
+                };
+                let refused = tokio::time::timeout(Duration::from_secs(1), ending)
+                    .await
+                    .expect("ending a session waited behind a stalled record");
+                assert!(matches!(refused, Err(MediationError::Audit(_))));
+            }
             task.abort();
             let _ = task.await;
             release.send(()).unwrap();

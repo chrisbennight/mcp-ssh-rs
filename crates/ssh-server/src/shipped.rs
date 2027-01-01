@@ -17,8 +17,8 @@ use ssh_core::audit::{Entry, NotRecorded, Records};
 /// why it cannot start. The write itself is still waited for.
 const STALLED_AFTER: Duration = Duration::from_secs(10);
 
-/// How long to wait before flushing a completed record again.
-const FLUSH_AGAIN_AFTER: Duration = Duration::from_secs(1);
+/// How long to wait before trying again to end a completed record's line.
+const END_AGAIN_AFTER: Duration = Duration::from_secs(1);
 
 /// Ends a line whose record was refused partway through. No record followed by
 /// this parses as JSON, however much of the record was written.
@@ -78,31 +78,39 @@ where
 
 /// Writes one record, first ending any line an earlier failure left unfinished.
 ///
-/// The newline goes last and alone, after everything before it was flushed. It
-/// is one byte, so it is either accepted, completing the record, or refused,
-/// leaving a line that is still marked incomplete before anything follows it.
-/// A completed record cannot be taken back, so if the last flush fails it is
-/// repeated until it succeeds, and the caller waits as for any slow write.
+/// The closing brace goes alone, after everything before it was flushed. It is
+/// one byte, so it is either accepted, completing the record, or refused,
+/// leaving text that is not a record even if nothing ever follows it.
+/// A completed record cannot be taken back, so ending its line is repeated
+/// until it succeeds, and the caller waits as for any slow write.
 fn write_line(sink: &mut impl Write, record: &[u8], unfinished: &mut bool) -> io::Result<()> {
     if *unfinished {
         sink.write_all(INCOMPLETE)?;
         sink.flush()?;
         *unfinished = false;
     }
+    let (closing, body) = record
+        .split_last()
+        .ok_or_else(|| io::Error::other("an audit record is never empty"))?;
     let accepted = loop {
-        match sink.write(record) {
+        match sink.write(body) {
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             written => break written?,
         }
     };
     *unfinished = true;
-    sink.write_all(record.get(accepted..).unwrap_or_default())?;
+    sink.write_all(body.get(accepted..).unwrap_or_default())?;
     sink.flush()?;
-    sink.write_all(b"\n")?;
+    sink.write_all(&[*closing])?;
     *unfinished = false;
-    while let Err(why) = sink.flush() {
-        tracing::error!(%why, "a written audit record could not be flushed; trying again");
-        std::thread::sleep(FLUSH_AGAIN_AFTER);
+    let mut newline: &[u8] = b"\n";
+    while let Err(why) = sink
+        .write_all(newline)
+        .inspect(|()| newline = b"")
+        .and_then(|()| sink.flush())
+    {
+        tracing::error!(%why, "a written audit record's line could not be ended; trying again");
+        std::thread::sleep(END_AGAIN_AFTER);
     }
     Ok(())
 }
@@ -186,20 +194,25 @@ mod tests {
         }
     }
 
-    /// Fails the first flush that follows a completed line.
-    struct RefusesLastFlush {
+    /// Refuses the first newline, and the first flush that follows one.
+    struct RefusesLineEnd {
         to: Captured,
-        refused: bool,
+        refused_newline: bool,
+        refused_flush: bool,
     }
 
-    impl Write for RefusesLastFlush {
+    impl Write for RefusesLineEnd {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if !self.refused_newline && bytes == b"\n" {
+                self.refused_newline = true;
+                return Err(std::io::Error::other("nowhere to write"));
+            }
             self.to.write(bytes)
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
-            if !self.refused && self.to.0.lock().unwrap().ends_with(b"\n") {
-                self.refused = true;
+            if !self.refused_flush && self.to.0.lock().unwrap().ends_with(b"\n") {
+                self.refused_flush = true;
                 return Err(std::io::Error::other("nowhere to flush"));
             }
             Ok(())
@@ -373,17 +386,18 @@ mod tests {
         );
     }
 
-    /// A completed line can no longer be refused, so it is never reported as
+    /// A completed record can no longer be refused, so it is never reported as
     /// unwritten and followed by another record in its place.
     #[test]
-    fn a_completed_record_is_flushed_again_rather_than_refused() {
+    fn a_completed_record_has_its_line_ended_rather_than_being_refused() {
         let captured = Captured::default();
         let ledger = Ledger::recording_to(
             TestClock::at(1_000),
             Arc::new(
-                ToAuditOutput::to(RefusesLastFlush {
+                ToAuditOutput::to(RefusesLineEnd {
                     to: captured.clone(),
-                    refused: false,
+                    refused_newline: false,
+                    refused_flush: false,
                 })
                 .unwrap(),
             ),
@@ -440,16 +454,16 @@ mod tests {
     /// after it takes its place in the chain.
     #[test]
     fn recording_resumes_after_a_failed_write_without_a_false_record() {
-        let whole_record_without_its_newline = {
+        let record_without_its_closing_brace = {
             let captured = Captured::default();
             let ledger = Ledger::recording_to(
                 TestClock::at(1_000),
                 Arc::new(ToAuditOutput::to(captured.clone()).unwrap()),
             );
             ledger.record_session_opened(&a_session()).unwrap();
-            captured.0.lock().unwrap().len() - 1
+            captured.0.lock().unwrap().len() - 2
         };
-        for accepted in [0, 10, whole_record_without_its_newline] {
+        for accepted in [0, 10, record_without_its_closing_brace] {
             let captured = Captured::default();
             let room = Arc::new(Mutex::new(usize::MAX));
             let ledger = Ledger::recording_to(
@@ -472,6 +486,9 @@ mod tests {
                     "the caller was not told why: {refused}"
                 );
             }
+
+            // True before anything else is written, too.
+            assert_eq!(chained(&captured).len(), 1, "{accepted} bytes accepted");
 
             *room.lock().unwrap() = usize::MAX;
             ledger.record_session_opened(&a_session()).unwrap();

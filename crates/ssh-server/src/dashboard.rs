@@ -1728,7 +1728,9 @@ where
             tracing::error!(%why, session = %id, "operator session termination failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                message_html("Could not end the session. Refresh its status before retrying."),
+                message_html(&format!(
+                    "Could not end the session, because {why}. Refresh its status before retrying."
+                )),
             )
                 .into_response()
         }
@@ -2348,7 +2350,7 @@ where
         }
         Ok(Err(error)) => {
             tracing::error!(%error, "session approval revoked but its outcome could not be recorded");
-            return (StatusCode::INTERNAL_SERVER_ERROR, message_html("Session approval revoked. Its history could not be recorded; it remains revoked.")).into_response();
+            return (StatusCode::INTERNAL_SERVER_ERROR, message_html(&format!("Session approval revoked, and it remains revoked. Its history could not be recorded, because {error}."))).into_response();
         }
         Err(_) => return state_unavailable(),
     };
