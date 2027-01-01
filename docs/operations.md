@@ -438,7 +438,7 @@ Without the pair, historical pages report the durable source unavailable.
 Authenticated remote Loki access requires a separately protected adapter.
 `MCP_SSH_NOTIFY_URL`, together with `MCP_SSH_DASHBOARD_URL`, enables an optional
 approval-notification webhook. Neither integration is required for the tutorial.
-These outbound integrations and gateway key discovery support verified HTTPS
+These outbound integrations and signing-key discovery support verified HTTPS
 as well as protected internal HTTP. See [outbound connections](outbound-connections.md)
 for certificate trust and private CA configuration.
 

@@ -3,7 +3,7 @@
 //! Separate from [`ssh_core::config::Config`], which holds only the listen
 //! address, because the healthcheck is a second process reading the same
 //! environment: it needs to know where to probe and nothing else. Requiring it
-//! to also resolve a registry, a credential set, and the gateway's keys would
+//! to also resolve a registry, a credential set, and the token issuer's keys would
 //! make an unrelated misconfiguration read as an unhealthy container.
 
 use std::env::VarError;
