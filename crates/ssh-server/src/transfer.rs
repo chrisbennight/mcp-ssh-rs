@@ -16,6 +16,7 @@ use sha2::{Digest as _, Sha256};
 use ssh_core::{
     PrincipalId,
     clock::Clock,
+    files::FileError,
     transfer::{DownloadSink, Failure, TransferFuture},
 };
 use std::collections::HashMap;
@@ -780,14 +781,18 @@ impl DownloadSink for Destination {
                     .unwrap_or_else(|error| error.into_inner());
                 let item = items
                     .get_mut(&self.id)
-                    .ok_or(Failure::PublicationUnavailable)?;
-                if item.cleaning
-                    || item.withdrawn
-                    || !matches!(item.content, Content::Pending)
-                    || item.upload
-                    || self.store.expired(item)
-                {
-                    return Err(Failure::PublicationUnavailable);
+                    .filter(|item| !item.cleaning && !self.store.expired(item))
+                    .ok_or_else(|| {
+                        FileError::new(
+                            Failure::PublicationUnavailable,
+                            format!(
+                                "The file reference expired before the transfer started; references last {} seconds.",
+                                self.store.settings.reference_life / 1_000
+                            ),
+                        )
+                    })?;
+                if item.withdrawn || !matches!(item.content, Content::Pending) || item.upload {
+                    return Err(Failure::PublicationUnavailable.into());
                 }
                 item.content = Content::Receiving;
             }
@@ -795,7 +800,7 @@ impl DownloadSink for Destination {
                 store: Arc::clone(&self.store),
                 id: self.id.clone(),
             };
-            receiving.store.receive(&receiving.id, reader).await
+            Ok(receiving.store.receive(&receiving.id, reader).await?)
         })
     }
 }
@@ -824,13 +829,26 @@ pub fn routes(store: Arc<Transfers>) -> Router {
         .with_state(store)
 }
 
+/// The one answer for every link that cannot be used, so that it does not say
+/// which links exist.
+fn unavailable(store: &Transfers) -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        format!(
+            "This link is unknown, already used, replaced by a newer one, or expired, or the request lacks the headers issued with it. Links expire with their file reference, normally {} seconds after it is issued or filled. Request a new link.\n",
+            store.settings.reference_life / 1_000
+        ),
+    )
+        .into_response()
+}
+
 async fn download(
     State(store): State<Arc<Transfers>>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     let Some(credential) = headers.get(HEADER).and_then(|value| value.to_str().ok()) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return unavailable(&store);
     };
     match store.take_ticket(&id, credential, false) {
         Ok(Ticketed {
@@ -853,7 +871,7 @@ async fn download(
             }),
         )
             .into_response(),
-        _ => StatusCode::NOT_FOUND.into_response(),
+        _ => unavailable(&store),
     }
 }
 
@@ -894,12 +912,12 @@ async fn upload(
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Body,
-) -> StatusCode {
+) -> axum::response::Response {
     let Some(credential) = headers.get(HEADER).and_then(|value| value.to_str().ok()) else {
-        return StatusCode::NOT_FOUND;
+        return unavailable(&store);
     };
     let Ok(Ticketed { id, .. }) = store.take_ticket(&id, credential, true) else {
-        return StatusCode::NOT_FOUND;
+        return unavailable(&store);
     };
     let receiving = Receiving {
         store: Arc::clone(&store),
@@ -917,7 +935,7 @@ async fn upload(
     };
     drop(receiving);
     store.sweep().await;
-    status
+    status.into_response()
 }
 
 fn token() -> String {
@@ -1587,6 +1605,79 @@ mod tests {
         );
         drop((copied, sink, store));
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_unusable_link_gets_the_same_answer() {
+        let clock = Arc::new(TestClock::at(1000));
+        let store = Arc::new(Transfers::new(clock.clone(), "https://ssh.example").unwrap());
+        let caller = owner("caller");
+        let authorize = async || {
+            store
+                .authorize_upload(&caller, UploadParams::default())
+                .await
+                .unwrap()
+                .upload
+        };
+        let send = async |request: Request<Body>| {
+            let response = routes(Arc::clone(&store)).oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+        let answer = async |link: &Descriptor| send(request(link, Body::empty())).await;
+        let used = authorize().await;
+        assert_eq!(answer(&used).await.0, StatusCode::NO_CONTENT);
+        let expired = authorize().await;
+        let mut unknown = authorize().await;
+        unknown.url.push('x');
+        let mut wrong_header = authorize().await;
+        wrong_header.headers.insert(HEADER.to_owned(), token());
+        let mut no_header = request(&expired, Body::empty());
+        no_header.headers_mut().clear();
+        let fetch = Descriptor {
+            transport: "http",
+            method: "GET",
+            url: expired.url.clone(),
+            headers: expired.headers.clone(),
+        };
+
+        let told = answer(&unknown).await;
+        assert_eq!(told.0, StatusCode::NOT_FOUND);
+        assert!(told.1.contains("300 seconds"), "{}", told.1);
+        assert_eq!(send(no_header).await, told);
+        for link in [&used, &wrong_header] {
+            assert_eq!(answer(link).await, told);
+        }
+        clock.advance(TTL);
+        assert_eq!(answer(&expired).await, told);
+        assert_eq!(answer(&fetch).await, told);
+    }
+
+    #[tokio::test]
+    async fn a_download_that_starts_too_late_says_its_reference_expired() {
+        let clock = Arc::new(TestClock::at(1000));
+        let store = Arc::new(Transfers::new(clock.clone(), "https://ssh.example").unwrap());
+        let sink = store
+            .file_destination(&owner("caller"), None, false)
+            .await
+            .unwrap();
+        clock.advance(TTL);
+        for _ in 0..2 {
+            let refused = sink
+                .receive(&mut std::io::Cursor::new(b"late"))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("expired before the transfer started")
+                    && refused.contains("300 seconds"),
+                "{refused}"
+            );
+            store.sweep().await;
+        }
     }
 
     #[tokio::test]

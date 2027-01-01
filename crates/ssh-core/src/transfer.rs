@@ -7,7 +7,7 @@ use tokio::io::AsyncRead;
 
 pub type Reader = Box<dyn AsyncRead + Unpin + Send>;
 pub type TransferFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<FileIdentity, Failure>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<FileIdentity, crate::files::FileError>> + Send + 'a>>;
 
 /// A reader of a completed snapshot whose identity was established before review.
 pub struct PreparedUpload {

@@ -81,9 +81,8 @@ The default command size is the longest single argument Linux accepts with
 commands: others fail to start them, and OpenSSH drops a connection that sends
 a packet over 256 KiB.
 
-When local review is enabled, a session must last at least as long as the
-decision and collection times together. A file whose upload waits for approval
-keeps its reference, and its slot, until that approval can no longer be used.
+A file whose upload waits for approval keeps its reference, and its slot, until
+that approval can no longer be used.
 
 A session that expires does not stop a command that is already running. The
 command keeps its connection and the session keeps its slot until the command

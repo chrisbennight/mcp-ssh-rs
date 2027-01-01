@@ -527,7 +527,6 @@ impl Settings {
             return Err(SettingsError::Contradictory {
                 var: Self::SLOTS_PER_PRINCIPAL_VAR,
                 value: transfers.slots_per_principal as u64,
-                needs: "at most",
                 other: Self::SLOTS_VAR,
                 bound: transfers.slots as u64,
             });
@@ -542,20 +541,6 @@ impl Settings {
                 defaults.approval.redeem_within,
             )?,
         };
-        // An approval is decided and collected inside one session, so a shorter
-        // session would end while its approval could still be used.
-        let approval_life = approval
-            .decide_within
-            .saturating_add(approval.redeem_within);
-        if review != ssh_core::policy::ReviewMode::Disabled && session_lifetime < approval_life {
-            return Err(SettingsError::Contradictory {
-                var: Self::SESSION_LIFETIME_VAR,
-                value: session_lifetime / 1_000,
-                needs: "at least",
-                other: "MCP_SSH_APPROVAL_DECISION_SECONDS plus MCP_SSH_APPROVAL_COLLECTION_SECONDS",
-                bound: approval_life / 1_000,
-            });
-        }
         let file_origin = optional_url(&lookup, Self::FILE_ORIGIN_VAR, &["http", "https"])?;
         let s3 = crate::transfer::s3::Storage::configure(&lookup, transfers.timeout)?;
         if s3.is_some() && file_origin.is_none() {
@@ -915,11 +900,10 @@ pub enum SettingsError {
     Missing { var: &'static str },
     #[error("{var} is set to something this service cannot read")]
     Unusable { var: &'static str },
-    #[error("{var} is {value}, but it must be {needs} {other}, which is {bound}")]
+    #[error("{var} is {value}, but it must be at most {other}, which is {bound}")]
     Contradictory {
         var: &'static str,
         value: u64,
-        needs: &'static str,
         other: &'static str,
         bound: u64,
     },
@@ -1052,24 +1036,6 @@ mod tests {
             Settings::from_lookup(read(&vars)).unwrap_err().to_string(),
             "MCP_SSH_FILE_SLOTS_PER_PRINCIPAL is 4, but it must be at most MCP_SSH_FILE_SLOTS, which is 3"
         );
-
-        let mut vars = standalone();
-        vars.insert(Settings::SESSION_LIFETIME_VAR, "4499".to_owned());
-        assert!(
-            Settings::from_lookup(read(&vars)).is_ok(),
-            "approval times do not matter when nothing is reviewed"
-        );
-        vars.insert(Settings::REVIEW_VAR, "all".to_owned());
-        vars.insert(
-            Settings::DASHBOARD_VAR,
-            "https://review.example/dashboard".to_owned(),
-        );
-        assert_eq!(
-            Settings::from_lookup(read(&vars)).unwrap_err().to_string(),
-            "MCP_SSH_SESSION_LIFETIME_SECONDS is 4499, but it must be at least MCP_SSH_APPROVAL_DECISION_SECONDS plus MCP_SSH_APPROVAL_COLLECTION_SECONDS, which is 4500"
-        );
-        vars.insert(Settings::SESSION_LIFETIME_VAR, "4500".to_owned());
-        assert!(Settings::from_lookup(read(&vars)).is_ok());
     }
 
     #[test]
