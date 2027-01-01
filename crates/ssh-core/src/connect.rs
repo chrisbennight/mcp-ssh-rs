@@ -122,9 +122,8 @@ impl<S: CredentialSource> Connector<S> {
         let _timer = self.metrics.connection_setup();
         tokio::time::timeout(self.timeouts.connect, self.connect_within(target))
             .await
-            .map_err(|_| ConnectError::Unreachable {
+            .map_err(|_| ConnectError::TimedOut {
                 address: target.address().to_owned(),
-                detail: "connection setup timed out".to_owned(),
             })?
     }
 
@@ -173,7 +172,16 @@ impl<S: CredentialSource> Connector<S> {
             mismatch: Arc::clone(&mismatch),
         };
 
-        let dialled = client::connect(config, target.address(), verifier).await;
+        // Looked up here rather than by the dial, which reports a failed lookup
+        // as an input or output error like any other.
+        let addresses: Vec<_> = tokio::net::lookup_host(target.address())
+            .await
+            .map_err(|source| ConnectError::NameLookup {
+                address: target.address().to_owned(),
+                detail: source.to_string(),
+            })?
+            .collect();
+        let dialled = client::connect(config, addresses.as_slice(), verifier).await;
 
         let mut handle = match dialled {
             Ok(handle) => handle,
@@ -186,9 +194,20 @@ impl<S: CredentialSource> Connector<S> {
                 });
             }
             Err(source) => {
-                return Err(ConnectError::Unreachable {
-                    address: target.address().to_owned(),
-                    detail: source.to_string(),
+                let address = target.address().to_owned();
+                let kind = match &source {
+                    russh::Error::IO(source) => Some(source.kind()),
+                    _ => None,
+                };
+                return Err(match kind {
+                    Some(std::io::ErrorKind::ConnectionRefused) => {
+                        ConnectError::Refused { address }
+                    }
+                    Some(std::io::ErrorKind::TimedOut) => ConnectError::TimedOut { address },
+                    _ => ConnectError::Unreachable {
+                        address,
+                        detail: source.to_string(),
+                    },
                 });
             }
         };
@@ -384,6 +403,12 @@ pub enum ConnectError {
     UnusableCredential { reference: String },
     #[error("{host} presented a host key that does not match the pinned one")]
     HostKeyMismatch { host: String },
+    #[error("looking up {address} failed: {detail}")]
+    NameLookup { address: String, detail: String },
+    #[error("{address} refused the connection")]
+    Refused { address: String },
+    #[error("connecting to {address} timed out")]
+    TimedOut { address: String },
     #[error("could not reach {address}: {detail}")]
     Unreachable { address: String, detail: String },
     #[error("authenticating to {host} as {user} failed")]
@@ -443,11 +468,14 @@ mod tests {
     /// compiling until it is named, and the leak regression then fails until it
     /// is either driven or listed below as undrivable. That is the ratchet: a
     /// failure path cannot be added without something accounting for it.
-    const EVERY_FAILURE: [&str; 7] = [
+    const EVERY_FAILURE: [&str; 10] = [
         "authentication failed",
         "authentication rejected",
         "credential unavailable",
         "host key mismatch",
+        "name lookup",
+        "refused",
+        "timed out",
         "unreachable",
         "unusable credential",
         "unusable host key",
@@ -469,6 +497,9 @@ mod tests {
             ConnectError::AuthenticationRejected { .. } => "authentication rejected",
             ConnectError::CredentialUnavailable { .. } => "credential unavailable",
             ConnectError::HostKeyMismatch { .. } => "host key mismatch",
+            ConnectError::NameLookup { .. } => "name lookup",
+            ConnectError::Refused { .. } => "refused",
+            ConnectError::TimedOut { .. } => "timed out",
             ConnectError::Unreachable { .. } => "unreachable",
             ConnectError::UnusableCredential { .. } => "unusable credential",
             ConnectError::UnusableHostKey => "unusable host key",
@@ -756,7 +787,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(1), connector.connect(&target))
             .await
             .expect("credential retrieval must have a setup deadline");
-        assert!(matches!(result, Err(ConnectError::Unreachable { .. })));
+        assert!(matches!(result, Err(ConnectError::TimedOut { .. })));
         assert!(server.seen.lock().unwrap().is_empty());
     }
 
@@ -775,7 +806,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(5), connector.connect(&target))
             .await
             .expect("authentication must have a setup deadline");
-        assert!(matches!(result, Err(ConnectError::Unreachable { .. })));
+        assert!(matches!(result, Err(ConnectError::TimedOut { .. })));
         assert!(
             !server.seen.lock().unwrap().is_empty(),
             "the peer was reached before the deadline"
@@ -963,6 +994,13 @@ mod tests {
         // connection fails while a credential is in hand.
         let other = start_server(Answer::Accept).await;
         let breaks = start_server(Answer::Fail).await;
+        let waits = start_server(Answer::Wait).await;
+        // Too long to be put in a query, so no name server is asked.
+        let unresolvable = format!("{}:22", "a".repeat(64));
+        // Takes the connection and ends it without speaking SSH.
+        let silent = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let silent_address = silent.local_addr().unwrap().to_string();
+        tokio::spawn(async move { while silent.accept().await.is_ok() {} });
         let unreadable = PinnedHostKey::parse("not-a-key").unwrap();
         // The unusable-key path is handed its own credential, so the search
         // below has to look for that one too: searching only for the valid key
@@ -987,6 +1025,21 @@ mod tests {
             (
                 &server.host_key,
                 "127.0.0.1:1",
+                FakeStore::with(REFERENCE, &key),
+            ),
+            (
+                &server.host_key,
+                silent_address.as_str(),
+                FakeStore::with(REFERENCE, &key),
+            ),
+            (
+                &waits.host_key,
+                waits.address.as_str(),
+                FakeStore::with(REFERENCE, &key),
+            ),
+            (
+                &server.host_key,
+                unresolvable.as_str(),
                 FakeStore::with(REFERENCE, &key),
             ),
             (

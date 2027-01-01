@@ -24,6 +24,7 @@ fn kind_name(kind: FileKind) -> &'static str {
     match kind {
         FileKind::File => "File",
         FileKind::Directory => "Directory",
+        FileKind::Symlink => "Symbolic link",
         FileKind::Other => "Other",
     }
 }
@@ -158,7 +159,7 @@ pub(super) fn describe(
                 Some(FileInfo::List { entries, truncated }) => {
                     let withheld = entries.iter().filter(|entry| entry.name.is_none()).count();
                     let hidden = if withheld == 0 { String::new() } else { format!(" · {withheld} names withheld") };
-                    shown.notice = format!("{} entries retained{hidden}{}", entries.len(), if truncated { " · listing incomplete; request a narrower listing to investigate further" } else { " · listing completed within the service limit" });
+                    shown.notice = format!("{} entries retained{hidden}{}", entries.len(), if truncated { " · listing incomplete in this record" } else { " · complete listing" });
                     shown.entries = entries.into_iter().map(|entry| DirectoryShown {
                         name:entry.name.as_deref().map(visible).unwrap_or_else(|| "Name withheld".to_owned()), kind:kind_name(entry.metadata.kind).to_owned(), bytes:entry.metadata.bytes.map(|value| value.to_string()).unwrap_or_else(|| "Unavailable".to_owned()), permissions:permissions(entry.metadata.permissions), modified:entry.metadata.modified,
                     }).collect();

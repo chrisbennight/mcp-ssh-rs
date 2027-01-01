@@ -1,7 +1,6 @@
 //! Immutable input and byte publication boundary for mediated transfers.
 
 use crate::action::FileIdentity;
-use crate::files::FileError;
 use sha2::{Digest as _, Sha256};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::io::AsyncRead;
@@ -66,7 +65,7 @@ impl PreparedUpload {
     }
 
     #[cfg(test)]
-    pub fn new(uri: String, bytes: Vec<u8>) -> Result<Self, FileError> {
+    pub fn new(uri: String, bytes: Vec<u8>) -> Result<Self, crate::files::FileError> {
         Ok(Self::from_reader(
             identity(uri, &bytes),
             Box::new(std::io::Cursor::new(bytes)),
@@ -141,13 +140,33 @@ pub(crate) enum Payload {
     Upload(PreparedUpload),
 }
 
-/// A bounded failure category safe to return without server or filesystem error text.
+/// Longest text quoted from a target, which fits the longest accepted path.
+const QUOTED_BYTES: usize = 4096;
+
+/// Text a target supplied, as data inside a message: of bounded length, in
+/// quotes, and with control characters shown as codes.
+#[must_use]
+pub fn quoted(text: &str) -> String {
+    let kept = text
+        .get(..text.floor_char_boundary(QUOTED_BYTES))
+        .unwrap_or_default();
+    let cut = if kept.len() < text.len() {
+        " (shortened)"
+    } else {
+        ""
+    };
+    format!("{kept:?}{cut}")
+}
+
+/// A failure category, without the target's or the filesystem's own words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
     NotFound,
     PermissionDenied,
+    AlreadyExists,
     TooLarge,
+    /// Only in records written by versions that refused symbolic links.
     SymbolicLink,
     SftpUnavailable,
     RemoteIo,
@@ -165,6 +184,7 @@ impl Failure {
         match self {
             Self::NotFound => "not_found",
             Self::PermissionDenied => "permission_denied",
+            Self::AlreadyExists => "already_exists",
             Self::TooLarge => "too_large",
             Self::SymbolicLink => "symbolic_link",
             Self::SftpUnavailable => "sftp_unavailable",
@@ -181,8 +201,13 @@ impl Failure {
 
     pub const fn message(self) -> &'static str {
         match self {
-            Self::NotFound => "The remote file or directory was not found.",
+            Self::NotFound => {
+                "The target found no such file or directory. It may give the same answer for a link to a missing file, a loop of links, or a file used as a directory."
+            }
             Self::PermissionDenied => "The remote account was denied file access.",
+            Self::AlreadyExists => {
+                "Something already exists at that path, and this step does not replace it."
+            }
             Self::TooLarge => "The file exceeds the configured transfer size limit.",
             Self::SymbolicLink => "The remote path resolves through a symbolic link.",
             Self::SftpUnavailable => "The remote SFTP service is unavailable.",
@@ -200,19 +225,6 @@ impl Failure {
             Self::StagingCleanupFailed => {
                 "The staged operation failed and temporary file removal was not confirmed; inspect both named paths before retrying."
             }
-        }
-    }
-}
-
-impl From<FileError> for Failure {
-    fn from(error: FileError) -> Self {
-        match error {
-            FileError::NotFound => Self::NotFound,
-            FileError::PermissionDenied => Self::PermissionDenied,
-            FileError::TooLarge { .. } => Self::TooLarge,
-            FileError::ResolvesElsewhere { .. } => Self::SymbolicLink,
-            FileError::Unavailable { .. } => Self::SftpUnavailable,
-            FileError::Failed { .. } => Self::RemoteIo,
         }
     }
 }

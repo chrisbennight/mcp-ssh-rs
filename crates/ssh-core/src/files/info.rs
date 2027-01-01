@@ -10,14 +10,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 
-use super::{RemotePath, binary_stream, download_bounded, elsewhere, failed, said};
+use super::{FileError, RemotePath, binary_stream, download_bounded, failed, said, unavailable};
 use crate::{
     connect::Connection,
     transfer::{DownloadSink, Failure, TransferFuture},
 };
 
-pub const MAX_DIRECTORY_ENTRIES: usize = 128;
-pub const MAX_DIRECTORY_BYTES: usize = 64 << 10;
+/// The largest listing kept in an audit record, as encoded there. The caller's
+/// own result is bounded by the output limit instead.
+const RECORDED_LISTING_BYTES: usize = 64 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +33,7 @@ pub enum InfoOperation {
 pub enum FileKind {
     File,
     Directory,
+    Symlink,
     Other,
 }
 
@@ -50,6 +52,7 @@ impl From<FileAttributes> for Metadata {
             kind: match attributes.permissions.map(|mode| mode & 0o170000) {
                 Some(0o100000) => FileKind::File,
                 Some(0o040000) => FileKind::Directory,
+                Some(0o120000) => FileKind::Symlink,
                 _ => FileKind::Other,
             },
             bytes: attributes.size,
@@ -64,7 +67,15 @@ impl From<FileAttributes> for Metadata {
 pub struct DirectoryEntry {
     /// Absent only in records written by versions that withheld some names.
     pub name: Option<String>,
+    /// For a symbolic link, describes the link itself and not what it points to.
     pub metadata: Metadata,
+}
+
+impl DirectoryEntry {
+    /// Its size in a listing's JSON, with the separator.
+    fn encoded_bytes(&self) -> usize {
+        serde_json::to_vec(self).map_or(usize::MAX, |json| json.len().saturating_add(1))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -75,6 +86,7 @@ pub enum FileInfo {
     },
     List {
         entries: Vec<DirectoryEntry>,
+        /// True when the output limit left some entries out.
         truncated: bool,
     },
     Checksum {
@@ -89,17 +101,10 @@ impl FileInfo {
         match self {
             Self::Stat { .. } => true,
             Self::List { entries, .. } => {
-                entries.len() <= MAX_DIRECTORY_ENTRIES
-                    && entries
-                        .iter()
-                        .try_fold(128_usize, |charge, entry| {
-                            let name = entry.name.as_deref().unwrap_or_default();
-                            if name.len() > 4096 || name.contains(['/', '\0']) {
-                                return None;
-                            }
-                            charge.checked_add(name.len().saturating_mul(6).saturating_add(256))
-                        })
-                        .is_some_and(|charge| charge <= MAX_DIRECTORY_BYTES)
+                entries.iter().all(|entry| {
+                    let name = entry.name.as_deref().unwrap_or_default();
+                    name.len() <= 4096 && !name.contains(['/', '\0'])
+                }) && fitting(entries, RECORDED_LISTING_BYTES) == entries.len()
             }
             Self::Checksum { sha256, .. } => {
                 sha256.len() == 64
@@ -109,6 +114,29 @@ impl FileInfo {
             }
         }
     }
+
+    /// The copy an audit record keeps, which marks a shortened listing.
+    pub(crate) fn recorded(&self) -> Self {
+        let mut kept = self.clone();
+        if let Self::List { entries, truncated } = &mut kept {
+            let fitting = fitting(entries, RECORDED_LISTING_BYTES);
+            *truncated |= fitting < entries.len();
+            entries.truncate(fitting);
+        }
+        kept
+    }
+}
+
+/// How many entries from the start fit in `limit` bytes.
+fn fitting(entries: &[DirectoryEntry], limit: usize) -> usize {
+    let mut used = 0_usize;
+    entries
+        .iter()
+        .take_while(|entry| {
+            used = used.saturating_add(entry.encoded_bytes());
+            used <= limit
+        })
+        .count()
 }
 
 pub(crate) async fn inspect(
@@ -116,9 +144,10 @@ pub(crate) async fn inspect(
     path: &RemotePath,
     operation: InfoOperation,
     checksum_limit: u64,
+    listing_limit: usize,
     window: super::DownloadWindow,
     bytes: Arc<std::sync::atomic::AtomicU64>,
-) -> Result<FileInfo, Failure> {
+) -> Result<FileInfo, FileError> {
     if operation == InfoOperation::Checksum {
         let sink = crate::transfer::CountingSink {
             inner: Arc::new(ChecksumSink(checksum_limit)),
@@ -134,74 +163,58 @@ pub(crate) async fn inspect(
         });
     }
     let raw = RawSftpSession::new(binary_stream(connection).await?);
-    raw.init().await.map_err(|_| Failure::SftpUnavailable)?;
+    raw.init().await.map_err(|source| unavailable(&source))?;
     let result = async {
-        let resolved = raw
-            .realpath(path.parent())
-            .await
-            .map_err(|source| failed(path, &source))?;
-        if resolved
-            .files
-            .first()
-            .is_none_or(|file| file.filename != path.parent())
-        {
-            return Err(elsewhere(path).into());
-        }
-        let attributes = raw
-            .lstat(path.as_str())
-            .await
-            .map_err(|source| failed(path, &source))?
-            .attrs;
-        if attributes.is_symlink() {
-            return Err(elsewhere(path).into());
-        }
         if operation == InfoOperation::Stat {
+            let found = raw.stat(path.as_str()).await.map_err(|source| {
+                failed(
+                    &format!("Reading the metadata of {:?}", path.as_str()),
+                    &source,
+                )
+            })?;
             return Ok(FileInfo::Stat {
-                metadata: attributes.into(),
+                metadata: found.attrs.into(),
             });
         }
+        let listing = format!("Listing {:?}", path.as_str());
         let handle = raw
             .opendir(path.as_str())
             .await
-            .map_err(|source| failed(path, &source))?
+            .map_err(|source| failed(&listing, &source))?
             .handle;
+        let invalid = |what: &str| FileError {
+            cause: Failure::RemoteIo,
+            detail: format!("{listing} failed; the target sent {what}."),
+        };
         let mut entries = Vec::new();
-        let mut charge = 128_usize;
+        let mut used = 0_usize;
         let mut truncated = false;
-        let mut packets = 0_usize;
         'read: loop {
-            if packets == MAX_DIRECTORY_ENTRIES {
-                truncated = true;
-                break;
-            }
-            packets = packets.saturating_add(1);
             let packet = match raw.readdir(&handle).await {
                 Ok(packet) => packet,
                 Err(source) if said(&source, StatusCode::Eof) => break,
-                Err(source) => return Err(failed(path, &source).into()),
+                Err(source) => return Err(failed(&listing, &source)),
             };
             if packet.files.is_empty() {
-                return Err(Failure::RemoteIo);
+                return Err(invalid("a directory reply without entries"));
             }
             for file in packet.files {
                 if file.filename == "." || file.filename == ".." {
                     continue;
                 }
                 if file.filename.len() > 4096 || file.filename.contains(['/', '\0']) {
-                    return Err(Failure::RemoteIo);
+                    return Err(invalid("a file name that is not valid"));
                 }
-                let cost = file.filename.len().saturating_mul(6).saturating_add(256);
-                if entries.len() == MAX_DIRECTORY_ENTRIES
-                    || charge.saturating_add(cost) > MAX_DIRECTORY_BYTES
-                {
+                let entry = DirectoryEntry {
+                    name: Some(file.filename),
+                    metadata: file.attrs.into(),
+                };
+                used = used.saturating_add(entry.encoded_bytes());
+                if used > listing_limit {
                     truncated = true;
                     break 'read;
                 }
-                charge = charge.saturating_add(cost);
-                entries.push(DirectoryEntry {
-                    name: Some(file.filename),
-                    metadata: file.attrs.into(),
-                });
+                entries.push(entry);
             }
         }
         // The session owns its directory handle and closes it on teardown.

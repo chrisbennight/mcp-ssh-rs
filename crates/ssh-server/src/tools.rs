@@ -499,7 +499,7 @@ pub fn catalog() -> ListToolsResult {
             ),
             tool::<FileInfoArgs, ExecResult>(
                 FILE_INFO,
-                "Inspect remote metadata, list a bounded directory, or compute a size-limited SHA-256 checksum without returning file contents. Uses session review and run tracking; poll still-running operations.",
+                "Inspect remote metadata, list a directory, or compute a size-limited SHA-256 checksum without returning file contents. Follows symbolic links, as reading a file does; a listing shows links inside the directory as symlink. A listing too large for the output limit sets truncated. Uses session review and run tracking; poll still-running operations.",
                 ToolAnnotations::new()
                     .read_only(false)
                     .destructive(false)
@@ -630,7 +630,7 @@ pub struct UploadArgs<T = String> {
     pub source: T,
     /// Explicitly permit replacement of an existing file. Interrupted writes may be partial.
     pub overwrite: bool,
-    /// Optional distinct temporary path in the destination directory. Requires overwrite and POSIX rename support. Cancellation may leave this temporary file behind.
+    /// Optional distinct temporary path in the destination directory. It is renamed over the destination, or over the file a destination link points to, which must be on the same filesystem. The new file has mode 0600. Requires overwrite and POSIX rename support. Cancellation may leave this temporary file behind.
     #[serde(default)]
     pub staging_path: Option<String>,
 }
@@ -646,11 +646,11 @@ pub fn catalog_with_files(files: Option<&crate::transfer::Transfers>) -> ListToo
     let mut catalog = catalog();
     if files.is_some() {
         catalog.tools.push(tool::<DownloadArgs, ExecResult>(
-            "ssh_download", "Read a bounded binary file from the SSH target and return a file reference. Bytes stay outside model context. Uses the session account and configured human review.",
+            "ssh_download", "Read a bounded binary file from the SSH target, following symbolic links, and return a file reference. Bytes stay outside model context. Uses the session account and configured human review.",
             ToolAnnotations::new().read_only(false).destructive(false).idempotent(false).open_world(true),
         ));
         catalog.tools.push(tool::<UploadArgs, ExecResult>(
-            "ssh_upload", "Place an uploaded file reference on the SSH target. No inline or base64 content. Set overwrite explicitly. Success releases an uploaded reference. Unknown outcomes require investigation before retrying.",
+            "ssh_upload", "Place an uploaded file reference on the SSH target. No inline or base64 content. Set overwrite explicitly. Writes through symbolic links; stdout names the file written when links led to a different path. With staging_path, the new file has mode 0600 whatever the old mode was. Success releases an uploaded reference. Unknown outcomes require investigation before retrying.",
             ToolAnnotations::new().read_only(false).destructive(true).idempotent(false).open_world(true),
         ));
     }
@@ -1257,14 +1257,8 @@ fn reported(
                 run: run.as_str().to_owned(),
                 cause: cause.code().to_owned(),
                 remote_write_may_be_partial,
-                why: if remote_write_may_be_partial {
-                    format!(
-                        "{} A remote write may be partial; do not automatically retry.",
-                        cause.message()
-                    )
-                } else {
-                    cause.message().to_owned()
-                },
+                // The run explains its own failure there, with the target's reason.
+                why: stderr.text.clone(),
             };
         }
         // The target answered the request negatively: it did not happen, and
@@ -1409,10 +1403,24 @@ fn reaching_the_target(error: &ConnectError) -> String {
         ConnectError::HostKeyMismatch { host } => {
             format!("{host} presented a host key that does not match the pinned one")
         }
-        ConnectError::Unreachable { .. } => "the target could not be reached".to_owned(),
-        ConnectError::AuthenticationFailed { host, .. }
-        | ConnectError::AuthenticationRejected { host, .. } => {
-            format!("authenticating to {host} as that role failed")
+        ConnectError::NameLookup { .. } => {
+            "looking up the name of the target's configured address failed".to_owned()
+        }
+        ConnectError::Refused { .. } => {
+            "the connection was refused; the target may not be running an SSH server".to_owned()
+        }
+        ConnectError::TimedOut { .. } => "connecting timed out; the time allowed covers fetching \
+             the credential, reaching the target and authenticating"
+            .to_owned(),
+        ConnectError::Unreachable { detail, .. } => format!(
+            "the target could not be reached: {}",
+            ssh_core::transfer::quoted(detail)
+        ),
+        ConnectError::AuthenticationFailed { host, .. } => {
+            format!("authenticating to {host} as that role failed before it gave an answer")
+        }
+        ConnectError::AuthenticationRejected { host, .. } => {
+            format!("{host} refused authentication as that role")
         }
     }
 }
@@ -1576,9 +1584,19 @@ mod tests {
             ConnectError::UnusableCredential {
                 reference: "mcp-ssh/dns1/readonly".to_owned(),
             },
+            ConnectError::NameLookup {
+                address: "10.10.10.4:22".to_owned(),
+                detail: "no such name".to_owned(),
+            },
+            ConnectError::Refused {
+                address: "10.10.10.4:22".to_owned(),
+            },
+            ConnectError::TimedOut {
+                address: "10.10.10.4:22".to_owned(),
+            },
             ConnectError::Unreachable {
                 address: "10.10.10.4:22".to_owned(),
-                detail: "connection refused".to_owned(),
+                detail: "No route to host".to_owned(),
             },
             ConnectError::AuthenticationFailed {
                 host: "dns1".to_owned(),
@@ -1590,6 +1608,8 @@ mod tests {
             },
         ];
 
+        let mut answers = std::collections::HashSet::new();
+        let asked = behind.len();
         for error in behind {
             let answer = mediation_failure(&MediationError::Connect(error));
             let told = serde_json::to_string(&answer).unwrap();
@@ -1599,8 +1619,10 @@ mod tests {
                     "{told:?} names {secret}, which is behind the host/role boundary"
                 );
             }
-            assert!(!told.is_empty(), "the caller was told nothing at all");
+            answers.insert(told);
         }
+        // Both credential failures share an answer; the rest each have their own.
+        assert_eq!(answers.len(), asked - 1);
 
         // The host is the caller's own word for it, and which check failed is
         // what decides whether trying again is sensible.
@@ -1631,7 +1653,7 @@ mod tests {
                     remote_write_may_be_partial: partial,
                 },
                 &produced(""),
-                &produced(""),
+                &produced("the run's own explanation"),
                 "polled".to_owned(),
             );
             let ExecResult::TransferFailed {
@@ -1645,8 +1667,7 @@ mod tests {
             };
             assert_eq!(cause, "publication_unavailable");
             assert_eq!(remote_write_may_be_partial, partial);
-            assert!(why.contains("local output storage"));
-            assert_eq!(why.contains("do not automatically retry"), partial);
+            assert_eq!(why, "the run's own explanation");
         }
     }
 

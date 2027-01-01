@@ -3,14 +3,17 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
+use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{OpenFlags, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 
 use crate::connect::Connection;
+use crate::transfer::{Failure, quoted};
 
 mod download;
 mod info;
@@ -202,8 +205,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for BoundedSftpStream<S> {
 ///
 /// Absolute and free of traversal. Not because the target would be confused by
 /// `..` — it would resolve it correctly — but because the path is what policy
-/// decided about, and a path that resolves elsewhere than it reads is a
-/// decision about one file and an operation on another.
+/// decided about, and the record should hold one spelling of it. Links on the
+/// target are followed, so this does not say which file is reached.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct RemotePath(String);
@@ -298,36 +301,31 @@ pub enum PathError {
 async fn binary_stream(
     connection: &Connection,
 ) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + 'static, FileError> {
+    let no_channel = |source: russh::Error| FileError {
+        cause: Failure::SftpUnavailable,
+        detail: format!(
+            "Opening an SFTP channel failed: {}.",
+            quoted(&source.to_string())
+        ),
+    };
     let channel = connection
         .handle()
         .channel_open_session()
         .await
-        .map_err(|source| FileError::Unavailable {
-            detail: source.to_string(),
-        })?;
+        .map_err(no_channel)?;
     channel
         .request_subsystem(true, "sftp")
         .await
-        .map_err(|source| FileError::Unavailable {
-            detail: source.to_string(),
-        })?;
+        .map_err(no_channel)?;
     Ok(BoundedSftpStream::new(channel.into_stream()))
 }
 
-async fn binary_session(
-    connection: &Connection,
-    path: &RemotePath,
-) -> Result<SftpSession, FileError> {
-    let sftp = SftpSession::new(binary_stream(connection).await?)
-        .await
-        .map_err(|source| FileError::Unavailable {
-            detail: source.to_string(),
-        })?;
-    if let Err(error) = resolves_to_itself(&sftp, path).await {
-        let _ = sftp.close().await;
-        return Err(error);
+/// The target has the SSH service but would not start SFTP over it.
+fn unavailable(source: &SftpError) -> FileError {
+    FileError {
+        cause: Failure::SftpUnavailable,
+        ..failed("Starting SFTP", source)
     }
-    Ok(sftp)
 }
 
 /// Streams remote bytes directly into the caller's reserved storage.
@@ -336,7 +334,7 @@ pub(crate) async fn download(
     path: &RemotePath,
     sink: &dyn crate::transfer::DownloadSink,
     window: DownloadWindow,
-) -> Result<crate::action::FileIdentity, crate::transfer::Failure> {
+) -> Result<crate::action::FileIdentity, FileError> {
     download_bounded(connection, path, sink, window, None).await
 }
 
@@ -346,11 +344,9 @@ async fn download_bounded(
     sink: &dyn crate::transfer::DownloadSink,
     window: DownloadWindow,
     read_limit: Option<u64>,
-) -> Result<crate::action::FileIdentity, crate::transfer::Failure> {
+) -> Result<crate::action::FileIdentity, FileError> {
     let mut sftp = RawSftpSession::new(binary_stream(connection).await?);
-    let version = sftp.init().await.map_err(|source| FileError::Unavailable {
-        detail: source.to_string(),
-    })?;
+    let version = sftp.init().await.map_err(|source| unavailable(&source))?;
     let mut chunk_bytes = download::CHUNK_BYTES;
     if version
         .extensions
@@ -360,7 +356,7 @@ async fn download_bounded(
         let limits = russh_sftp::client::rawsession::Limits::from(
             sftp.limits()
                 .await
-                .map_err(|source| failed(path, &source))?,
+                .map_err(|source| failed("Reading the SFTP limits", &source))?,
         );
         if let Some(read_len) = limits.read_len {
             chunk_bytes = u64::from(chunk_bytes).min(read_len) as u32;
@@ -374,23 +370,6 @@ async fn download_bounded(
     }
     let sftp = Arc::new(sftp);
     let result = async {
-        let resolved = sftp
-            .realpath(path.parent())
-            .await
-            .map_err(|source| failed(path, &source))?;
-        if resolved
-            .files
-            .first()
-            .is_none_or(|file| file.filename != path.parent())
-        {
-            return Err(elsewhere(path).into());
-        }
-        match sftp.lstat(path.as_str()).await {
-            Ok(attributes) if attributes.attrs.is_symlink() => return Err(elsewhere(path).into()),
-            Ok(_) => {}
-            Err(source) if said(&source, StatusCode::NoSuchFile) => {}
-            Err(source) => return Err(failed(path, &source).into()),
-        }
         let handle = sftp
             .open(
                 path.as_str(),
@@ -398,15 +377,23 @@ async fn download_bounded(
                 russh_sftp::protocol::FileAttributes::empty(),
             )
             .await
-            .map_err(|source| failed(path, &source))?
+            .map_err(|source| failed(&format!("Opening {:?}", path.as_str()), &source))?
             .handle;
         let mut reader =
             download::Reader::new(Arc::clone(&sftp), handle, chunk_bytes, window.requests())
-                .map_err(|_| crate::transfer::Failure::RemoteIo)?;
+                .map_err(|_| Failure::RemoteIo)?;
         if let Some(limit) = read_limit {
             reader = reader.bounded(limit);
         }
         let received = sink.receive(&mut reader).await;
+        // The sink only learns that its stream broke. The reader knows why.
+        let received = received.map_err(|cause| match reader.failure.take() {
+            Some(reason) => FileError {
+                cause,
+                detail: format!("Reading {:?} failed; {reason}.", path.as_str()),
+            },
+            None => cause.into(),
+        });
         drop(reader);
         // This dedicated session releases its read handle on teardown. Do not
         // wait for another peer acknowledgement after publication succeeded.
@@ -417,99 +404,122 @@ async fn download_bounded(
     result
 }
 
+/// What an upload may have done to the target so far.
+///
+/// Kept outside the upload itself, so that it still answers when the upload is
+/// cancelled or runs out of time between a request and its reply.
+#[derive(Debug, Default)]
+pub(crate) struct Progress {
+    /// A request that creates or changes a file may have taken effect.
+    pub(crate) writing: AtomicBool,
+    /// A request to replace the destination may have taken effect.
+    pub(crate) replacing: AtomicBool,
+}
+
+/// Returns what to tell the caller about where the bytes went, if anything.
 pub(crate) async fn upload_with_staging(
     connection: &Connection,
     path: &RemotePath,
     input: &mut crate::transfer::PreparedUpload,
     overwrite: bool,
     stage: Option<&RemotePath>,
-    replacement: &std::sync::atomic::AtomicBool,
-) -> Result<(), crate::transfer::Failure> {
+    progress: &Progress,
+) -> Result<Option<String>, FileError> {
     if let Some(stage) = stage {
-        staged::upload(connection, path, stage, input, replacement).await
+        staged::upload(connection, path, stage, input, progress).await
     } else {
-        upload(connection, path, input, overwrite)
-            .await
-            .map_err(Into::into)
+        upload(connection, path, input, overwrite, progress).await
     }
 }
 
 /// A failed upload may have changed the remote file; callers must never replay it automatically.
-pub(crate) async fn upload(
+async fn upload(
     connection: &Connection,
     path: &RemotePath,
     input: &mut crate::transfer::PreparedUpload,
     overwrite: bool,
-) -> Result<(), FileError> {
-    let sftp = binary_session(connection, path).await?;
+    progress: &Progress,
+) -> Result<Option<String>, FileError> {
+    let sftp = SftpSession::new(binary_stream(connection).await?)
+        .await
+        .map_err(|source| unavailable(&source))?;
     let result = async {
         let mode = if overwrite {
             OpenFlags::TRUNCATE
         } else {
             OpenFlags::EXCLUDE
         };
-        let mut file = sftp
+        progress.writing.store(true, Ordering::Release);
+        let opened = sftp
             .open_with_flags(path.as_str(), OpenFlags::CREATE | OpenFlags::WRITE | mode)
-            .await
-            .map_err(|source| failed(path, &source))?;
-        tokio::io::copy(input.reader(), &mut file)
-            .await
-            .map_err(|source| FileError::Failed {
-                path: path.as_str().to_owned(),
-                detail: source.to_string(),
-            })?;
-        file.shutdown().await.map_err(|source| FileError::Failed {
-            path: path.as_str().to_owned(),
-            detail: source.to_string(),
-        })?;
-        Ok(())
+            .await;
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(source) => {
+                let mut error = failed(&format!("Opening {:?}", path.as_str()), &source);
+                if matches!(source, SftpError::Status(_)) {
+                    progress.writing.store(false, Ordering::Release);
+                    // The protocol has no status for a file that is already
+                    // there, so an unexplained refusal is looked into.
+                    if !overwrite
+                        && error.cause == Failure::RemoteIo
+                        && sftp.symlink_metadata(path.as_str()).await.is_ok()
+                    {
+                        error.cause = Failure::AlreadyExists;
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let note = match sftp.canonicalize(path.as_str()).await {
+            Ok(written) => written_elsewhere(path, &written),
+            Err(source) => Some(format!(
+                "The path written could not be confirmed. {}",
+                failed(&format!("Resolving {:?}", path.as_str()), &source).detail
+            )),
+        };
+        let broke = |source: io::Error| FileError {
+            cause: Failure::RemoteIo,
+            detail: format!(
+                "Writing {:?} failed: {}.",
+                path.as_str(),
+                quoted(&source.to_string())
+            ),
+        };
+        // Copied here so that a failed read is not reported as a failed write.
+        let mut buffer = [0_u8; 8 << 10];
+        loop {
+            let count = input
+                .reader()
+                .read(&mut buffer)
+                .await
+                .map_err(|_| unreadable_source())?;
+            if count == 0 {
+                break;
+            }
+            let chunk = buffer.get(..count).ok_or(Failure::RemoteIo)?;
+            file.write_all(chunk).await.map_err(broke)?;
+        }
+        file.shutdown().await.map_err(broke)?;
+        Ok(note)
     }
     .await;
     let _ = sftp.close().await;
     result
 }
 
-/// Whether the target reaches this path without following a link.
-///
-/// A component of the path may be a link, and then the object opened is not the
-/// object named — the same problem as `..`, arriving from the target's side
-/// rather than the caller's. Refused rather than followed: what policy decided
-/// about is the path as written.
-///
-/// Asked in two parts rather than by resolving the whole name, because a write
-/// may name a file that does not exist yet and a target asked what a missing
-/// name resolves to refuses the question. The directory prefix is resolved,
-/// which is where a link redirects the whole operation; the last component is
-/// asked about with the query that does not follow links, so a link sitting
-/// there is seen rather than followed.
-///
-/// This closes the ordinary case, not a determined race: the target could
-/// replace a component between this answer and the open. Making that impossible
-/// needs the target's own enforcement, which is where the design puts the
-/// boundary that actually holds.
-async fn resolves_to_itself(sftp: &SftpSession, path: &RemotePath) -> Result<(), FileError> {
-    let resolved = sftp
-        .canonicalize(path.parent())
-        .await
-        .map_err(|source| failed(path, &source))?;
-    if resolved != path.parent() {
-        return Err(elsewhere(path));
-    }
-    match sftp.symlink_metadata(path.as_str()).await {
-        Ok(attributes) if attributes.is_symlink() => Err(elsewhere(path)),
-        Ok(_) => Ok(()),
-        // Nothing there to be a link, which is what a write to a new file looks
-        // like. Whether the operation needs the path to exist is the
-        // operation's own answer, in the target's own words.
-        Err(source) if said(&source, StatusCode::NoSuchFile) => Ok(()),
-        Err(source) => Err(failed(path, &source)),
+/// The upload's own bytes could not be read, which the target had no part in.
+fn unreadable_source() -> FileError {
+    FileError {
+        cause: Failure::RemoteIo,
+        detail: "This service could not read the uploaded file.".to_owned(),
     }
 }
 
-fn elsewhere(path: &RemotePath) -> FileError {
-    FileError::ResolvesElsewhere {
-        path: path.as_str().to_owned(),
-    }
+/// Names the file an upload wrote when links led somewhere other than the
+/// requested path.
+fn written_elsewhere(requested: &RemotePath, written: &str) -> Option<String> {
+    (written != requested.as_str()).then(|| format!("Wrote to {}", quoted(written)))
 }
 
 /// Whether the target answered with a particular status rather than failing
@@ -518,45 +528,67 @@ fn elsewhere(path: &RemotePath) -> FileError {
 /// The protocol says several things through a status that are not failures —
 /// the end of a directory, a name that is not there — and telling them apart
 /// from a refusal is the difference between an answer and a wrong answer.
-fn said(source: &russh_sftp::client::error::Error, code: StatusCode) -> bool {
+fn said(source: &SftpError, code: StatusCode) -> bool {
     matches!(
         source,
-        russh_sftp::client::error::Error::Status(status) if status.status_code == code
+        SftpError::Status(status) if status.status_code == code
     )
 }
 
-/// One shape of failure for anything the target refused.
-///
-/// The path is named because the caller supplied it, and the target's own words
-/// are carried because "permission denied" and "no such file" are different
-/// facts an operator needs. Nothing here reads the file to say more.
-fn failed(path: &RemotePath, source: &russh_sftp::client::error::Error) -> FileError {
-    if said(source, StatusCode::NoSuchFile) {
-        return FileError::NotFound;
-    }
-    if said(source, StatusCode::PermissionDenied) {
-        return FileError::PermissionDenied;
-    }
-    FileError::Failed {
-        path: path.as_str().to_owned(),
-        detail: source.to_string(),
+/// Why the target or the connection to it failed, in its own words.
+fn reason(source: &SftpError) -> String {
+    match source {
+        SftpError::Status(status) if status.error_message.is_empty() => {
+            format!(
+                "the target said {}",
+                quoted(&status.status_code.to_string())
+            )
+        }
+        SftpError::Status(status) => {
+            format!("the target said {}", quoted(&status.error_message))
+        }
+        other => format!("the connection reported {}", quoted(&other.to_string())),
     }
 }
 
-#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
-pub enum FileError {
-    #[error("the remote file or directory was not found")]
-    NotFound,
-    #[error("the remote account was denied file access")]
-    PermissionDenied,
-    #[error("SFTP is unavailable: {detail}")]
-    Unavailable { detail: String },
-    #[error("{path} could not be operated on: {detail}")]
-    Failed { path: String, detail: String },
-    #[error("{size} bytes exceeds the transfer limit of {max}")]
-    TooLarge { size: u64, max: u64 },
-    #[error("{path} resolves through a symbolic link")]
-    ResolvesElsewhere { path: String },
+/// A step the target did not complete, and the reason it gave.
+fn failed(step: &str, source: &SftpError) -> FileError {
+    FileError {
+        cause: if said(source, StatusCode::NoSuchFile) {
+            Failure::NotFound
+        } else if said(source, StatusCode::PermissionDenied) {
+            Failure::PermissionDenied
+        } else {
+            Failure::RemoteIo
+        },
+        detail: format!("{step} failed; {}.", reason(source)),
+    }
+}
+
+/// A failed file operation: its category, then the step and reason if known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileError {
+    pub(crate) cause: Failure,
+    pub(crate) detail: String,
+}
+
+impl From<Failure> for FileError {
+    fn from(cause: Failure) -> Self {
+        Self {
+            cause,
+            detail: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.cause.message())?;
+        if !self.detail.is_empty() {
+            write!(f, " {}", self.detail)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -581,7 +613,6 @@ mod tests {
     use crate::registry::{CredentialRef, PinnedHostKey, Registry};
     use crate::secret::Secret;
     use crate::{HostId, RoleId};
-    use tokio::io::AsyncReadExt as _;
 
     /// A target that serves a real directory over the real protocol.
     ///
@@ -687,6 +718,20 @@ mod tests {
             attrs.set_regular(meta.is_file());
             Some(attrs)
         }
+
+        /// Describes a link itself rather than what it points to.
+        fn link_attributes(path: &Path) -> Option<FileAttributes> {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            if !meta.is_symlink() {
+                return Self::attributes(path);
+            }
+            let mut attrs = FileAttributes {
+                size: Some(meta.len()),
+                ..FileAttributes::default()
+            };
+            attrs.set_symlink(true);
+            Some(attrs)
+        }
     }
 
     impl russh_sftp::server::Handler for Files {
@@ -719,6 +764,9 @@ mod tests {
         ) -> Result<Handle, Self::Error> {
             let path = self.resolve(&filename);
             let exists = path.exists();
+            if path.is_symlink() && pflags.contains(OpenFlags::EXCLUDE) {
+                return Err(StatusCode::Failure);
+            }
             if exists && pflags.contains(OpenFlags::EXCLUDE) {
                 return Err(StatusCode::Failure);
             }
@@ -778,6 +826,14 @@ mod tests {
             data: Vec<u8>,
         ) -> Result<Status, Self::Error> {
             let path = self.open.get(&handle).ok_or(StatusCode::Failure)?;
+            if path.ends_with("full") {
+                return Ok(Status {
+                    id,
+                    status_code: StatusCode::Failure,
+                    error_message: "No space left on device".to_owned(),
+                    language_tag: String::new(),
+                });
+            }
             use std::os::unix::fs::FileExt as _;
             let file = std::fs::OpenOptions::new()
                 .write(true)
@@ -818,7 +874,7 @@ mod tests {
                 .map(|entry| File {
                     filename: entry.file_name().to_string_lossy().into_owned(),
                     longname: String::new(),
-                    attrs: Files::attributes(&entry.path()).unwrap(),
+                    attrs: Files::link_attributes(&entry.path()).unwrap(),
                 })
                 .collect();
             Ok(Name { id, files })
@@ -877,18 +933,17 @@ mod tests {
         /// That distinction is the whole content of the question the client
         /// asks with it, so answering it with `stat` would answer nothing.
         async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-            let resolved = self.resolve(&path);
-            let meta = std::fs::symlink_metadata(&resolved).map_err(|_| StatusCode::NoSuchFile)?;
-            let mut attrs = FileAttributes {
-                size: Some(meta.len()),
-                ..FileAttributes::default()
-            };
-            attrs.set_dir(meta.is_dir());
-            attrs.set_regular(meta.is_file());
-            if meta.file_type().is_symlink() {
-                attrs.set_symlink(true);
-            }
+            let attrs =
+                Files::link_attributes(&self.resolve(&path)).ok_or(StatusCode::NoSuchFile)?;
             Ok(Attrs { id, attrs })
+        }
+
+        async fn readlink(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+            let to = std::fs::read_link(self.resolve(&path)).map_err(|_| StatusCode::NoSuchFile)?;
+            Ok(Name {
+                id,
+                files: vec![File::dummy(to.to_string_lossy().into_owned())],
+            })
         }
 
         async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
@@ -900,24 +955,19 @@ mod tests {
         }
 
         async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-            // A target resolving a path to a different one is what a symbolic
-            // link looks like from here, so the harness can be one.
-            if path.starts_with("/link") {
-                return Ok(Name {
-                    id,
-                    files: vec![File::dummy("/somewhere-else".to_owned())],
-                });
-            }
-            // OpenSSH's own server resolves the whole name and refuses one
-            // whose last component is not there. A harness that echoed any path
-            // back would agree with a client asking about a file it is about to
-            // create, and hide that a real target would refuse the question.
-            if !self.resolve(&path).exists() {
-                return Err(StatusCode::NoSuchFile);
-            }
+            // Some targets resolve a path whose last part is missing and some
+            // refuse to. This one refuses, which is the harder case.
+            let resolved = self
+                .resolve(&path)
+                .canonicalize()
+                .map_err(|_| StatusCode::NoSuchFile)?;
+            let root = self.root.canonicalize().map_err(|_| StatusCode::Failure)?;
+            let inside = resolved
+                .strip_prefix(root)
+                .map_err(|_| StatusCode::Failure)?;
             Ok(Name {
                 id,
-                files: vec![File::dummy(path)],
+                files: vec![File::dummy(format!("/{}", inside.display()))],
             })
         }
     }
@@ -1021,6 +1071,8 @@ mod tests {
         for index in 0..140 {
             std::fs::write(root.join("many").join(format!("entry-{index:03}")), []).unwrap();
         }
+        std::os::unix::fs::symlink("../binary", root.join("many/a-link")).unwrap();
+        std::os::unix::fs::symlink("many", root.join("link-directory")).unwrap();
         let connection = served(&root).await;
         let observed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let stat = inspect(
@@ -1028,6 +1080,7 @@ mod tests {
             &path("/binary"),
             InfoOperation::Stat,
             64,
+            1 << 20,
             DownloadWindow::default(),
             observed.clone(),
         )
@@ -1045,25 +1098,43 @@ mod tests {
         ));
         let listing = inspect(
             &connection,
-            &path("/many"),
+            &path("/link-directory"),
             InfoOperation::List,
             64,
+            1 << 20,
             DownloadWindow::default(),
             observed.clone(),
         )
         .await
         .unwrap();
-        assert!(listing.is_bounded());
         let FileInfo::List { entries, truncated } = listing else {
             panic!("directory result");
         };
-        assert_eq!(entries.len(), 128);
-        assert!(truncated);
+        assert_eq!(entries.len(), 141);
+        assert!(!truncated);
+        let kinds: Vec<_> = entries.iter().map(|entry| entry.metadata.kind).collect();
+        assert!(kinds.starts_with(&[FileKind::Symlink, FileKind::File]));
+        let FileInfo::List { entries, truncated } = inspect(
+            &connection,
+            &path("/many"),
+            InfoOperation::List,
+            64,
+            1000,
+            DownloadWindow::default(),
+            observed.clone(),
+        )
+        .await
+        .unwrap() else {
+            panic!("directory result");
+        };
+        assert!(!entries.is_empty() && entries.len() < 141);
+        assert!(truncated, "the output limit cut the listing silently");
         let checksum = inspect(
             &connection,
             &path("/binary"),
             InfoOperation::Checksum,
             11,
+            1 << 20,
             DownloadWindow::default(),
             observed.clone(),
         )
@@ -1074,7 +1145,7 @@ mod tests {
             checksum,
             FileInfo::Checksum {
                 bytes: 11,
-                sha256: expected.sha256
+                sha256: expected.sha256.clone()
             }
         );
         assert_eq!(observed.load(std::sync::atomic::Ordering::Relaxed), 11);
@@ -1084,27 +1155,180 @@ mod tests {
                 &path("/binary"),
                 InfoOperation::Checksum,
                 10,
+                1 << 20,
                 DownloadWindow::default(),
                 observed.clone()
             )
             .await
-            .unwrap_err(),
-            crate::transfer::Failure::TooLarge
+            .unwrap_err()
+            .cause,
+            Failure::TooLarge
         );
-        std::os::unix::fs::symlink("binary", root.join("link-file")).unwrap();
+        let through_link = inspect(
+            &connection,
+            &path("/many/a-link"),
+            InfoOperation::Stat,
+            64,
+            1 << 20,
+            DownloadWindow::default(),
+            observed.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(through_link, stat);
         assert_eq!(
-            inspect(
+            download(
                 &connection,
-                &path("/link-file"),
-                InfoOperation::Stat,
-                64,
-                DownloadWindow::default(),
-                observed
+                &path("/many/a-link"),
+                &HashSink,
+                DownloadWindow::default()
             )
             .await
-            .unwrap_err(),
-            crate::transfer::Failure::SymbolicLink
+            .unwrap(),
+            expected
         );
+        // Opening a directory works, so only the read can say what went wrong.
+        let refused = inspect(
+            &connection,
+            &path("/many"),
+            InfoOperation::Checksum,
+            64,
+            1 << 20,
+            DownloadWindow::default(),
+            observed,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains(r#"Reading "/many" failed; the target said "Failure"."#),
+            "{refused}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A record keeps less of a listing than its caller is given, says so, and
+    /// stays readable by the history reader.
+    #[test]
+    fn a_recorded_listing_is_shortened_and_marked() {
+        let listing = FileInfo::List {
+            entries: vec![
+                DirectoryEntry {
+                    name: Some("entry".to_owned()),
+                    metadata: FileAttributes::default().into(),
+                };
+                5000
+            ],
+            truncated: false,
+        };
+        assert!(!listing.is_bounded());
+        let recorded = listing.recorded();
+        assert!(recorded.is_bounded());
+        let FileInfo::List { entries, truncated } = recorded else {
+            panic!("directory result");
+        };
+        assert!(truncated && !entries.is_empty());
+    }
+
+    /// Versions that refused links recorded this cause, and their records must
+    /// stay readable.
+    #[test]
+    fn a_recorded_link_refusal_still_parses() {
+        let state = r#"{"state":"transfer_failed","cause":"symbolic_link","remote_write_may_be_partial":true}"#;
+        assert!(serde_json::from_str::<crate::run::RunState>(state).is_ok());
+    }
+
+    #[tokio::test]
+    async fn uploads_write_through_links_and_name_the_file_written() {
+        use std::os::unix::fs::symlink;
+        let root = scratch();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/file"), b"old").unwrap();
+        symlink("real/file", root.join("link")).unwrap();
+        symlink("real/new", root.join("dangling")).unwrap();
+        symlink("real/staged", root.join("dangling-staged")).unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        let connection = served(&root).await;
+        let place = async |remote: &str, overwrite: bool, stage: Option<&str>| {
+            let progress = Progress::default();
+            let mut input =
+                crate::transfer::PreparedUpload::new(String::new(), b"new".to_vec()).unwrap();
+            let stage = stage.map(path);
+            let result = upload_with_staging(
+                &connection,
+                &path(remote),
+                &mut input,
+                overwrite,
+                stage.as_ref(),
+                &progress,
+            )
+            .await;
+            (result, progress.writing.load(Ordering::Acquire))
+        };
+
+        // An existing link is an existing file, wherever it points.
+        for link in ["/link", "/dangling"] {
+            let (refused, may_be_partial) = place(link, false, None).await;
+            assert_eq!(refused.unwrap_err().cause, Failure::AlreadyExists);
+            assert!(!may_be_partial);
+        }
+        for (link, stage, real) in [
+            ("/link", None, "/real/file"),
+            ("/link", Some("/stage"), "/real/file"),
+            ("/dangling", None, "/real/new"),
+            ("/dangling-staged", Some("/stage"), "/real/staged"),
+        ] {
+            let real_file = root.join(real.trim_start_matches('/'));
+            if real_file.exists() {
+                std::fs::write(&real_file, b"old").unwrap();
+            }
+            let note = place(link, true, stage).await.0.unwrap();
+            assert_eq!(std::fs::read(&real_file).unwrap(), b"new");
+            assert!(root.join(link.trim_start_matches('/')).is_symlink());
+            assert_eq!(note, Some(format!("Wrote to {real:?}")));
+        }
+        assert_eq!(place("/real/file", true, None).await.0.unwrap(), None);
+
+        for stage in [None, Some("/stage")] {
+            let (refused, may_be_partial) = place("/loop", true, stage).await;
+            assert!(refused.is_err());
+            assert!(!may_be_partial);
+        }
+        assert!(!root.join("stage").exists());
+
+        let (refused, may_be_partial) = place("/real/full", true, None).await;
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("No space left on device")
+        );
+        assert!(may_be_partial);
+
+        // A failure to read the service's own copy is not blamed on the target.
+        struct Broken;
+        impl AsyncRead for Broken {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::other("private storage")))
+            }
+        }
+        let identity = crate::transfer::identity(String::new(), b"new");
+        let mut input = crate::transfer::PreparedUpload::from_reader(identity, Box::new(Broken));
+        let error = upload(
+            &connection,
+            &path("/real/file"),
+            &mut input,
+            true,
+            &Progress::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, unreadable_source());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1124,26 +1348,29 @@ mod tests {
                 &mut input(),
                 true,
                 Some(&path("/temporary")),
-                &std::sync::atomic::AtomicBool::new(false),
+                &Progress::default(),
             )
             .await
-            .unwrap_err(),
+            .unwrap_err()
+            .cause,
             Failure::UnsupportedOperation
         );
         assert!(!root.join("temporary").exists());
         assert_eq!(std::fs::read(root.join("destination")).unwrap(), b"old");
         std::fs::write(root.join("temporary"), b"someone else's file").unwrap();
-        assert!(
+        assert_eq!(
             upload_with_staging(
                 &supported,
                 &path("/destination"),
                 &mut input(),
                 true,
                 Some(&path("/temporary")),
-                &std::sync::atomic::AtomicBool::new(false),
+                &Progress::default(),
             )
             .await
-            .is_err()
+            .unwrap_err()
+            .cause,
+            Failure::AlreadyExists
         );
         assert_eq!(
             std::fs::read(root.join("temporary")).unwrap(),
@@ -1157,7 +1384,7 @@ mod tests {
             &mut input(),
             true,
             Some(&path("/temporary")),
-            &std::sync::atomic::AtomicBool::new(false),
+            &Progress::default(),
         )
         .await
         .unwrap();
@@ -1556,10 +1783,11 @@ mod tests {
                 assert!(matches!(
                     outcome.state(),
                     RunState::TransferFailed {
-                        remote_write_may_be_partial: true,
+                        remote_write_may_be_partial: false,
                         ..
                     }
                 ));
+                assert!(!outcome.stderr().text.contains("partial"));
             }
             assert_eq!(released.load(Ordering::SeqCst), usize::from(succeeds));
             assert!(runs.forget(outcome.run()));
@@ -1601,6 +1829,7 @@ mod tests {
             &remote,
             &mut crate::transfer::PreparedUpload::new(String::new(), bytes.clone()).unwrap(),
             false,
+            &Progress::default(),
         )
         .await
         .unwrap();
@@ -1616,7 +1845,8 @@ mod tests {
                 &remote,
                 &mut crate::transfer::PreparedUpload::new(String::new(), b"replacement".to_vec())
                     .unwrap(),
-                false
+                false,
+                &Progress::default(),
             )
             .await
             .is_err()
@@ -1628,6 +1858,7 @@ mod tests {
             &mut crate::transfer::PreparedUpload::new(String::new(), b"replacement".to_vec())
                 .unwrap(),
             true,
+            &Progress::default(),
         )
         .await
         .unwrap();
