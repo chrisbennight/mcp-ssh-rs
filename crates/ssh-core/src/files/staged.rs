@@ -11,7 +11,7 @@ use tokio::io::AsyncReadExt as _;
 
 use super::{
     FileError, Progress, RemotePath, SftpError, binary_stream, failed, said, unavailable,
-    written_elsewhere,
+    unreadable_source, written_elsewhere,
 };
 use crate::{
     connect::Connection,
@@ -53,10 +53,7 @@ pub(super) async fn write_chunks<const WINDOW: usize>(
                         writes.push(raw.write(handle, offset, chunk.to_vec()));
                         offset = offset.checked_add(count as u64).ok_or(Failure::TooLarge)?;
                     }
-                    Err(_) => result = Err(FileError {
-                        cause: Failure::RemoteIo,
-                        detail: "This service could not read the uploaded file.".to_owned(),
-                    }),
+                    Err(_) => result = Err(unreadable_source()),
                 }
             }
         }

@@ -10,7 +10,7 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{OpenFlags, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 
 use crate::connect::Connection;
 use crate::transfer::{Failure, quoted};
@@ -486,15 +486,34 @@ async fn upload(
                 quoted(&source.to_string())
             ),
         };
-        tokio::io::copy(input.reader(), &mut file)
-            .await
-            .map_err(broke)?;
+        // Copied here so that a failed read is not reported as a failed write.
+        let mut buffer = [0_u8; 8 << 10];
+        loop {
+            let count = input
+                .reader()
+                .read(&mut buffer)
+                .await
+                .map_err(|_| unreadable_source())?;
+            if count == 0 {
+                break;
+            }
+            let chunk = buffer.get(..count).ok_or(Failure::RemoteIo)?;
+            file.write_all(chunk).await.map_err(broke)?;
+        }
         file.shutdown().await.map_err(broke)?;
         Ok(note)
     }
     .await;
     let _ = sftp.close().await;
     result
+}
+
+/// The upload's own bytes could not be read, which the target had no part in.
+fn unreadable_source() -> FileError {
+    FileError {
+        cause: Failure::RemoteIo,
+        detail: "This service could not read the uploaded file.".to_owned(),
+    }
 }
 
 /// Names the file an upload wrote when links led somewhere other than the
@@ -594,7 +613,6 @@ mod tests {
     use crate::registry::{CredentialRef, PinnedHostKey, Registry};
     use crate::secret::Secret;
     use crate::{HostId, RoleId};
-    use tokio::io::AsyncReadExt as _;
 
     /// A target that serves a real directory over the real protocol.
     ///
@@ -1287,6 +1305,30 @@ mod tests {
                 .contains("No space left on device")
         );
         assert!(may_be_partial);
+
+        // A failure to read the service's own copy is not blamed on the target.
+        struct Broken;
+        impl AsyncRead for Broken {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::other("private storage")))
+            }
+        }
+        let identity = crate::transfer::identity(String::new(), b"new");
+        let mut input = crate::transfer::PreparedUpload::from_reader(identity, Box::new(Broken));
+        let error = upload(
+            &connection,
+            &path("/real/file"),
+            &mut input,
+            true,
+            &Progress::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, unreadable_source());
         std::fs::remove_dir_all(root).unwrap();
     }
 
