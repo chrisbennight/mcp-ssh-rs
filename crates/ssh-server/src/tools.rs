@@ -413,7 +413,7 @@ pub struct AccountEntry {
     pub access_class: AccessClassArg,
 }
 
-async fn check_session_account<C: Clock + 'static, S: CredentialSource>(
+fn check_session_account<C: Clock + 'static, S: CredentialSource>(
     bastion: &Bastion<C, S>,
     principal: &ssh_core::PrincipalId,
     session: &SessionId,
@@ -423,14 +423,8 @@ async fn check_session_account<C: Clock + 'static, S: CredentialSource>(
 ) -> Result<(), McpError> {
     let host = HostId::parse(host).map_err(bad_request)?;
     let role = RoleId::parse(role).map_err(bad_request)?;
-    let principal = principal.clone();
-    let session = session.clone();
     bastion
-        .blocking(move |state| {
-            state.check_session_account(&principal, &session, &host, &role, access_class.into())
-        })
-        .await
-        .map_err(bad_request)?
+        .check_session_account(principal, session, &host, &role, access_class.into())
         .map_err(bad_request)
 }
 
@@ -771,8 +765,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let path = ssh_core::files::RemotePath::parse(&args.path).map_err(bad_request)?;
             let intent = CommandIntent::parse(&args.intent).map_err(bad_request)?;
             match bastion
@@ -796,8 +789,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let path = ssh_core::files::RemotePath::parse(&args.path).map_err(bad_request)?;
             let intent = CommandIntent::parse(&args.intent).map_err(bad_request)?;
             let store = files.ok_or_else(|| {
@@ -828,8 +820,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let path = ssh_core::files::RemotePath::parse(&args.path).map_err(bad_request)?;
             let intent = CommandIntent::parse(&args.intent).map_err(bad_request)?;
             let store = files.ok_or_else(|| {
@@ -946,8 +937,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let intent = CommandIntent::parse(&args.intent).map_err(bad_request)?;
             match bastion
                 .exec_intended(
@@ -975,8 +965,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let run = args
                 .run
                 .as_deref()
@@ -1012,15 +1001,9 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             let run = RunId::parse(&args.run).map_err(bad_request)?;
-            let principal = principal.clone();
-            let result = bastion
-                .blocking(move |state| state.cancel(&principal, &session, &run))
-                .await
-                .and_then(|result| result);
-            match result {
+            match bastion.cancel(principal, &session, &run).await {
                 Ok(progress) => ok(&ProgressResult::from(progress)),
                 Err(error) => without_an_outcome(&error),
             }
@@ -1034,8 +1017,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             match bastion
                 .poll(
                     principal,
@@ -1058,8 +1040,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 &args.host,
                 &args.role,
                 args.access_class,
-            )
-            .await?;
+            )?;
             match bastion
                 .close_session(principal, &session_named(&args.session)?)
                 .await

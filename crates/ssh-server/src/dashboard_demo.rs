@@ -49,10 +49,14 @@ impl server::Handler for DemoTarget {
     async fn exec_request(
         &mut self,
         channel: ChannelId,
-        _: &[u8],
+        command: &[u8],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
+        // Left running, for tests that stop it.
+        if command.starts_with(b"'tail'") {
+            return Ok(());
+        }
         session.data(channel, b"Demo target: check completed\n".to_vec())?;
         session.exit_status_request(channel, 0)?;
         session.eof(channel)?;
@@ -289,6 +293,99 @@ async fn progress_without_a_run_lists_the_runs_of_the_session() {
     };
     assert!(newest("command").contains("check-25.example.test"));
     assert!(ssh_core::run::RunId::parse(newest("run")).is_ok());
+}
+
+/// Stopping work cannot depend on a free worker, because a stalled audit output
+/// can leave every one of them waiting.
+#[tokio::test]
+async fn cancelling_and_closing_take_effect_with_no_worker_free() {
+    use futures_util::FutureExt as _;
+    use ssh_core::run::{Cancellation, RunState};
+
+    let (bastion, session) = populated().await;
+    let caller = PrincipalId::parse("demo-agent").unwrap();
+    for log in ["first", "second"] {
+        let (bastion, caller, session) = (bastion.clone(), caller.clone(), session.clone());
+        tokio::spawn(async move {
+            let intent = CommandIntent::parse("follow a log").unwrap();
+            let command = vec!["tail".into(), "-f".into(), log.into()];
+            bastion
+                .exec_intended(&caller, &session, intent, command)
+                .await
+        });
+    }
+    let until = async |done: &dyn Fn() -> bool| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+    };
+    let running = || {
+        let mut runs = bastion.session_runs(&caller, &session).unwrap();
+        runs.retain(|run| run.state == RunState::Running);
+        runs
+    };
+    until(&|| running().len() == 2).await.unwrap();
+    let mut started = running().into_iter().map(|run| run.run);
+    let (cancelled, other) = (started.next().unwrap(), started.next().unwrap());
+
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(std::sync::Mutex::new(released));
+    let mut occupied = Vec::new();
+    loop {
+        let released = released.clone();
+        let mut work = Box::pin(bastion.blocking(move |_| {
+            let _ = released.lock().unwrap().recv();
+        }));
+        match work.as_mut().now_or_never() {
+            None => occupied.push(work),
+            Some(refused) => {
+                assert_eq!(refused, Err(ssh_core::mediate::MediationError::Busy));
+                break;
+            }
+        }
+    }
+
+    let call = |tool: &'static str, run: Option<&str>| {
+        let mut arguments = serde_json::json!({
+            "host": "demo-dns", "role": "operator", "access_class": "privileged",
+            "session": session.as_str(),
+        });
+        let arguments = arguments.as_object_mut().unwrap();
+        if let Some(run) = run {
+            arguments.insert("run".into(), run.into());
+        }
+        let params =
+            rmcp::model::CallToolRequestParams::new(tool).with_arguments(arguments.clone());
+        let (bastion, caller) = (bastion.clone(), caller.clone());
+        tokio::spawn(async move {
+            crate::tools::dispatch(
+                &bastion,
+                &crate::notify::Silence,
+                None,
+                &crate::mcp::AuthenticatedPrincipal::new(caller),
+                params,
+            )
+            .await
+        })
+    };
+    let observed = |run| bastion.observe_progress(run).unwrap();
+    let cancelling = call(crate::tools::CANCEL, Some(cancelled.as_str()));
+    until(&|| observed(&cancelled).cancellation == Cancellation::SignalSent)
+        .await
+        .expect("the command was not told to stop");
+    assert_eq!(observed(&other).state, RunState::Running);
+    let closing = call(crate::tools::CLOSE_SESSION, None);
+    until(&|| observed(&other).state != RunState::Running)
+        .await
+        .expect("the connection was not closed");
+
+    drop(release);
+    for answer in [cancelling, closing] {
+        assert_ne!(answer.await.unwrap().unwrap().is_error, Some(true));
+    }
 }
 
 /// A file must still be there when its approval is given, however long that

@@ -1263,8 +1263,9 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
     }
 
     /// Cancels an owned run, then records the request. The cancellation stands
-    /// even when its record cannot be written.
-    pub fn cancel(
+    /// even when its record cannot be written, and does not wait for a free
+    /// worker.
+    pub async fn cancel(
         &self,
         principal: &PrincipalId,
         session: &SessionId,
@@ -1276,9 +1277,15 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
             return Ok(self.runs.progress(run)?);
         };
         let progress = self.runs.cancel(run)?;
-        self.ledger
-            .record_cancellation(run, &authorization)
-            .map_err(MediationError::CancellationNotRecorded)?;
+        let state = self.clone();
+        let run = run.clone();
+        own_operation(async move {
+            state
+                .blocking_wait(move |state| state.ledger.record_cancellation(&run, &authorization))
+                .await?
+                .map_err(MediationError::CancellationNotRecorded)
+        })
+        .await?;
         Ok(progress)
     }
 
@@ -2612,7 +2619,7 @@ mod tests {
         let id = outcome.run();
         let stranger = PrincipalId::parse("stranger").unwrap();
         assert!(bastion.progress(&stranger, &session.id, id).is_err());
-        assert!(bastion.cancel(&alice(), &other.id, id).is_err());
+        assert!(bastion.cancel(&alice(), &other.id, id).await.is_err());
         assert!(bastion.progress(&alice(), &other.id, id).is_err());
         assert_eq!(
             bastion
@@ -2625,6 +2632,7 @@ mod tests {
         assert_eq!(
             bastion
                 .cancel(&alice(), &session.id, id)
+                .await
                 .unwrap_err()
                 .to_string(),
             "cancellation was requested but not recorded: \
@@ -2632,7 +2640,7 @@ mod tests {
         );
         until_term_is_sent(&bastion, &session.id, id).await;
         boundary.0.store(false, Ordering::SeqCst);
-        bastion.cancel(&alice(), &session.id, id).unwrap();
+        bastion.cancel(&alice(), &session.id, id).await.unwrap();
         assert!(bastion.ledger.entries().iter().any(|entry| matches!(entry.event, crate::audit::Event::CancellationRequested { ref run, .. } if run == id)));
         bastion.close_session(&alice(), &session.id).await.unwrap();
     }
@@ -2683,7 +2691,7 @@ mod tests {
             panic!("run starts");
         };
         let (caller, id, run) = (bastion.clone(), session.id.clone(), outcome.run().clone());
-        let cancelling = tokio::task::spawn_blocking(move || caller.cancel(&alice(), &id, &run));
+        let cancelling = tokio::spawn(async move { caller.cancel(&alice(), &id, &run).await });
         reached.await.unwrap();
         until_term_is_sent(&bastion, &session.id, outcome.run()).await;
         release.send(()).unwrap();
@@ -3200,6 +3208,7 @@ mod tests {
         bastion.reclaim().await;
         bastion
             .cancel(&alice(), &session.id, outcome.run())
+            .await
             .unwrap();
         bastion.close_session(&alice(), &session.id).await.unwrap();
         assert_eq!(bastion.held_connections(), 0);
@@ -3967,7 +3976,12 @@ mod tests {
         );
 
         // Too late to cancel, which is not the same as never having run.
-        assert!(bastion.cancel(&who, &session.id, &delivered[0]).is_ok());
+        assert!(
+            bastion
+                .cancel(&who, &session.id, &delivered[0])
+                .await
+                .is_ok()
+        );
 
         let listed = bastion.session_runs(&who, &session.id).unwrap();
         assert_eq!(listed.len(), 3);
