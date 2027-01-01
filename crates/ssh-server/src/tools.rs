@@ -487,6 +487,7 @@ pub fn catalog() -> ListToolsResult {
                 "Read a run without executing it again. Waits briefly for a running command, then \
                  returns its output so far as still_running. A finished result can be read again \
                  until the session ends or newer results need its memory; a dropped result says so. \
+                 One larger than the service's whole memory budget for results is returned only once. \
                  Returns the same shape as ssh_exec.",
                 ToolAnnotations::new()
                     .read_only(true)

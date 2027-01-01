@@ -1239,10 +1239,10 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         session: &SessionId,
         run: &RunId,
     ) -> Result<Progress, MediationError> {
-        let progress = self.progress(principal, session, run)?;
+        self.progress(principal, session, run)?;
         // A delivered run is over, so there is nothing left to cancel.
         let Some(authorization) = self.runs.authorization(run) else {
-            return Ok(progress);
+            return Ok(self.runs.progress(run)?);
         };
         self.ledger.record_cancellation(run, &authorization)?;
         self.sessions.use_session(session, principal)?;
@@ -1451,11 +1451,20 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         }
         // Work may already have changed the target. Wait for bounded worker
         // capacity rather than returning an admission refusal after the effect.
-        self.blocking_wait(move |state| state.account_for(outcome))
-            .await?
+        let run = outcome.run().clone();
+        let recorded = self
+            .blocking_wait(move |state| state.account_for(outcome))
+            .await??;
+        // Here rather than in the worker, which finishes even when the caller
+        // has gone: a result nobody is waiting for is still unread.
+        match recorded {
+            Some(outcome) => Ok(self.runs.deliver(outcome)),
+            None => Ok(self.runs.delivered(&run)?),
+        }
     }
 
-    fn account_for(&self, outcome: Outcome) -> Result<Arc<Report>, MediationError> {
+    /// Nothing comes back for a run another caller has just been given.
+    fn account_for(&self, outcome: Outcome) -> Result<Option<Outcome>, MediationError> {
         let run = outcome.run().clone();
         // Read before the record takes the outcome, because what the run did is
         // half of what a failure to record it has to say.
@@ -1471,7 +1480,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
             // into a continuation that fails.
             Err(AuditError::AlreadyCompleted { .. }) => match self.runs.finished(&run) {
                 Some(outcome) => outcome,
-                None => return Ok(self.runs.delivered(&run)?),
+                None => return Ok(None),
             },
             // The run settled and the record would not take what it did. What
             // it did is carried with the failure rather than flattened into the
@@ -1486,7 +1495,7 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
                 });
             }
         };
-        Ok(self.runs.deliver(outcome))
+        Ok(Some(outcome))
     }
 
     /// Writes a finished run's completion, if it is not already written.
@@ -3650,6 +3659,33 @@ mod tests {
 
         bastion.close_session(&who, &session.id).await.unwrap();
         assert!(bastion.runs.of_session(&session.id).is_empty());
+    }
+
+    /// The worker that records an outcome outlives a caller that gave up, and
+    /// must not count the result as read by somebody who never got it.
+    #[tokio::test]
+    async fn a_caller_gone_while_the_outcome_is_recorded_leaves_it_unread() {
+        struct Slow;
+        impl Records for Slow {
+            fn wrote(&self, entry: &Entry) -> Result<(), crate::audit::NotRecorded> {
+                if matches!(entry.event, Event::Completed { .. }) {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Ok(())
+            }
+        }
+        let clock = Arc::new(SystemClock::new().unwrap());
+        let bastion = bastion_recording(clock, Limits::default(), Some(Arc::new(Slow))).await;
+        let session = session_for(&bastion, AccessClass::ReadOnly).await;
+        let who = alice();
+        let gone = bastion.exec(&who, &session.id, argv(&["printf", "kept"]));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), gone)
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(bastion.outstanding_runs().len(), 1);
     }
 
     /// The whole promise, end to end: an agent names a host, a role and a
