@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 
-use super::{FileError, RemotePath, binary_stream, download_bounded, failed, said, unavailable};
+use super::{FileError, RemotePath, binary_stream, download, failed, said, unavailable};
 use crate::{
     connect::Connection,
     transfer::{DownloadSink, Failure, TransferFuture},
@@ -143,20 +143,16 @@ pub(crate) async fn inspect(
     connection: &Connection,
     path: &RemotePath,
     operation: InfoOperation,
-    checksum_limit: u64,
     listing_limit: usize,
     window: super::DownloadWindow,
     bytes: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<FileInfo, FileError> {
     if operation == InfoOperation::Checksum {
         let sink = crate::transfer::CountingSink {
-            inner: Arc::new(ChecksumSink(checksum_limit)),
+            inner: Arc::new(ChecksumSink),
             bytes,
         };
-        // One extra byte distinguishes an exact fit from an oversized file.
-        // Apply this budget to scheduling as well as the hashing sink.
-        let read_limit = checksum_limit.checked_add(1).ok_or(Failure::TooLarge)?;
-        let digest = download_bounded(connection, path, &sink, window, Some(read_limit)).await?;
+        let digest = download(connection, path, &sink, window).await?;
         return Ok(FileInfo::Checksum {
             bytes: digest.bytes,
             sha256: digest.sha256,
@@ -225,7 +221,7 @@ pub(crate) async fn inspect(
     result
 }
 
-struct ChecksumSink(u64);
+struct ChecksumSink;
 impl DownloadSink for ChecksumSink {
     fn receive<'a>(
         &'a self,
@@ -244,9 +240,6 @@ impl DownloadSink for ChecksumSink {
                     break;
                 }
                 bytes = bytes.checked_add(read as u64).ok_or(Failure::TooLarge)?;
-                if bytes > self.0 {
-                    return Err(Failure::TooLarge.into());
-                }
                 digest.update(buffer.get(..read).ok_or(Failure::RemoteIo)?);
             }
             Ok(crate::action::FileIdentity {

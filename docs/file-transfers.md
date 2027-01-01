@@ -69,8 +69,8 @@ Clients without storage credentials can opt in to S3 for individual file
 transfers. Set `MCP_SSH_FILE_ORIGIN` as above to keep native files available.
 To enable the additional tools, set these server environment variables.
 
-- `MCP_SSH_S3_ENDPOINT` is the HTTPS origin of a path-style S3 service.
-  HTTP is accepted only for loopback IPs. An optional
+- `MCP_SSH_S3_ENDPOINT` is the HTTP or HTTPS origin of a path-style S3
+  service. An optional
   `MCP_SSH_S3_SIGNING_ENDPOINT` selects a client-reachable origin for the
   same store.
 - Set `MCP_SSH_S3_REGION`, `MCP_SSH_S3_BUCKET` and `MCP_SSH_S3_PREFIX`.
@@ -143,12 +143,10 @@ record keeps at most 64 KiB of a listing and marks a shorter copy as truncated.
 Metadata includes the file type, optional byte size, permission bits, and
 modification timestamp reported by the peer.
 
-Checksums stream SHA-256 without publishing or returning file content. The
-`MCP_SSH_CHECKSUM_MAX_BYTES` setting defaults to 64 MiB and the existing file
-operation deadline also applies. A growing file is refused when the byte limit
-is exceeded. Read-ahead is bounded by that limit plus one byte to detect an
-oversized file. The digest describes the bytes observed during the read; concurrent
-remote modification is not a filesystem snapshot.
+Checksums stream SHA-256 without publishing or returning file content. They have
+no size limit; the file operation deadline applies. The digest describes the
+bytes observed during the read; concurrent remote modification is not a
+filesystem snapshot.
 
 ## Staged replacement
 

@@ -495,14 +495,16 @@ async fn an_operator_is_told_why_an_action_could_not_be_recorded() {
     let approval = bastion.standing_approvals().first().unwrap().0.id.clone();
     let app = routes(bastion).layer(axum::Extension(Operator("demo-operator".into())));
     records.0.store(true, std::sync::atomic::Ordering::Relaxed);
-    for (uri, form) in [
+    for (uri, form, effect) in [
         (
             format!("/approvals/standing/{}", approval.as_str()),
             "decision=revoke",
+            "it remains revoked",
         ),
         (
             format!("/sessions/{}/terminate", session.as_str()),
             "decision=terminate",
+            "The session has ended",
         ),
     ] {
         let response = app
@@ -527,7 +529,10 @@ async fn an_operator_is_told_why_an_action_could_not_be_recorded() {
             .await
             .unwrap();
         let shown = String::from_utf8_lossy(&body);
-        assert!(shown.contains("the disk is full"), "{uri}: {shown}");
+        assert!(
+            shown.contains("the disk is full") && shown.contains(effect),
+            "{uri}: {shown}"
+        );
     }
 }
 

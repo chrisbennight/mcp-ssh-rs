@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Longest agent-supplied explanation accepted for one command.
-const MAX_INTENT_BYTES: usize = 512;
+const MAX_INTENT_BYTES: usize = 8 * 1024;
 
 /// Longest command Linux can execute, as it is sent.
 ///

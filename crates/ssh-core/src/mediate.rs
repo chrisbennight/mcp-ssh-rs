@@ -1023,32 +1023,16 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         id: &SessionId,
         operator: &PrincipalId,
     ) -> Result<(), MediationError> {
-        let id = id.clone();
+        let held = self
+            .sessions
+            .snapshot(id)
+            .ok_or(SessionError::Unknown)?
+            .session;
         let operator = operator.clone();
-        let connection = self
-            .blocking(move |state| -> Result<_, MediationError> {
-                state.ledger.ready()?;
-                let _publishing = state.publishing.lock().unwrap_or_else(|e| e.into_inner());
-                let held = state
-                    .sessions
-                    .snapshot(&id)
-                    .ok_or(SessionError::Unknown)?
-                    .session;
-                state.ledger.record_session_terminated(&held, &operator)?;
-                // Gone already if it was swept while the record was written.
-                let _ = state.sessions.close(&id, &held.principal);
-                Ok(state
-                    .connections
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(id.as_str()))
-            })
-            .await??;
-        if let Some(connection) = connection {
-            let _ = connection.lock().await.close().await;
-        }
-        self.reclaim().await;
-        Ok(())
+        self.end_session(held, move |ledger, held| {
+            ledger.record_session_terminated(held, &operator)
+        })
+        .await
     }
 
     /// A bounded newest-first window over readable audit entries.
@@ -1278,7 +1262,8 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         self.runs.progress(run).ok()
     }
 
-    /// Records an explicit owner cancellation request before notifying the worker.
+    /// Cancels an owned run, then records the request. The cancellation stands
+    /// even when its record cannot be written.
     pub fn cancel(
         &self,
         principal: &PrincipalId,
@@ -1290,11 +1275,11 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         let Some(authorization) = self.runs.authorization(run) else {
             return Ok(self.runs.progress(run)?);
         };
+        let progress = self.runs.cancel(run)?;
         self.ledger
             .record_cancellation(run, &authorization)
-            .map_err(MediationError::CancellationNotSent)?;
-        self.sessions.owned_session(session, principal)?;
-        Ok(self.runs.cancel(run)?)
+            .map_err(MediationError::CancellationNotRecorded)?;
+        Ok(progress)
     }
 
     /// Reads a run: its output so far, or its result as often as asked.
@@ -1590,31 +1575,35 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         principal: &PrincipalId,
         session: &SessionId,
     ) -> Result<(), MediationError> {
-        let principal = principal.clone();
-        let session = session.clone();
-        let connection = self
-            .blocking(move |state| -> Result<_, MediationError> {
-                state.ledger.ready()?;
-                // Claiming the session, writing that it closed, and removing it are
-                // one step. Split apart, two callers closing at once can both find
-                // the session and both write that it closed, leaving a record that
-                // verifies and says a session ended twice. The same hold covers
-                // publishing, so a close and an open cannot interleave either.
-                let _publishing = state.publishing.lock().unwrap_or_else(|e| e.into_inner());
-                let held = state.sessions.owned_session(&session, &principal)?;
-                state.ledger.record_session_closed(&held)?;
-                state.sessions.close(&session, &principal)?;
-                Ok(state
-                    .connections
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(session.as_str()))
-            })
-            .await??;
+        let held = self.sessions.owned_session(session, principal)?;
+        self.end_session(held, |ledger, held| ledger.record_session_closed(held))
+            .await
+    }
+
+    /// Ends the session and closes its connection before recording that, so an
+    /// audit output that fails or stalls cannot keep work running.
+    async fn end_session(
+        &self,
+        held: Session,
+        record: impl FnOnce(&Ledger<Arc<C>>, &Session) -> Result<Entry, AuditError> + Send + 'static,
+    ) -> Result<(), MediationError> {
+        let connection = {
+            // Only the caller that removes the session goes on to record its
+            // end, so a session asked to end twice is recorded once.
+            let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
+            self.sessions.close(&held.id, &held.principal)?;
+            self.connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(held.id.as_str())
+        };
         if let Some(connection) = connection {
             // A target that has already gone away is not a failure to close.
             let _ = connection.lock().await.close().await;
         }
+        self.blocking_wait(move |state| record(&state.ledger, &held))
+            .await?
+            .map_err(MediationError::SessionEndNotRecorded)?;
         // Whatever this session had going is now nobody's to ask about, so it
         // is accounted for here rather than waiting for an unrelated open.
         self.reclaim().await;
@@ -1762,8 +1751,10 @@ pub enum MediationError {
     /// An execution, transfer or session open refused for want of its record.
     #[error("{0}; nothing was started")]
     NotStarted(#[source] AuditError),
-    #[error("{0}; no cancellation was sent and the command may still be running")]
-    CancellationNotSent(#[source] AuditError),
+    #[error("cancellation was requested but not recorded: {0}")]
+    CancellationNotRecorded(#[source] AuditError),
+    #[error("the session has ended, but this was not recorded: {0}")]
+    SessionEndNotRecorded(#[source] AuditError),
     #[error(transparent)]
     Run(#[from] RunError),
     #[error(transparent)]
@@ -2127,7 +2118,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_close_and_termination_still_close_a_retained_transport() {
+    async fn ending_a_session_takes_effect_while_its_record_is_stalled() {
         for terminate in [false, true] {
             let (entered, reached) = tokio::sync::oneshot::channel();
             let (release, released) = std::sync::mpsc::channel();
@@ -2150,6 +2141,10 @@ mod tests {
             )
             .await;
             let session = session_for(&bastion, AccessClass::ReadOnly).await;
+            let others = [
+                session_for(&bastion, AccessClass::ReadOnly).await,
+                session_for(&bastion, AccessClass::ReadOnly).await,
+            ];
             let holder = bastion
                 .connections
                 .lock()
@@ -2168,8 +2163,9 @@ mod tests {
                 }
             });
             reached.await.unwrap();
+            assert!(!bastion.sessions.holds(&session.id));
+            assert!(connection.is_closed());
             // Other work neither joins the wait nor is refused without a reason.
-            assert!(bastion.sessions.holds(&session.id));
             let refused = tokio::time::timeout(
                 Duration::from_secs(1),
                 bastion.open_session(
@@ -2183,38 +2179,44 @@ mod tests {
             .await
             .expect("an open waited behind a stalled record");
             assert!(matches!(refused, Err(MediationError::NotStarted(_))));
-            for terminating in [true, false] {
-                let (who, id) = (alice(), session.id.clone());
+            for (other, terminating) in others.iter().zip([true, false]) {
                 let ending = async {
                     if terminating {
-                        bastion.terminate_session(&id, &who).await
+                        bastion.terminate_session(&other.id, &alice()).await
                     } else {
-                        bastion.close_session(&who, &id).await
+                        bastion.close_session(&alice(), &other.id).await
                     }
                 };
-                let refused = tokio::time::timeout(Duration::from_secs(1), ending)
+                let unrecorded = tokio::time::timeout(Duration::from_secs(1), ending)
                     .await
-                    .expect("ending a session waited behind a stalled record");
-                assert!(matches!(refused, Err(MediationError::Audit(_))));
+                    .expect("ending a session waited behind a stalled record")
+                    .unwrap_err();
+                assert_eq!(
+                    unrecorded.to_string(),
+                    "the session has ended, but this was not recorded: \
+                     the audit record could not be written: stalled"
+                );
+                assert!(!bastion.sessions.holds(&other.id));
             }
+            assert_eq!(bastion.held_connections(), 0);
+            // A caller that stops waiting does not lose the record.
             task.abort();
             let _ = task.await;
             release.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(3), async {
-                while !connection.is_closed() {
+                while !bastion.ledger.entries().iter().any(|entry| {
+                    entry.session == session.id
+                        && matches!(
+                            entry.event,
+                            crate::audit::Event::SessionClosed
+                                | crate::audit::Event::SessionTerminated { .. }
+                        )
+                }) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
             .unwrap();
-            assert!(!bastion.sessions.holds(&session.id));
-            assert!(
-                !bastion
-                    .connections
-                    .lock()
-                    .unwrap()
-                    .contains_key(session.id.as_str())
-            );
         }
     }
 
@@ -2574,7 +2576,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn progress_and_cancellation_require_the_owning_session_and_audit_acknowledgement() {
+    async fn cancellation_requires_the_owning_session_but_not_its_audit_record() {
         struct Boundary(AtomicBool);
         impl Records for Boundary {
             fn wrote(&self, entry: &Entry) -> Result<(), crate::audit::NotRecorded> {
@@ -2625,20 +2627,67 @@ mod tests {
                 .cancel(&alice(), &session.id, id)
                 .unwrap_err()
                 .to_string(),
-            "the audit record could not be written: disk full; \
-             no cancellation was sent and the command may still be running"
+            "cancellation was requested but not recorded: \
+             the audit record could not be written: disk full"
         );
-        assert_eq!(
-            bastion
-                .progress(&alice(), &session.id, id)
-                .unwrap()
-                .cancellation,
-            crate::run::Cancellation::NotRequested
-        );
+        until_term_is_sent(&bastion, &session.id, id).await;
         boundary.0.store(false, Ordering::SeqCst);
         bastion.cancel(&alice(), &session.id, id).unwrap();
         assert!(bastion.ledger.entries().iter().any(|entry| matches!(entry.event, crate::audit::Event::CancellationRequested { ref run, .. } if run == id)));
         bastion.close_session(&alice(), &session.id).await.unwrap();
+    }
+
+    async fn until_term_is_sent(
+        bastion: &Bastion<SystemClock, OneKey>,
+        session: &SessionId,
+        run: &RunId,
+    ) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while bastion
+                .progress(&alice(), session, run)
+                .unwrap()
+                .cancellation
+                != crate::run::Cancellation::SignalSent
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the command was not told to stop");
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_reaches_the_command_while_its_record_is_stalled() {
+        let (entered, reached) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let bastion = bastion_recording(
+            Arc::new(SystemClock::new().unwrap()),
+            Limits {
+                wait: Duration::from_millis(10),
+                ..Limits::default()
+            },
+            Some(Arc::new(Stalls {
+                on: |event| matches!(event, crate::audit::Event::CancellationRequested { .. }),
+                entered: Mutex::new(Some(entered)),
+                release: Mutex::new(released),
+                stalled: AtomicBool::new(false),
+            })),
+        )
+        .await;
+        let session = session_for(&bastion, AccessClass::ReadOnly).await;
+        let Executed::Ran { outcome, .. } = bastion
+            .exec(&alice(), &session.id, argv(&["sleep", "2"]))
+            .await
+            .unwrap()
+        else {
+            panic!("run starts");
+        };
+        let (caller, id, run) = (bastion.clone(), session.id.clone(), outcome.run().clone());
+        let cancelling = tokio::task::spawn_blocking(move || caller.cancel(&alice(), &id, &run));
+        reached.await.unwrap();
+        until_term_is_sent(&bastion, &session.id, outcome.run()).await;
+        release.send(()).unwrap();
+        cancelling.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -4608,7 +4657,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn operator_termination_requires_recording_and_releases_only_its_session() {
+    async fn operator_termination_releases_only_its_session_and_survives_a_failed_record() {
         let boundary = FlakyBoundary::healthy();
         let bastion = bastion_recording(
             Arc::new(SystemClock::new().unwrap()),
@@ -4619,14 +4668,6 @@ mod tests {
         let session = session_for(&bastion, AccessClass::ReadOnly).await;
         let other = session_for(&bastion, AccessClass::ReadOnly).await;
         let operator = PrincipalId::parse("operator").unwrap();
-        boundary.fail_now();
-        assert!(matches!(
-            bastion.terminate_session(&session.id, &operator).await,
-            Err(MediationError::Audit(_))
-        ));
-        assert!(bastion.session_snapshot(&session.id).is_some());
-        assert_eq!(bastion.held_connections(), 2);
-        boundary.recover();
         bastion
             .terminate_session(&session.id, &operator)
             .await
@@ -4657,6 +4698,13 @@ mod tests {
         assert!(
             matches!(&terminations[0].event, Event::SessionTerminated { operator: who } if who == &operator)
         );
+        boundary.fail_now();
+        assert!(matches!(
+            bastion.terminate_session(&other.id, &operator).await,
+            Err(MediationError::SessionEndNotRecorded(_))
+        ));
+        assert!(bastion.session_snapshot(&other.id).is_none());
+        assert_eq!(bastion.held_connections(), 0);
     }
 
     /// While records are refused, callers are told why and nothing they asked

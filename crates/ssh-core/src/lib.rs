@@ -68,9 +68,8 @@ impl TryFrom<String> for RoleId {
     }
 }
 
-/// Identifiers are matched against configured entries, so anything that could
-/// escape a lookup — traversal, separators, whitespace, control characters —
-/// is refused rather than passed to the registry.
+/// Identifiers are matched against configured entries and shown to people, so
+/// they use a plain character set.
 fn validate(raw: &str, what: &'static str, max: usize) -> Result<(), IdError> {
     if raw.is_empty() {
         return Err(IdError::Empty { what });
@@ -83,13 +82,6 @@ fn validate(raw: &str, what: &'static str, max: usize) -> Result<(), IdError> {
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
     {
         return Err(IdError::Charset { what });
-    }
-    // Dots are allowed because host names contain them, but a component made
-    // only of dots is traversal. Refusing `/` alone is not enough: `..` carries
-    // the same meaning to anything that later treats the identifier as a path
-    // segment, and it passes a character-set check untouched.
-    if raw.split('.').any(|component| component.is_empty()) || raw.chars().all(|c| c == '.') {
-        return Err(IdError::Traversal { what });
     }
     Ok(())
 }
@@ -134,8 +126,8 @@ impl fmt::Display for RoleId {
 ///
 /// Supplied by the gateway from verified identity rather than chosen by the
 /// caller. Bounded rather than pattern-matched: it is compared for equality and
-/// recorded, never used to select a configured entry, so the traversal rules
-/// that apply to [`HostId`] and [`RoleId`] are not the relevant risk here.
+/// recorded, never used to select a configured entry, so the character rule
+/// for [`HostId`] and [`RoleId`] does not apply.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct PrincipalId(String);
@@ -185,8 +177,6 @@ pub enum IdError {
     TooLong { what: &'static str, max: usize },
     #[error("{what} identifier may contain only letters, digits, '-', '_' and '.'")]
     Charset { what: &'static str },
-    #[error("{what} identifier contains an empty or dot-only path component")]
-    Traversal { what: &'static str },
 }
 
 #[cfg(test)]
@@ -201,30 +191,18 @@ mod tests {
             HostId::parse("ssh.example.invalid").unwrap().as_str(),
             "ssh.example.invalid"
         );
+        assert_eq!(
+            HostId::parse("db.example.com.").unwrap().as_str(),
+            "db.example.com."
+        );
         assert_eq!(RoleId::parse("read_only").unwrap().as_str(), "read_only");
     }
 
     /// A host name selects a credential, so each shape here is a way a caller
     /// could try to reach past the registry rather than choose from it.
-    ///
-    /// `..` and `.` are here because rejecting `/` is not sufficient: they mean
-    /// traversal to anything that later treats the identifier as a path
-    /// segment, and they pass a character-set check untouched.
     #[test]
     fn rejects_lookup_evasion() {
-        for probe in [
-            "",
-            "..",
-            ".",
-            "...",
-            "a..b",
-            ".hidden",
-            "trailing.",
-            "../etc/passwd",
-            "dns1 dns2",
-            "dns1\n",
-            "dns1;reboot",
-        ] {
+        for probe in ["", "../etc/passwd", "dns1 dns2", "dns1\n", "dns1;reboot"] {
             assert!(HostId::parse(probe).is_err(), "should reject {probe:?}");
             assert!(RoleId::parse(probe).is_err(), "should reject {probe:?}");
         }
@@ -242,7 +220,7 @@ mod tests {
             serde_json::from_str::<HostId>(r#""dns1""#).is_ok(),
             "a valid identifier still deserializes"
         );
-        for probe in [r#""..""#, r#""dns1 dns2""#, r#""dns1;reboot""#, r#""""#] {
+        for probe in [r#""dns1 dns2""#, r#""dns1;reboot""#, r#""""#] {
             assert!(
                 serde_json::from_str::<HostId>(probe).is_err(),
                 "deserialization accepted {probe}"

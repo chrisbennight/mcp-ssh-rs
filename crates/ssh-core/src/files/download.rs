@@ -29,7 +29,6 @@ pub(super) struct Reader {
     chunk_bytes: u32,
     window: usize,
     next: u64,
-    limit: u64,
     requests: VecDeque<Request>,
     current: std::io::Cursor<Vec<u8>>,
     eof: bool,
@@ -59,17 +58,11 @@ impl Reader {
             chunk_bytes,
             window,
             next: 0,
-            limit: u64::MAX,
             requests: VecDeque::new(),
             current: std::io::Cursor::new(Vec::new()),
             eof: false,
             failure: None,
         })
-    }
-
-    pub(super) fn bounded(mut self, bytes: u64) -> Self {
-        self.limit = bytes;
-        self
     }
 }
 
@@ -91,10 +84,7 @@ impl AsyncRead for Reader {
         }
         while self.requests.len() < self.window {
             let offset = self.next;
-            let size = u64::from(self.chunk_bytes).min(self.limit.saturating_sub(offset)) as u32;
-            if size == 0 {
-                break;
-            }
+            let size = self.chunk_bytes;
             let Some(next) = offset.checked_add(u64::from(size)) else {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -109,10 +99,6 @@ impl AsyncRead for Reader {
                 future: Some(Box::pin(read_chunk(session, handle, offset, size))),
                 result: None,
             });
-        }
-        if self.requests.is_empty() {
-            self.eof = true;
-            return Poll::Ready(Ok(()));
         }
         // Poll every request so later offsets can cross the wire before the
         // first reply. Delivery still consumes only the oldest offset.

@@ -160,9 +160,10 @@ Work waits for a slow audit write and continues once it is confirmed. After ten
 seconds the service logs a warning and refuses new work, saying why, until that
 write finishes. When a write fails, the request is refused with the system's
 reason and the error is logged; the next request tries again, so no restart is
-needed. A record cut off by a failure ends with `<incomplete audit record>` on
-its own line, which is not valid JSON. If the service stops first, an audit file
-keeps the cut-off text as it is, and the next start puts its first record on a
+needed. Cancelling a run and ending a session still take effect, and the
+response says that the record is missing. A record cut off by a failure ends
+with `<incomplete audit record>` on its own line, which is not valid JSON.
+If the service stops first, an audit file keeps the cut-off text as it is, and the next start puts its first record on a
 new line. Output of a command that finishes meanwhile is kept and recorded when
 records can be written again.
 
@@ -285,7 +286,7 @@ counts, transfer bytes read, and cancellation status. It does not show output;
 use `ssh_poll` to read it. Transfer bytes count
 source reads, not confirmed remote writes.
 
-`ssh_cancel` records an explicit cancellation request for an owned run. For a
+`ssh_cancel` cancels an owned run and records the request. For a
 command, the reader sends SSH TERM and continues observing the channel. A
 `signal_sent` response means the signal request was sent; SSH servers may ignore
 it, and it does not prove termination. Use progress and the eventual poll result

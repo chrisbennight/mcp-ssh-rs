@@ -118,7 +118,9 @@ and a local approval never overrides an upstream denial.
 ## Audit and evaluation
 
 An execution must cross the required recording boundary before it begins.
-Failure to write the required record prevents the effect. It does not stop the
+Failure to write the required record prevents the effect. Cancelling a run or
+ending a session takes effect first and is then recorded; whoever asked is told
+if that record could not be written. A failed write does not stop the
 service: a slow write is waited for, and work resumes once records can be
 written again. No record is linked to one whose write is still undecided, and
 what a failed write left behind is never a valid record. The record binds the

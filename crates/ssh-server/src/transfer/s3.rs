@@ -85,11 +85,6 @@ impl Storage {
             return Err(SettingsError::Unusable { var: ENDPOINT });
         }
         let build = |url: url::Url| {
-            let local = matches!(url.host(),Some(url::Host::Ipv4(ip)) if ip.is_loopback())
-                || matches!(url.host(),Some(url::Host::Ipv6(ip)) if ip.is_loopback());
-            if url.scheme() != "https" && !local {
-                return Err(SettingsError::Unusable { var: ENDPOINT });
-            }
             Bucket::new(url, UrlStyle::Path, bucket.clone(), region.clone())
                 .map_err(|_| SettingsError::Unusable { var: ENDPOINT })
         };
@@ -334,6 +329,21 @@ mod tests {
     use super::*;
     use axum::{body::Bytes, routing::put};
     use ssh_core::clock::TestClock;
+
+    #[test]
+    fn storage_addresses_may_use_http_or_https() {
+        for scheme in ["http", "https"] {
+            let configured = Storage::configure(
+                &|key| match key {
+                    "MCP_SSH_S3_ENDPOINT" => Ok(format!("{scheme}://storage.example:9000")),
+                    "MCP_SSH_S3_SIGNING_ENDPOINT" => Ok(format!("{scheme}://files.example")),
+                    _ => Ok("fixture".into()),
+                },
+                Duration::from_secs(10),
+            );
+            assert!(configured.unwrap().is_some(), "{scheme}");
+        }
+    }
 
     #[tokio::test]
     async fn only_ordinary_owned_snapshots_cross_s3() {
