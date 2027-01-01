@@ -268,14 +268,18 @@ impl From<Asked> for Pending {
             operation: asked.operation.as_str().to_owned(),
             id: asked.id.as_str().to_owned(),
             session: asked.session.as_str().to_owned(),
-            principal: asked.principal.as_str().to_owned(),
+            principal: visible(asked.principal.as_str()),
             host: asked.host.as_str().to_owned(),
             role: asked.role.as_str().to_owned(),
             purpose: visible(asked.purpose.as_str()),
             access_class: access_class_name(asked.access_class).to_owned(),
             agent_intent: visible(asked.agent_intent.as_str()),
             why: visible(&asked.why),
-            command: asked.command.iter().map(|arg| visible(arg)).collect(),
+            command: asked
+                .command
+                .iter()
+                .map(|arg| visible_argument(arg))
+                .collect(),
             age: String::new(),
             deadline: String::new(),
             session_remaining: String::new(),
@@ -283,38 +287,63 @@ impl From<Asked> for Pending {
     }
 }
 
-/// Renders agent-written text so nothing in it is invisible or reordered.
+/// Renders untrusted text on one line so nothing in it is hidden or reordered.
 ///
-/// HTML escaping stops markup, not deception: bidirectional controls reorder
-/// what the eye reads, and zero-width characters hide content entirely, so an
-/// argument could *display* as something other than what would run — on the
-/// page whose one job is showing exactly what would run. Only characters with
-/// a single unambiguous appearance pass through; every other one is shown as
-/// its written-out escape. Legitimate non-ASCII text pays for that by
-/// rendering escaped, which is the right side of the tradeoff here: an
-/// approver reading an escape can still decide, an approver reading reordered
-/// text decides about the wrong command. Display-only; the argument vector
-/// itself is untouched.
+/// HTML escaping stops markup, not deception: an argument holding a
+/// zero-width or direction-changing character could *display* as something
+/// other than what would run. Those characters are shown as `\u{...}` codes;
+/// everything else displays as written. Display-only; the value is untouched.
 ///
-/// The backslash is escaped too, so the escape alphabet is its own: a literal
-/// backslash never appears bare in output, and text that *spells* an escape
-/// cannot render identically to the character it spells.
+/// A backslash is itself shown as a code only where the text spells the start
+/// of a code, so spelled-out text never looks like the character it names.
 pub(crate) fn visible(text: &str) -> String {
     use std::fmt::Write as _;
     let mut shown = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if (ch.is_ascii_graphic() && ch != '\\') || ch == ' ' {
-            shown.push(ch);
-        } else {
+    let mut rest = text.chars();
+    while let Some(ch) = rest.next() {
+        if shows_nothing(ch) || (ch == '\\' && rest.as_str().starts_with("u{")) {
             // Infallible for String; written out to avoid unwrap in rendering.
             let _ = write!(shown, "\\u{{{:x}}}", u32::from(ch));
+        } else {
+            shown.push(ch);
         }
     }
     shown
 }
 
+/// Whether a character is a control, has no mark of its own, changes text
+/// direction, or passes for an ordinary space. Tab is the one exception.
+///
+/// The standard library identifies controls and white space. The ranges are
+/// Unicode's `Default_Ignorable_Code_Point` set, the remaining invisible
+/// format controls, and the symbols and fillers drawn as blanks.
+fn shows_nothing(ch: char) -> bool {
+    !matches!(ch, ' ' | '\t')
+        && (ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch,
+                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}' | '\u{13430}'..='\u{1343f}'
+                | '\u{16fe4}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d159}'
+                | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}'))
+}
+
+/// `visible` for text whose line breaks are displayed.
 fn visible_output(text: &str) -> String {
     text.split('\n').map(visible).collect::<Vec<_>>().join("\n")
+}
+
+/// `visible_output` for one argument. A final line break has nothing after it
+/// to move down, so it is shown as a code.
+fn visible_argument(text: &str) -> String {
+    match text.strip_suffix('\n') {
+        Some(body) => format!("{}\\u{{a}}", visible_output(body)),
+        None => visible_output(text),
+    }
 }
 
 const fn access_class_name(access_class: AccessClass) -> &'static str {
@@ -445,7 +474,10 @@ pub struct OutputShown {
     pub inspect_url: String,
 }
 
+#[derive(Default)]
 pub struct EvaluationShown {
+    /// A saved record on this page that could not be read as an assessment.
+    pub unreadable: Option<AuditShown>,
     pub id: String,
     pub recorded_at: String,
     pub verdict: String,
@@ -665,10 +697,16 @@ fn wire_u64(value: &serde_json::Value, field: &str) -> Option<u64> {
 }
 
 fn wire_event_name(event: &serde_json::Value) -> &str {
+    if event.is_string() {
+        return "Unreadable record";
+    }
     wire_string(event, "event").unwrap_or("unrecognized")
 }
 
 fn wire_summary(event: &serde_json::Value) -> String {
+    if event.is_string() {
+        return "This saved record does not match the audit format, so its contents could not be interpreted. Its saved text is shown.".to_owned();
+    }
     match wire_event_name(event) {
         "session_approval_granted" => format!(
             "{} granted session approval {}{}",
@@ -827,6 +865,15 @@ fn wire_retained_output(label: &'static str, output: &serde_json::Value) -> Opti
 }
 
 fn wire_outputs(event: &serde_json::Value) -> Vec<OutputShown> {
+    if let Some(record) = event.as_str() {
+        // Shown whole: unlike command output, it has no page of its own.
+        return vec![OutputShown {
+            label: "Saved text",
+            preview: visible_output(record),
+            note: format!("{} bytes", record.len()),
+            inspect_url: String::new(),
+        }];
+    }
     if wire_event_name(event) != "completed" {
         return Vec::new();
     }
@@ -850,7 +897,7 @@ fn wire_argv(event: &serde_json::Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str)
-        .map(visible)
+        .map(visible_argument)
         .collect()
 }
 
@@ -1104,11 +1151,7 @@ fn audit_shown(entry: audit_history::Entry) -> AuditShown {
         } else {
             Vec::new()
         },
-        outputs: if event == "completed" {
-            wire_outputs(&entry.event)
-        } else {
-            Vec::new()
-        },
+        outputs: wire_outputs(&entry.event),
         event,
         previous: entry.previous,
         digest: entry.digest,
@@ -1864,7 +1907,9 @@ where
             page.source_available = false;
             page.verification_ok = false;
             page.verification = "History unavailable".to_owned();
-            page.source_notice = "The log service could not provide this output. Try Current service for a copy still held by this service.".to_owned();
+            page.source_notice = format!(
+                "This output could not be read: {why}. Try Current service for a copy still held by this service."
+            );
         }
     }
     render_operations(page)
@@ -1959,7 +2004,7 @@ where
                 (
                     Vec::new(),
                     String::new(),
-                    "The log service is not configured or could not be reached. No saved events can be shown.".to_owned(),
+                    format!("Saved events could not be read: {why}."),
                     false,
                     "History unavailable".to_owned(),
                     false,
@@ -2041,6 +2086,12 @@ where
                 .entries
                 .iter()
                 .filter_map(|entry| {
+                    if entry.event.is_string() {
+                        return Some(EvaluationShown {
+                            unreadable: Some(audit_shown(entry.clone())),
+                            ..Default::default()
+                        });
+                    }
                     if wire_event_name(&entry.event) != "evaluated" {
                         return None;
                     }
@@ -2049,6 +2100,7 @@ where
                     let context = decisions.get(&decision_digest);
                     let recorded_command = wire_argv(&entry.event);
                     Some(EvaluationShown {
+                        unreadable: None,
                         id: visible(
                             wire_string(artifact, "evaluation_id").unwrap_or("unavailable"),
                         ),
@@ -2115,7 +2167,7 @@ where
             tracing::warn!(%why, "the durable evaluation page is unavailable");
             (
                 Vec::new(),
-                "The log service is not configured or could not be reached. No saved assessments can be shown.".to_owned(),
+                format!("Saved assessments could not be read: {why}."),
                 false,
                 String::new(),
             )
@@ -2694,6 +2746,7 @@ mod tests {
         );
         request.agent_intent =
             ssh_core::command::CommandIntent::parse("do what looks\u{2067}safe").unwrap();
+        request.principal = PrincipalId::parse("agent\u{200b}clawde").unwrap();
         let rendered = page(vec![request]);
         for raw in ['\u{202e}', '\u{200b}', '\u{2066}', '\u{2067}'] {
             assert!(
@@ -2705,6 +2758,37 @@ mod tests {
         assert!(rendered.contains("evil\\u{202e}txt.\\u{200b}sh"));
         assert!(rendered.contains("looks\\u{2066}fine"));
         assert!(rendered.contains("looks\\u{2067}safe"));
+        assert!(rendered.contains("agent\\u{200b}clawde"));
+    }
+
+    #[test]
+    fn readable_text_displays_as_written_and_hidden_characters_as_codes() {
+        let readable = "café cafe\u{301} हिन्दी 日本 😀 ├──┤ C:\\dir ^\\d+\\.log$\tend";
+        assert_eq!(visible(readable), readable);
+        for hidden in [
+            '\0',
+            '\r',
+            '\u{1b}',
+            '\u{a0}',
+            '\u{ad}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{e0041}',
+        ] {
+            assert_eq!(
+                visible(&format!("a{hidden}b")),
+                format!("a\\u{{{:x}}}b", u32::from(hidden))
+            );
+        }
+        assert_eq!(visible("a\nb"), "a\\u{a}b");
+        assert_eq!(visible_output("a\nb"), "a\nb");
     }
 
     /// The escape alphabet must be its own: an argument that *spells* an
@@ -2716,7 +2800,7 @@ mod tests {
         let spelled = page(vec![asked(&["systemctl", "restart", "a\\u{202e}b"])]);
         let real = page(vec![asked(&["systemctl", "restart", "a\u{202e}b"])]);
         assert_ne!(spelled, real);
-        // The literal backslash itself renders escaped, never bare.
+        // A backslash that would start a code renders as one.
         assert!(spelled.contains("a\\u{5c}u{202e}b"));
         assert!(real.contains("a\\u{202e}b"));
     }
@@ -2732,6 +2816,9 @@ mod tests {
         let two_arguments = page(vec![asked(&["systemctl", "restart", "a", "b"])]);
         assert_ne!(one_argument, two_arguments);
         assert_eq!(one_argument.matches("<li>").count(), 3);
+        assert!(one_argument.contains("<li>a\nb</li>"));
+        assert!(page(vec![asked(&["cat", "a\n"])]).contains("<li>a\\u{a}</li>"));
+        assert!(activity::preview(&["a\nb".to_owned()], "execute").contains("a\\u{a}b"));
         assert_eq!(two_arguments.matches("<li>").count(), 4);
     }
 
@@ -3968,13 +4055,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_record_is_marked_in_place_beside_readable_ones() {
+        let decided = |sequence: u64, program: &str, digest: &str| {
+            serde_json::json!({
+                "sequence": sequence, "at": 10,
+                "session": "0123456789abcdef0123456789abcdef",
+                "principal": "alice", "host": "dns1", "role": "ops",
+                "event": {
+                    "event": "decided", "operation": "execute", "agent_intent": "inspect",
+                    "argv": [program], "program": program, "access_class": "read_only",
+                    "purpose": "inspect", "verdict": "permit", "policies": []
+                },
+                "previous": "f".repeat(64), "digest": digest.repeat(64)
+            })
+        };
+        let mut changed = decided(3, "changed", "c");
+        changed
+            .pointer_mut("/event")
+            .and_then(serde_json::Value::as_object_mut)
+            .unwrap()
+            .insert(
+                "surprise".to_owned(),
+                format!("{}record-end", "x".repeat(4096)).into(),
+            );
+        let mut assessment = decided(5, "", "e");
+        *assessment.pointer_mut("/event").unwrap() = serde_json::json!({
+            "event": "evaluated",
+            "artifact": {
+                "evaluation_id": "eval-1", "decision_digest": "b".repeat(64),
+                "evaluator": "reviewer", "model": "model", "prompt_version": "v1",
+                "verdict": "supports_intent", "confidence": 91,
+                "rationale": "readable assessment", "side_effects": []
+            }
+        });
+        let values = [
+            (40, decided(4, "newest", "d").to_string()),
+            (30, changed.to_string()),
+            (20, r#"{"event":{"broken <b>"#.to_owned()),
+            (10, decided(1, "oldest", "a").to_string()),
+            (5, assessment.to_string()),
+        ]
+        .map(|(offset, line)| ((1_800_000_000_000_000_000_u64 + offset).to_string(), line));
+        let app = Router::new().route(
+            "/loki/api/v1/query_range",
+            get(move || {
+                let body = axum::Json(serde_json::json!({
+                    "status": "success",
+                    "data": {"resultType": "streams", "result": [{"values": values}]}
+                }));
+                async move { body }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let reader: Arc<dyn ReadsAudit> = Arc::new(
+            audit_history::Loki::new(
+                url::Url::parse(&base).unwrap(),
+                audit_history::Labels::parse(r#"{"service":"ssh"}"#).unwrap(),
+            )
+            .unwrap(),
+        );
+
+        for path in [
+            "/audit",
+            "/evaluations",
+            "/activity?source=history&start=1799999999000000000&end=1800000001000000000",
+        ] {
+            let response = routes_with_audit(operations_bastion(), Arc::clone(&reader))
+                .layer(axum::Extension(Operator("chris".to_owned())))
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            let at = |text: &str| {
+                body.find(text)
+                    .unwrap_or_else(|| panic!("{path} omitted {text}: {body}"))
+            };
+            assert!(at("record-end") < at("broken &#60;b&#62;"), "{path}");
+            at("Unreadable record");
+            at("Identity could not be confirmed");
+            // HTML drops one line break after the tag, so the page supplies it.
+            at("<pre class=\"output\">\n{");
+            if path == "/evaluations" {
+                assert!(at("broken &#60;b&#62;") < at("readable assessment"));
+            } else {
+                assert!(at("newest") < at("surprise"), "{path}");
+                assert!(at("broken &#60;b&#62;") < at("oldest"), "{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn operations_views_state_live_and_durable_source_boundaries_honestly() {
         let bastion = operations_bastion();
         for (path, expected) in [
             ("/sessions", "No sessions match."),
             (
                 "/sessions/0123456789abcdef0123456789abcdef",
-                "Saved history unavailable or query budget exhausted.",
+                "Saved history could not be read: no log service is configured.",
             ),
             ("/audit", "Historical audit data is currently unavailable."),
             (
@@ -4005,7 +4192,7 @@ mod tests {
                 assert!(body.contains("data-source=\"history\""));
                 assert!(body.contains("session controls remain available"));
             } else {
-                assert!(body.contains("The log service is not configured or could not be reached"));
+                assert!(body.contains("could not be read: no log service is configured."));
                 assert!(body.contains("20"), "{path} omitted its durable page bound");
             }
             if path == "/evaluations" {

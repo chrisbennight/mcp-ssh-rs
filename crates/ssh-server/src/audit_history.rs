@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use ssh_core::audit::{EvaluationArtifact, EvaluationDraft, EvaluationVerdict};
 use ssh_core::command::{Command, CommandIntent};
 use ssh_core::run::RunId;
@@ -130,6 +131,8 @@ pub struct Entry {
     pub principal: String,
     pub host: String,
     pub role: String,
+    /// The recorded event object. A record that could not be read holds its
+    /// saved text here as a JSON string instead, which no valid event can be.
     pub event: Value,
     pub previous: String,
     pub digest: String,
@@ -274,7 +277,7 @@ impl Loki {
         let _permit: OwnedSemaphorePermit =
             tokio::time::timeout(QUERY_WITHIN, Arc::clone(&self.one_query).acquire_owned())
                 .await
-                .map_err(|_| ReadError::Unavailable)?
+                .map_err(|_| ReadError::Busy)?
                 .map_err(|_| ReadError::Unavailable)?;
         let logql = logql(query);
         let (start, end) = read_window(query.before, query.start, None, query.window)?;
@@ -291,7 +294,7 @@ impl Loki {
         let _permit: OwnedSemaphorePermit =
             tokio::time::timeout(QUERY_WITHIN, Arc::clone(&self.one_query).acquire_owned())
                 .await
-                .map_err(|_| ReadError::Unavailable)?
+                .map_err(|_| ReadError::Busy)?
                 .map_err(|_| ReadError::Unavailable)?;
         let (start, window_end) = read_window(None, query.start, query.end, Window::Month)?;
         let decision_end = query.before.unwrap_or(window_end);
@@ -394,7 +397,7 @@ impl Loki {
         let _permit =
             tokio::time::timeout(QUERY_WITHIN, Arc::clone(&self.one_query).acquire_owned())
                 .await
-                .map_err(|_| ReadError::Unavailable)?
+                .map_err(|_| ReadError::Busy)?
                 .map_err(|_| ReadError::Unavailable)?;
         let (start, window_end) =
             read_window(None, query.filters.start, query.end, query.filters.window)?;
@@ -635,7 +638,7 @@ impl Loki {
         let _permit: OwnedSemaphorePermit =
             tokio::time::timeout(QUERY_WITHIN, Arc::clone(&self.one_query).acquire_owned())
                 .await
-                .map_err(|_| ReadError::Unavailable)?
+                .map_err(|_| ReadError::Busy)?
                 .map_err(|_| ReadError::Unavailable)?;
         let (start, end) = read_window(None, Some(query.start), Some(query.end), Window::Month)?;
         let mut entries = self
@@ -647,6 +650,9 @@ impl Loki {
         let Some(entry) = entries.pop() else {
             return Ok(None);
         };
+        if entry.event.is_string() {
+            return Err(ReadError::MalformedEntry);
+        }
         let exact = entry.session == query.session.as_str()
             && event_name(&entry) == Some("completed")
             && entry.event.get("run").and_then(Value::as_str) == Some(query.run.as_str());
@@ -680,9 +686,9 @@ impl Loki {
             .get(endpoint)
             .send()
             .await
-            .map_err(|_| ReadError::Unavailable)?;
+            .map_err(transport_error)?;
         if !response.status().is_success() {
-            return Err(ReadError::Unavailable);
+            return Err(ReadError::Rejected(response.status().as_u16()));
         }
         let bytes = bounded_body(response).await?;
         let response: LokiResponse =
@@ -697,11 +703,7 @@ impl Loki {
                 let source_nanos = timestamp
                     .parse::<u64>()
                     .map_err(|_| ReadError::MalformedResponse)?;
-                let mut entry: Entry =
-                    serde_json::from_str(&line).map_err(|_| ReadError::MalformedEntry)?;
-                if validate_entry(&entry).is_err() {
-                    return Err(ReadError::MalformedEntry);
-                }
+                let mut entry = read_entry(line);
                 entry.source_nanos = source_nanos;
                 lines.push(entry);
                 if lines.len() > limit {
@@ -771,7 +773,41 @@ fn collision_safe_page(lines: &mut Vec<Entry>) -> Result<Option<u64>, ReadError>
     Ok(Some(boundary))
 }
 
+/// Keeps a record that fails validation, marked unreadable, so that it does
+/// not hide the records around it. Its identity is kept only if that part is
+/// valid; otherwise it is blank and the digest is computed from the saved text
+/// to tell one such record from another.
+fn read_entry(line: String) -> Entry {
+    match serde_json::from_str::<Entry>(&line) {
+        Ok(entry) if validate_entry(&entry).is_ok() => entry,
+        Ok(entry) if validate_identity(&entry).is_ok() => Entry {
+            event: Value::String(line),
+            ..entry
+        },
+        _ => Entry {
+            source_nanos: 0,
+            sequence: 0,
+            at: 0,
+            session: String::new(),
+            principal: String::new(),
+            host: String::new(),
+            role: String::new(),
+            previous: String::new(),
+            digest: Sha256::digest(&line)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            event: Value::String(line),
+        },
+    }
+}
+
 fn validate_entry(entry: &Entry) -> Result<(), ()> {
+    validate_identity(entry)?;
+    validate_event(&entry.event)
+}
+
+fn validate_identity(entry: &Entry) -> Result<(), ()> {
     SessionId::parse(&entry.session).map_err(|_| ())?;
     PrincipalId::parse(&entry.principal).map_err(|_| ())?;
     HostId::parse(&entry.host).map_err(|_| ())?;
@@ -779,7 +815,7 @@ fn validate_entry(entry: &Entry) -> Result<(), ()> {
     if !lower_hex_digest(&entry.previous) || !lower_hex_digest(&entry.digest) {
         return Err(());
     }
-    validate_event(&entry.event)
+    Ok(())
 }
 
 fn lower_hex_digest(value: &str) -> bool {
@@ -1155,7 +1191,7 @@ impl ReadsAudit for Loki {
         Box::pin(async move {
             tokio::time::timeout(QUERY_WITHIN, self.read_operations(query))
                 .await
-                .map_err(|_| ReadError::Unavailable)?
+                .map_err(|_| ReadError::TimedOut)?
         })
     }
 
@@ -1181,9 +1217,17 @@ impl ReadsAudit for Loki {
     }
 }
 
+fn transport_error(error: reqwest::Error) -> ReadError {
+    if error.is_timeout() {
+        ReadError::TimedOut
+    } else {
+        ReadError::Unavailable
+    }
+}
+
 async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, ReadError> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| ReadError::Unavailable)? {
+    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
         if body.len().saturating_add(chunk.len()) > RESPONSE_BYTES {
             return Err(ReadError::ResponseTooLarge);
         }
@@ -1485,23 +1529,29 @@ struct LokiStream {
 
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ReadError {
-    #[error("no durable audit reader is configured")]
+    #[error("no log service is configured")]
     NotConfigured,
     #[error("the durable audit endpoint is invalid")]
     InvalidEndpoint,
     #[error("audit labels must be a bounded JSON object of valid label names and string values")]
     InvalidLabels,
-    #[error("the durable audit source is unavailable")]
+    #[error("the log service could not be reached")]
     Unavailable,
-    #[error("the durable audit source returned an unexpected response")]
+    #[error("the log service answered with HTTP status {0}")]
+    Rejected(u16),
+    #[error("the saved-history query did not finish in time")]
+    TimedOut,
+    #[error("another saved-history query is still running")]
+    Busy,
+    #[error("the log service returned an unexpected response")]
     MalformedResponse,
-    #[error("the durable audit source returned an invalid audit entry")]
+    #[error("the saved record does not match the audit format")]
     MalformedEntry,
-    #[error("the durable audit response exceeded its bound")]
+    #[error("the log service response was larger than this service accepts")]
     ResponseTooLarge,
-    #[error("the durable audit source cannot paginate entries sharing one timestamp")]
+    #[error("too many saved records share one timestamp to split into pages")]
     UnpageableTimestamp,
-    #[error("the durable audit query window is invalid")]
+    #[error("the requested time range is invalid")]
     InvalidWindow,
 }
 
@@ -2085,7 +2135,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             reader.read(&Query::default()).await.unwrap_err(),
-            ReadError::Unavailable
+            ReadError::Rejected(503)
         );
     }
 
@@ -2112,7 +2162,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             reader.read(&Query::default()).await.unwrap_err(),
-            ReadError::Unavailable
+            ReadError::Rejected(307)
         );
     }
 
