@@ -63,8 +63,8 @@ impl Note {
         // The purpose is the one agent-written sentence in a note, and the
         // note travels to channels that render text however they like: a
         // newline forges a second line, a bidirectional control reorders what
-        // the eye reads around the URL. The same rule as the dashboard: only
-        // characters with one unambiguous appearance pass through.
+        // the eye reads around the URL. The dashboard's rule for one-line
+        // text applies.
         let purpose = crate::dashboard::visible(asked.purpose.as_str());
         // The principal is gateway-verified, but its charset excludes only
         // control characters: a bidirectional or zero-width character in a
