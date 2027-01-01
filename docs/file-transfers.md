@@ -153,8 +153,9 @@ remote modification is not a filesystem snapshot.
 ## Staged replacement
 
 For `ssh_upload`, supply `staging_path` and `overwrite: true` to request staged
-replacement. The temporary path must differ from the destination and be on the
-same filesystem. Both paths and the content identity are included in review. The
+replacement. The temporary path must differ from the destination and be in the
+same directory. The two may spell that directory differently: the target decides
+which directory each means. Both paths and the content identity are included in review. The
 service checks for version 1 of
 [OpenSSH POSIX rename](https://github.com/openssh/openssh-portable/blob/HEAD/PROTOCOL)
 before creating the temporary file; an existing temporary path is refused.

@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     connect::Connection,
-    transfer::{Failure, PreparedUpload},
+    transfer::{Failure, PreparedUpload, quoted},
 };
 
 pub(super) const WRITE_WINDOW: usize = 8;
@@ -64,6 +64,23 @@ pub(super) async fn write_chunks<const WINDOW: usize>(
 /// Linux stops after this many links, so a longer chain is a loop.
 const MAX_LINKS: usize = 40;
 
+/// `path` with its directory part replaced by the target's own path for it.
+async fn in_directory(raw: &RawSftpSession, path: &str) -> Result<String, FileError> {
+    let (directory, name) = path.rsplit_once('/').unwrap_or_default();
+    let directory = if directory.is_empty() { "/" } else { directory };
+    let resolving = format!("Resolving {directory:?}");
+    let found = raw
+        .realpath(directory)
+        .await
+        .map_err(|source| failed(&resolving, &source))?
+        .files
+        .into_iter()
+        .next()
+        .ok_or_else(|| failed(&resolving, &SftpError::UnexpectedPacket))?
+        .filename;
+    Ok(format!("{}/{name}", found.trim_end_matches('/')))
+}
+
 /// The file a path names once every link is followed.
 ///
 /// A rename replaces a link rather than the file it points to, so the links
@@ -73,31 +90,27 @@ async fn end_of_links(raw: &RawSftpSession, path: &RemotePath) -> Result<String,
     let resolving = format!("Resolving {:?}", path.as_str());
     let mut at = path.as_str().to_owned();
     for _ in 0..=MAX_LINKS {
-        let (directory, name) = at.rsplit_once('/').unwrap_or_default();
         let is_link = match raw.lstat(at.as_str()).await {
             Ok(found) => found.attrs.is_symlink(),
             Err(source) if said(&source, StatusCode::NoSuchFile) => false,
             Err(source) => return Err(failed(&resolving, &source)),
         };
-        let answer = if is_link {
-            raw.readlink(at.as_str()).await
-        } else {
-            raw.realpath(if directory.is_empty() { "/" } else { directory })
-                .await
-        };
-        let answer = answer
+        if !is_link {
+            return in_directory(raw, &at).await;
+        }
+        let answer = raw
+            .readlink(at.as_str())
+            .await
             .map_err(|source| failed(&resolving, &source))?
             .files
             .into_iter()
             .next()
             .ok_or_else(|| failed(&resolving, &SftpError::UnexpectedPacket))?
             .filename;
-        if !is_link {
-            return Ok(format!("{}/{name}", answer.trim_end_matches('/')));
-        }
         at = if answer.starts_with('/') {
             answer
         } else {
+            let (directory, _) = at.rsplit_once('/').unwrap_or_default();
             format!("{directory}/{answer}")
         };
     }
@@ -146,6 +159,21 @@ pub(super) async fn upload(
         raw.set_limits(limits);
     }
     let result = async {
+        let requested = in_directory(&raw, path.as_str()).await?;
+        // The temporary file's resolved path is used from here on, so a link
+        // that changes later cannot lead its rename or removal elsewhere.
+        let stage = in_directory(&raw, stage.as_str()).await?;
+        let directory = |path: &String| path.rsplit_once('/').map(|(found, _)| found.to_owned());
+        if stage == requested || directory(&stage) != directory(&requested) {
+            return Err(FileError {
+                cause: Failure::RemoteIo,
+                detail: format!(
+                    "The temporary file must be a different file in the destination's directory; the target resolved them to {} and {}.",
+                    quoted(&stage),
+                    quoted(&requested)
+                ),
+            });
+        }
         let destination = end_of_links(&raw, path).await?;
         progress.writing.store(true, Ordering::Release);
         let opened = raw
