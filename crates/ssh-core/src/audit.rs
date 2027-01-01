@@ -77,25 +77,14 @@ impl Digest {
 pub enum Recorded {
     /// Stored as produced, with what the target actually emitted.
     ///
-    /// `truncated` is the execution path's bound rather than this module's, and
-    /// carrying it is the difference between a record that is short and a
+    /// `truncated` covers both the execution path's bound and the record's own,
+    /// and carrying it is the difference between a record that is short and a
     /// record that says it is short.
     Kept {
         text: String,
         truncated: bool,
         bytes: u64,
     },
-    /// Recognised as secret-shaped and deliberately not stored.
-    ///
-    /// `bytes` is what the target produced, which is not always what was read:
-    /// a stream can be both bounded and secret-shaped, and reporting only the
-    /// retained part would understate what is missing.
-    ///
-    /// The record says what was withheld and why rather than appearing
-    /// complete. A record that quietly dropped the bytes would be a record
-    /// nobody could trust, and one that stored them would put credential
-    /// material into the audit output.
-    Withheld { bytes: u64, matched: &'static str },
 }
 
 /// How an approval answer was supplied.
@@ -1711,40 +1700,11 @@ pub struct Verified {
     pub retired: u64,
 }
 
-/// Shapes that mean the text is credential material.
+/// Most output text stored from each stream.
 ///
-/// **Deliberately incomplete, and it always will be.** Recognising a secret in
-/// arbitrary command output is a heuristic: this withholds what it matches and
-/// nothing more, and it is not a guarantee that credentials never reach the
-/// record. What actually bounds the exposure is that the role credential limits
-/// what can be read at all. Nothing identifies which files a command names -
-/// which part of an argument is a path is a question about the option that
-/// carried it - so this pass is the whole of the recognition rather than a
-/// second line behind a first.
-///
-/// Stated here because a list like this invites being read as complete.
-pub(crate) const SECRET_SHAPES: &[(&str, &str)] = &[
-    ("-----BEGIN", "a PEM private key block"),
-    ("ssh-rsa AAAA", "an SSH public key line"),
-    ("ssh-ed25519 AAAA", "an SSH public key line"),
-    ("PRIVATE KEY", "private key material"),
-    ("aws_secret_access_key", "an AWS credential"),
-];
-
-/// The longest shape above, in bytes.
-///
-/// Output arrives in pieces, and a shape can fall across the join between two
-/// of them, so whatever scans a stream as it flows has to carry this much of
-/// the previous piece forward.
-pub(crate) const LONGEST_SECRET_SHAPE: usize = 21;
-
-/// What a piece of output looks like, if it looks like anything.
-pub(crate) fn secret_shape(text: &str) -> Option<&'static str> {
-    SECRET_SHAPES
-        .iter()
-        .find(|(needle, _)| text.contains(needle))
-        .map(|(_, what)| *what)
-}
+/// Separate from the execution path's bound, which a deployment can raise to
+/// return more to callers without making every audit entry as large.
+const RECORDED_OUTPUT_BYTES: usize = 1 << 20;
 
 /// Whether the entry this authorization names belongs to this record.
 ///
@@ -1801,25 +1761,12 @@ fn this_records_decision(state: &State, authorized: &Authorization) -> Result<()
 }
 
 /// What the record keeps of one stream.
-///
-/// The stream says whether it looked like a secret, because only the stream
-/// saw all of it. Deciding that here from what survived the output bound would
-/// mean a credential appearing past the bound is stored as ordinary output that
-/// merely says it is short — the record would be wrong about the one thing this
-/// pass exists to be right about.
 fn record_output(stream: &Stream) -> Recorded {
-    if let Some(what) = stream.matched {
-        return Recorded::Withheld {
-            // What the target produced, not what survived the bound: a count
-            // describing only the retained prefix understates what was withheld
-            // whenever the stream was also truncated.
-            bytes: stream.bytes,
-            matched: what,
-        };
-    }
+    let end = stream.text.floor_char_boundary(RECORDED_OUTPUT_BYTES);
+    let text = stream.text.get(..end).unwrap_or_default().to_owned();
     Recorded::Kept {
-        text: stream.text.clone(),
-        truncated: stream.truncated,
+        truncated: stream.truncated || text.len() < stream.text.len(),
+        text,
         bytes: stream.bytes,
     }
 }
@@ -2026,14 +1973,12 @@ mod tests {
         )
     }
 
-    /// A stream as the execution path would hand it over, having already
-    /// decided whether what went past looked like credential material.
+    /// A stream as the execution path would hand it over.
     fn kept(text: &str) -> Stream {
         Stream {
             text: text.to_owned(),
             truncated: false,
             bytes: text.len() as u64,
-            matched: crate::audit::secret_shape(text),
         }
     }
 
@@ -2844,7 +2789,6 @@ mod tests {
                 text: "the part that was kept".to_owned(),
                 truncated: true,
                 bytes: 100_000,
-                matched: None,
             },
         );
         ledger.record_outcome(bounded).unwrap();
@@ -2854,10 +2798,7 @@ mod tests {
         };
         let Recorded::Kept {
             truncated, bytes, ..
-        } = stdout
-        else {
-            panic!("expected kept output: {stdout:?}");
-        };
+        } = stdout;
         assert!(truncated, "the record does not say it is short");
         assert_eq!(*bytes, 100_000);
     }
@@ -2960,57 +2901,39 @@ mod tests {
         );
     }
 
-    /// Secret-shaped output is withheld and *said* to be withheld. A record
-    /// that dropped it silently would be untrustworthy; one that stored it
-    /// would put credential material in the log store.
+    /// What a command printed is stored as printed, whatever it looks like.
     #[test]
-    fn secret_shaped_output_is_withheld_and_the_record_says_so() {
+    fn output_is_recorded_as_produced() {
         let ledger = ledger();
         let session = session();
-        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE\n";
-        let recorded = recorded_run(&ledger, &session, &["docker", "ps"]);
-        ledger.record_outcome(outcome_for(&recorded, key)).unwrap();
-
-        // The decision comes first, then what it did.
-        let entry = &ledger.entries()[1];
-        let Event::Completed { stdout, .. } = &entry.event else {
-            panic!("expected a completion");
-        };
-        let Recorded::Withheld { bytes, matched } = stdout else {
-            panic!("credential material was stored: {stdout:?}");
-        };
-        assert_eq!(
-            *bytes,
-            key.len() as u64,
-            "the record should say how much was held"
-        );
-        assert!(!matched.is_empty());
-
-        let rendered = serde_json::to_string(entry).unwrap();
-        assert!(
-            !rendered.contains("BEGIN OPENSSH"),
-            "the serialized record contains the key: {rendered}"
-        );
-    }
-
-    /// Ordinary output is kept. Withholding everything would be safe and
-    /// useless.
-    #[test]
-    fn ordinary_output_is_kept() {
-        let ledger = ledger();
-        let session = session();
+        let output = "-----BEGIN PUBLIC KEY-----\nssh-ed25519 AAAA example\n";
         let recorded = recorded_run(&ledger, &session, &["docker", "ps"]);
         ledger
-            .record_outcome(outcome_for(
-                &recorded,
-                "CONTAINER ID   IMAGE\nabc123  traefik",
-            ))
+            .record_outcome(outcome_for(&recorded, output))
             .unwrap();
 
         let Event::Completed { stdout, .. } = &ledger.entries()[1].event else {
             panic!("expected a completion");
         };
-        assert!(matches!(stdout, Recorded::Kept { .. }), "got {stdout:?}");
+        let Recorded::Kept {
+            text, truncated, ..
+        } = stdout;
+        assert_eq!(text, output);
+        assert!(!truncated);
+    }
+
+    /// A deployment can return more to callers than the record stores, and the
+    /// record says when it holds less.
+    #[test]
+    fn the_record_stores_a_bounded_copy_of_large_output() {
+        let Recorded::Kept {
+            text,
+            truncated,
+            bytes,
+        } = record_output(&kept(&"x".repeat(RECORDED_OUTPUT_BYTES + 1)));
+        assert_eq!(text.len(), RECORDED_OUTPUT_BYTES);
+        assert!(truncated);
+        assert_eq!(bytes, RECORDED_OUTPUT_BYTES as u64 + 1);
     }
 
     #[test]

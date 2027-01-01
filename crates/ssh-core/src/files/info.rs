@@ -62,7 +62,7 @@ impl From<FileAttributes> for Metadata {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DirectoryEntry {
-    /// Recognized secret material in a filename is withheld.
+    /// Absent only in records written by versions that withheld some names.
     pub name: Option<String>,
     pub metadata: Metadata,
 }
@@ -94,10 +94,7 @@ impl FileInfo {
                         .iter()
                         .try_fold(128_usize, |charge, entry| {
                             let name = entry.name.as_deref().unwrap_or_default();
-                            if name.len() > 4096
-                                || name.contains(['/', '\0'])
-                                || crate::audit::secret_shape(name).is_some()
-                            {
+                            if name.len() > 4096 || name.contains(['/', '\0']) {
                                 return None;
                             }
                             charge.checked_add(name.len().saturating_mul(6).saturating_add(256))
@@ -193,16 +190,7 @@ pub(crate) async fn inspect(
                 if file.filename.len() > 4096 || file.filename.contains(['/', '\0']) {
                     return Err(Failure::RemoteIo);
                 }
-                let name = if crate::audit::secret_shape(&file.filename).is_none() {
-                    Some(file.filename)
-                } else {
-                    None
-                };
-                let cost = name
-                    .as_ref()
-                    .map_or(0, String::len)
-                    .saturating_mul(6)
-                    .saturating_add(256);
+                let cost = file.filename.len().saturating_mul(6).saturating_add(256);
                 if entries.len() == MAX_DIRECTORY_ENTRIES
                     || charge.saturating_add(cost) > MAX_DIRECTORY_BYTES
                 {
@@ -211,7 +199,7 @@ pub(crate) async fn inspect(
                 }
                 charge = charge.saturating_add(cost);
                 entries.push(DirectoryEntry {
-                    name,
+                    name: Some(file.filename),
                     metadata: file.attrs.into(),
                 });
             }

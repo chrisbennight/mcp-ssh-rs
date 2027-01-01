@@ -204,56 +204,23 @@ pub struct SessionOpened {
 }
 
 /// What an agent is told about one of a command's streams.
-///
-/// The same two answers the record gives, for the same reason: output that was
-/// recognised as credential-shaped is described rather than handed over, and a
-/// caller is told that is what happened. Returning an empty string instead
-/// would say the target produced nothing, which is a different fact and a
-/// wrong one.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(tag = "kept", rename_all = "snake_case")]
-#[schemars(description = "Retained output, a file reference, or an explicit delivery status.")]
+#[schemars(description = "Command output, or its size so far while the command runs.")]
 pub enum StreamOut {
-    Reference {
-        file: crate::transfer::Reference,
-        truncated: bool,
-        bytes: u64,
-    },
-    Unavailable {
-        bytes: u64,
-        why: String,
-    },
-    /// What the target produced, up to what is retained.
+    /// Everything captured from the target. Bytes that are not UTF-8 are
+    /// replaced.
     Text {
         text: String,
-        /// True when the target produced more than was kept.
+        /// True when the target produced more than the capture limit.
         truncated: bool,
-        /// How much the target produced, including anything not kept.
+        /// How much the target produced, including anything not captured.
         bytes: u64,
     },
-    /// Recognised as credential-shaped and deliberately not returned.
-    ///
-    /// Asking again will not produce it. Whatever the command was reaching for
-    /// is not something this service hands to a caller.
-    #[schemars(
-        description = "Sensitive output withheld from inline delivery; repeating the command will not recover it."
-    )]
-    Withheld {
-        bytes: u64,
-        matched: String,
-    },
-    /// Still arriving. How much so far, and nothing else yet.
-    ///
-    /// Whether a stream is credential-shaped is decided from all of it, and a
-    /// command that is still running has not produced all of it: the marker
-    /// that would withhold a private key can arrive in the next packet, after
-    /// the lines before it have already been handed over. Bytes given to an
-    /// agent cannot be taken back, so none are given until the stream is
-    /// complete and what it is has been settled.
+    /// Still arriving. How much so far, and nothing else yet: output is
+    /// delivered once, whole, when the command is over.
     #[schemars(description = "Bytes produced so far. Output is released only after completion.")]
-    Pending {
-        bytes: u64,
-    },
+    Pending { bytes: u64 },
 }
 
 impl StreamOut {
@@ -264,27 +231,12 @@ impl StreamOut {
         }
     }
 
-    /// A stream from a run that has settled, which is the only kind that can be
-    /// released: whether it is credential-shaped is decided from all of it, and
-    /// until the command is over there is no all of it.
+    /// A stream from a run that has settled, with everything captured from it.
     fn released(stream: &ssh_core::run::Stream) -> Self {
-        match stream.matched {
-            Some(matched) => Self::Withheld {
-                // What the target produced, not what survived the retention
-                // bound: a count describing only the kept prefix understates
-                // what is missing whenever the stream was also truncated.
-                bytes: stream.bytes,
-                matched: matched.to_owned(),
-            },
-            None if stream.text.len() > 4096 => Self::Unavailable {
-                bytes: stream.bytes,
-                why: "bulk output requires a configured file transfer channel".to_owned(),
-            },
-            None => Self::Text {
-                text: stream.text.clone(),
-                truncated: stream.truncated,
-                bytes: stream.bytes,
-            },
+        Self::Text {
+            text: stream.text.clone(),
+            truncated: stream.truncated,
+            bytes: stream.bytes,
         }
     }
 }
@@ -320,8 +272,8 @@ pub enum ExecResult {
     /// instruction — ask again, and do not send it a second time — so they are
     /// the same answer, and neither is `ran`.
     ///
-    /// Output is not released while a command is going: what a stream is cannot
-    /// be decided from part of it.
+    /// Output is not released while a command is going; it is delivered once,
+    /// whole, at the end.
     #[schemars(
         description = "Poll this run with ssh_poll. Do not repeat execution; output is not yet released."
     )]
@@ -803,7 +755,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
             {
                 Ok(executed) => {
                     announce(notifier, dashboard, &executed);
-                    ok(&exec_result_with_files(executed, dashboard, files, principal).await)
+                    ok(&exec_result(executed, dashboard))
                 }
                 Err(error) => without_an_outcome(&error),
             }
@@ -835,7 +787,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
             {
                 Ok(executed) => {
                     announce(notifier, dashboard, &executed);
-                    ok(&exec_result_with_files(executed, dashboard, files, principal).await)
+                    ok(&exec_result(executed, dashboard))
                 }
                 Err(error) => without_an_outcome(&error),
             }
@@ -885,7 +837,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
             {
                 Ok(executed) => {
                     announce(notifier, dashboard, &executed);
-                    ok(&exec_result_with_files(executed, dashboard, files, principal).await)
+                    ok(&exec_result(executed, dashboard))
                 }
                 Err(error) => without_an_outcome(&error),
             }
@@ -964,7 +916,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
             {
                 Ok(executed) => {
                     announce(notifier, dashboard, &executed);
-                    ok(&exec_result_with_files(executed, dashboard, files, principal).await)
+                    ok(&exec_result(executed, dashboard))
                 }
                 Err(error) => without_an_outcome(&error),
             }
@@ -1019,9 +971,7 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                 )
                 .await
             {
-                Ok(outcome) => {
-                    ok(&ran_with_files(&outcome, "polled".to_owned(), files, principal).await)
-                }
+                Ok(outcome) => ok(&ran(&outcome, "polled".to_owned())),
                 Err(error) => without_an_outcome(&error),
             }
         }
@@ -1086,88 +1036,6 @@ fn announce_ask(
         return;
     };
     notifier.waiting(crate::notify::Note::about(asked.asked(), dashboard));
-}
-
-async fn exec_result_with_files(
-    executed: Executed,
-    dashboard: Option<&url::Url>,
-    files: Option<&Arc<crate::transfer::Transfers>>,
-    principal: &ssh_core::PrincipalId,
-) -> ExecResult {
-    match executed {
-        Executed::Ran {
-            decision,
-            outcome,
-            approved_by,
-        } => {
-            let why = match &approved_by {
-                Some(who) => held_and(&self::approved_by(who)),
-                None => decision.explanation().to_owned(),
-            };
-            ran_with_files(&outcome, why, files, principal).await
-        }
-        held => exec_result(held, dashboard),
-    }
-}
-
-async fn ran_with_files(
-    outcome: &ssh_core::run::Outcome,
-    why: String,
-    files: Option<&Arc<crate::transfer::Transfers>>,
-    principal: &ssh_core::PrincipalId,
-) -> ExecResult {
-    let mut result = ran(outcome, why);
-    if let ExecResult::Ran { stdout, stderr, .. } = &mut result {
-        *stdout =
-            stream_with_files(outcome.stdout(), outcome.stdout_bytes(), files, principal).await;
-        *stderr =
-            stream_with_files(outcome.stderr(), outcome.stderr_bytes(), files, principal).await;
-    }
-    result
-}
-
-async fn stream_with_files(
-    stream: &ssh_core::run::Stream,
-    bytes: &[u8],
-    files: Option<&Arc<crate::transfer::Transfers>>,
-    principal: &ssh_core::PrincipalId,
-) -> StreamOut {
-    if stream.matched.is_none() && bytes.len() <= 4096 && std::str::from_utf8(bytes).is_ok() {
-        return StreamOut::released(stream);
-    }
-    let Some(store) = files else {
-        return StreamOut::Unavailable {
-            bytes: stream.bytes,
-            why: "binary, bulk, or sensitive output requires a configured file transfer channel"
-                .to_owned(),
-        };
-    };
-    let published = match store.destination(principal, None).await {
-        Ok(sink) => sink
-            .receive(&mut std::io::Cursor::new(bytes))
-            .await
-            .map_err(|_| crate::transfer::TransferError::Storage),
-        Err(error) => Err(error),
-    };
-    match published {
-        Ok(file) => StreamOut::Reference {
-            file: crate::transfer::Reference {
-                uri: file.uri,
-                size: Some(file.bytes),
-                name: None,
-                mime_type: None,
-                digest: None,
-            },
-            truncated: stream.truncated,
-            bytes: stream.bytes,
-        },
-        Err(error) => StreamOut::Unavailable {
-            bytes: stream.bytes,
-            why: format!(
-                "output could not be retained: {error}; do not repeat the command to recover it"
-            ),
-        },
-    }
 }
 
 fn exec_result(executed: Executed, dashboard: Option<&url::Url>) -> ExecResult {
@@ -1580,7 +1448,6 @@ mod tests {
             bytes: text.len() as u64,
             text: text.to_owned(),
             truncated: false,
-            matched: None,
         }
     }
 
@@ -1759,45 +1626,28 @@ mod tests {
         assert!(matches!(ended, ExecResult::Ran { .. }), "got {ended:?}");
     }
 
-    /// The record withholds output it recognised as credential-shaped. Handing
-    /// it to the caller instead would put the credential somewhere worse than
-    /// the log store it was kept out of — an agent's context.
+    /// Output reaches the caller as produced, whatever it looks like.
     #[test]
-    fn credential_shaped_output_is_described_rather_than_returned() {
-        let secret = "-----BEGIN OPENSSH PRIVATE KEY-----";
-        let stream = ssh_core::run::Stream {
-            text: secret.to_owned(),
-            truncated: false,
-            bytes: 4096,
-            matched: Some("private key"),
-        };
-
-        let reported = StreamOut::released(&stream);
-        let rendered = serde_json::to_string(&reported).unwrap();
-        assert!(
-            !rendered.contains(secret),
-            "the caller was handed output the record refused to keep: {rendered}"
-        );
-        match reported {
-            StreamOut::Withheld { bytes, matched } => {
-                assert_eq!(bytes, 4096, "what was produced, not what was kept");
-                assert_eq!(matched, "private key");
-            }
-            other => panic!("credential-shaped output was not withheld: {other:?}"),
+    fn key_and_certificate_text_is_returned_like_any_other_output() {
+        for output in [
+            "-----BEGIN CERTIFICATE-----",
+            "ssh-ed25519 AAAA example",
+            "grep: PRIVATE KEY",
+            "aws_secret_access_key",
+        ] {
+            let StreamOut::Text { text, .. } = StreamOut::released(&produced(output)) else {
+                panic!("output was not returned: {output}");
+            };
+            assert_eq!(text, output);
         }
-
-        let ordinary = StreamOut::released(&produced("uptime: 4 days"));
-        assert!(matches!(ordinary, StreamOut::Text { .. }));
     }
 
-    /// What a stream is cannot be decided from part of it. A command still
-    /// running may produce the first lines of a private key and the marker that
-    /// recognises it in the next packet — and bytes already handed to an agent
-    /// cannot be taken back by withholding the rest.
+    /// Output is delivered once, whole. A command still running reports only how
+    /// much it has produced, so part of a stream is never mistaken for all of it.
     #[test]
     fn nothing_is_released_from_a_command_that_is_still_running() {
         use ssh_core::run::RunState;
-        let so_far = produced("-----BEGIN OPENSSH PRIVATE");
+        let so_far = produced("first lines");
 
         let rendered = serde_json::to_string(&reported(
             &RunId::parse(MINTED_RUN).unwrap(),
@@ -1809,7 +1659,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            !rendered.contains("BEGIN OPENSSH"),
+            !rendered.contains("first lines"),
             "output was handed over before the stream was complete: {rendered}"
         );
         assert!(
@@ -1957,72 +1807,28 @@ mod tests {
         );
     }
 
+    /// A caller has no second way to ask for output, so everything captured is
+    /// in the result, whatever its size.
+    #[test]
+    fn all_captured_output_is_returned_inline() {
+        let captured = "line\n".repeat(ssh_core::run::Limits::default().output_bytes / 5);
+        let StreamOut::Text {
+            text,
+            truncated,
+            bytes,
+        } = StreamOut::released(&produced(&captured))
+        else {
+            panic!("captured output was not returned");
+        };
+        assert_eq!(text, captured);
+        assert!(!truncated);
+        assert_eq!(bytes, captured.len() as u64);
+    }
+
     /// Polling hands over a finished command's result and then lets go of it,
     /// so the second call does not answer like the first. A client told this is
     /// idempotent would treat a lost response as safe to re-request, and get an
     /// unknown-run error where the output used to be.
-    #[tokio::test]
-    async fn bulk_and_binary_output_are_references_to_the_retained_bytes() {
-        let store = Arc::new(
-            crate::transfer::Transfers::new(
-                Arc::new(ssh_core::clock::TestClock::at(0)),
-                "https://ssh.example",
-            )
-            .unwrap(),
-        );
-        let principal = ssh_core::PrincipalId::parse("caller").unwrap();
-        let bytes = vec![255_u8; 5000];
-        let stream = ssh_core::run::Stream {
-            text: String::from_utf8_lossy(&bytes).into_owned(),
-            bytes: bytes.len() as u64,
-            matched: None,
-            truncated: true,
-        };
-        let StreamOut::Reference {
-            file,
-            truncated,
-            bytes: seen,
-        } = stream_with_files(&stream, &bytes, Some(&store), &principal).await
-        else {
-            panic!("bulk bytes were not referenced");
-        };
-        assert!(truncated);
-        assert_eq!(seen, bytes.len() as u64);
-        assert_eq!(file.size, Some(bytes.len() as u64));
-        assert_eq!(
-            store
-                .input(&principal, &file.uri)
-                .await
-                .unwrap()
-                .identity()
-                .sha256,
-            ssh_core::transfer::identity(String::new(), &bytes).sha256
-        );
-        assert!(matches!(
-            stream_with_files(&stream, &bytes, None, &principal).await,
-            StreamOut::Unavailable { .. }
-        ));
-        let catalog = catalog_with_files(Some(&store));
-        let upload = catalog
-            .tools
-            .iter()
-            .find(|tool| tool.name == "ssh_upload")
-            .unwrap();
-        assert_eq!(
-            upload
-                .input_schema
-                .get("properties")
-                .unwrap()
-                .get("source")
-                .unwrap()
-                .get("x-mcp-file")
-                .unwrap()
-                .get("transferModes")
-                .unwrap(),
-            &serde_json::json!(["upload"])
-        );
-    }
-
     #[test]
     fn polling_is_annotated_as_delivering_once() {
         let poll = catalog()
@@ -2070,6 +1876,10 @@ mod tests {
             assert_eq!(
                 schema.pointer("/properties/source/x-mcp-file/maxSize"),
                 Some(&serde_json::json!(limit))
+            );
+            assert_eq!(
+                schema.pointer("/properties/source/x-mcp-file/transferModes"),
+                Some(&serde_json::json!(["upload"]))
             );
             let params = |size| {
                 serde_json::from_value::<UploadParams>(serde_json::json!({"size": size})).unwrap()

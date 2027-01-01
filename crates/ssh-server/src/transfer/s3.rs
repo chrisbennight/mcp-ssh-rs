@@ -447,7 +447,7 @@ mod tests {
             },
         };
         let protected = store
-            .destination(&owner, None)
+            .file_destination(&owner, None, false)
             .await
             .unwrap()
             .receive(&mut std::io::Cursor::new(b"output"))

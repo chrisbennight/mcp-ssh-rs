@@ -50,6 +50,13 @@ sets the transfer deadline (default 1800 seconds). See
 [file transfers](file-transfers.md) for tool arguments, gateway integration,
 storage bounds, and interrupted-write recovery.
 
+## Command output
+
+Set `MCP_SSH_OUTPUT_MAX_BYTES` to change how much is captured and returned from
+each output stream (default 16777216 bytes). See
+[command output](file-transfers.md#command-output) for memory use and the
+separate audit limit.
+
 ## Choose authentication explicitly
 
 Standalone authentication is the default for HTTP. Set
@@ -308,7 +315,7 @@ have separate labels. Current evidence remains limited by retention and restart;
 missing saved history does not disable current session controls.
 
 File operations show typed metadata, directory entries and transfer details when
-recorded. Withheld names, incomplete listings and unavailable artifact access are
+recorded. Names withheld by earlier versions, incomplete listings and unavailable artifact access are
 explicit. An operator evidence export does not grant access to an agent's file
 reference or retrieve remote file contents.
 

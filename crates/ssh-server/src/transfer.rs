@@ -175,7 +175,7 @@ pub enum TransferError {
     #[error("file reference is unavailable")]
     Unknown,
     #[error(
-        "file transfer capacity is exhausted; slots free when an earlier download or output reference has been fetched in full, when an upload using an earlier reference succeeds, or when earlier references expire, normally within five minutes"
+        "file transfer capacity is exhausted; slots free when an earlier download reference has been fetched in full, when an upload using an earlier reference succeeds, or when earlier references expire, normally within five minutes"
     )]
     Capacity,
     #[error("file size or metadata exceeds its configured limit")]
@@ -456,9 +456,9 @@ impl Transfers {
             bytes.identity(uri.to_owned()),
             bytes.reader(),
         );
-        // Only references made to upload are released here. Downloads and
-        // retained output also serve as sources, but they are still owed to
-        // the caller until it fetches them.
+        // Only references made to upload are released here. Downloads also
+        // serve as sources, but they are still owed to the caller until it
+        // fetches them.
         if !item.upload {
             return Ok(input);
         }
@@ -469,14 +469,6 @@ impl Transfers {
             .ok_or(TransferError::Unknown)?
             .to_owned();
         Ok(input.released_on_success(move || withdraw_delivered(&shared, &id)))
-    }
-
-    pub async fn destination(
-        self: &Arc<Self>,
-        owner: &PrincipalId,
-        name: Option<String>,
-    ) -> Result<Arc<dyn DownloadSink>, TransferError> {
-        self.file_destination(owner, name, false).await
     }
 
     pub(crate) async fn file_destination(
@@ -681,7 +673,7 @@ impl Transfers {
 }
 
 /// Withdraws a reference whose content has reached where it was going: an
-/// upload placed on its target, or a download or output fetched in full.
+/// upload placed on its target, or a download fetched in full.
 ///
 /// The store is a transfer buffer, so the slot goes back to its owner at the
 /// next admission. Other work still reading the same bytes keeps them charged
@@ -1184,10 +1176,10 @@ mod tests {
         let caller = owner("caller");
         let mut sinks = Vec::new();
         for _ in 0..OWNER_ITEMS {
-            sinks.push(store.destination(&caller, None).await.unwrap());
+            sinks.push(store.file_destination(&caller, None, false).await.unwrap());
         }
         assert!(matches!(
-            store.destination(&caller, None).await,
+            store.file_destination(&caller, None, false).await,
             Err(TransferError::Capacity)
         ));
         drop(sinks);
@@ -1264,13 +1256,13 @@ mod tests {
         );
     }
 
-    /// Downloads and retained output can be placed on another target, but
-    /// they are still owed to their caller, so that does not withdraw them.
+    /// Downloads can be placed on another target, but they are still owed to
+    /// their caller, so that does not withdraw them.
     #[tokio::test]
     async fn placing_a_download_elsewhere_keeps_it_for_its_caller() {
         let store = plane();
         let caller = owner("caller");
-        let sink = store.destination(&caller, None).await.unwrap();
+        let sink = store.file_destination(&caller, None, false).await.unwrap();
         let file = sink
             .receive(&mut std::io::Cursor::new(b"downloaded"))
             .await
@@ -1279,8 +1271,8 @@ mod tests {
         assert!(store.authorize_download(&caller, &file.uri).is_ok());
     }
 
-    /// A download or retained output that its caller has fetched in full gives
-    /// its slot back at once instead of holding it for the rest of its window.
+    /// A download that its caller has fetched in full gives its slot back at
+    /// once instead of holding it for the rest of its window.
     /// A fetch that ends early keeps the reference for a retry.
     #[tokio::test]
     async fn a_fully_fetched_download_returns_its_slot_before_the_window_ends() {
@@ -1291,7 +1283,7 @@ mod tests {
         let mut sinks = Vec::new();
         let mut uris = Vec::new();
         for _ in 0..OWNER_ITEMS {
-            let sink = store.destination(&caller, None).await.unwrap();
+            let sink = store.file_destination(&caller, None, false).await.unwrap();
             let file = sink
                 .receive(&mut std::io::Cursor::new(vec![7; size]))
                 .await
@@ -1300,7 +1292,7 @@ mod tests {
             uris.push(file.uri);
         }
         assert!(matches!(
-            store.destination(&caller, None).await,
+            store.file_destination(&caller, None, false).await,
             Err(TransferError::Capacity)
         ));
         let first = uris.first().unwrap();
@@ -1316,7 +1308,7 @@ mod tests {
         drop(body);
         assert!(
             matches!(
-                store.destination(&caller, None).await,
+                store.file_destination(&caller, None, false).await,
                 Err(TransferError::Capacity)
             ),
             "a fetch that ended early keeps its slot"
@@ -1339,7 +1331,7 @@ mod tests {
         assert!(store.authorize_download(&caller, first).is_err());
         assert!(store.input(&caller, first).await.is_err());
         assert!(
-            store.destination(&caller, None).await.is_ok(),
+            store.file_destination(&caller, None, false).await.is_ok(),
             "a complete fetch frees its slot for the next transfer"
         );
         drop(sinks);
@@ -1461,7 +1453,7 @@ mod tests {
         let clock = Arc::new(TestClock::at(1000));
         let store = Arc::new(Transfers::local(clock.clone(), &root).unwrap());
         let caller = owner("local");
-        let sink = store.destination(&caller, None).await.unwrap();
+        let sink = store.file_destination(&caller, None, false).await.unwrap();
         let file = sink
             .receive(&mut std::io::Cursor::new(b"local output"))
             .await
@@ -1501,7 +1493,7 @@ mod tests {
         let clock = Arc::new(TestClock::at(1000));
         let store = Arc::new(Transfers::new(clock.clone(), "https://ssh.example").unwrap());
         let caller = owner("caller");
-        let sink = store.destination(&caller, None).await.unwrap();
+        let sink = store.file_destination(&caller, None, false).await.unwrap();
         let file = sink
             .receive(&mut std::io::Cursor::new(vec![1, 2, 3]))
             .await

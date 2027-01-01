@@ -92,8 +92,8 @@ Reissuing the remote read could retrieve different content.
 Grants appear in `structuredContent` and include `method`, `url`, `headers`
 and `expires_in_seconds`. They are reusable for two minutes. Keep them out
 of logs. Object retention is independent of grant and reference expiry.
-S3 downloads occupy a staging slot until reference expiry. Command output
-and native files cannot be exported through `prepare_download`.
+S3 downloads occupy a staging slot until reference expiry. Native files
+cannot be exported through `prepare_download`.
 
 ## Local stdio references
 
@@ -108,7 +108,7 @@ links in parent directories, and snapshot the bounded bytes before review.
 The launcher owns this local authority; tool arguments cannot select another
 MCP principal.
 
-Downloads and retained output are published as private files in a service-owned
+Downloads are published as private files in a service-owned
 subdirectory. Completed staging files are renamed into place without copying their
 contents. Local staging uses the shared directory filesystem. The result carries
 a `file://` URI that the launcher can open without sending its bytes through MCP. Publication exposes the final filename
@@ -128,7 +128,7 @@ other file work and does not require a file byte channel. Results appear under
 
 A listing returns at most 128 entries within a 64 KiB result allowance and marks
 an incomplete listing as `truncated`. It has no continuation cursor; inspect a
-narrower directory when truncated. Recognized sensitive filenames are withheld.
+narrower directory when truncated.
 Metadata includes the file type, optional byte size, permission bits, and
 modification timestamp reported by the peer.
 
@@ -201,7 +201,7 @@ upload's result does not return its source. A reference whose upload fails,
 times out, waits for approval, or is refused stays usable
 until its window ends, so an investigated retry does not need the bytes sent
 again. A released reference cannot be used again or downloaded; supply the file
-again to place it on another target. Download and retained-output references
+again to place it on another target. Download references
 are not released by serving as an upload source. Instead, each native network reference is released once
 an HTTP fetch has sent all of its bytes, so a gateway that copies a result's
 file frees the slot for the next download. A fetch that fails or disconnects
@@ -247,17 +247,27 @@ Staged replacement uses bounded acknowledged writes before rename.
 See [local performance measurements](performance.md) for repeatable scheduling,
 backpressure, and polling fixtures.
 
-Completed command output is returned inline only when it is small valid UTF-8
-and not recognized as sensitive. Binary, sensitive, or larger output uses file
-references. The retained stream bytes are preserved exactly; the result still
-reports the total produced byte count and whether retention was truncated.
-Recognition of sensitive material is incomplete and is not a security boundary.
+## Command output
 
-Configure a byte channel before requesting bulk output. If the channel is
-absent or storage capacity is exhausted, the result explicitly reports that
-output is unavailable; it does not substitute a large text or base64 response.
-Do not repeat a consequential command solely to recover unavailable output.
-These references are temporary delivery, not durable artifact storage.
+Completed command output is returned inline as text and does not use a byte
+channel. Everything captured is returned. `MCP_SSH_OUTPUT_MAX_BYTES` sets how
+much is captured from each stream and defaults to 16 MiB (16777216). The result
+reports the total bytes produced and sets `truncated` when a command produced
+more than that. Bytes that are not valid UTF-8 are replaced, so inline text is
+not an exact copy of binary output.
+
+Captured output is held in memory until the result is collected, so size this
+setting with concurrent commands in mind. The audit record stores at most 1 MiB
+of text per stream and marks a shorter copy as truncated. Output is returned and
+recorded as produced; it is not checked for secrets.
+
+A gateway in front of this service must accept responses of this size. Results
+carry output as both text and structured content, and JSON escaping adds to it.
+
+For binary output or more than the limit, have the command write a file on the
+target and fetch it with `ssh_download`.
+
+## Transfer failures
 
 Transfer failures return `transfer_failed` with a bounded cause such as
 `not_found`, `too_large`, `publication_unavailable`, or `worker_stopped` for an
