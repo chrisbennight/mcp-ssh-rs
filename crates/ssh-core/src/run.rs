@@ -287,7 +287,8 @@ impl std::ops::Deref for Outcome {
 }
 
 impl Report {
-    /// What keeping this costs: output as decoded, and any directory listing.
+    /// What keeping this costs: output as decoded, any directory listing, and
+    /// a file's URI, whose length a caller can choose.
     fn held_bytes(&self) -> usize {
         let listing = match &self.info {
             Some(crate::files::FileInfo::List { entries, .. }) => {
@@ -303,6 +304,7 @@ impl Report {
             .len()
             .saturating_add(self.stderr.text.len())
             .saturating_add(listing)
+            .saturating_add(self.moved_file().map_or(0, |file| file.uri.len()))
     }
 
     pub const fn info(&self) -> Option<&crate::files::FileInfo> {
@@ -1567,6 +1569,24 @@ mod tests {
         assert!(completed.stdout.bytes > bytes.len() as u64);
         assert!(completed.stdout.truncated);
         assert_eq!(completed.stdout.text, String::from_utf8_lossy(&bytes));
+    }
+
+    #[test]
+    fn a_long_file_uri_counts_toward_what_a_result_costs() {
+        let stream = || Collected::new(0).snapshot();
+        let report = Report {
+            run: Runs::new(Limits::default()).mint_id(),
+            state: RunState::Exited { code: 0 },
+            stdout: stream(),
+            stderr: stream(),
+            file: Some(Transferred::Source(crate::action::FileIdentity {
+                uri: "/.".repeat(500),
+                bytes: 0,
+                sha256: String::new(),
+            })),
+            info: None,
+        };
+        assert_eq!(report.held_bytes(), 1000);
     }
 
     #[test]
