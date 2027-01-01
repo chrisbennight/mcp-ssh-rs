@@ -1277,6 +1277,10 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
             return Ok(self.runs.progress(run)?);
         };
         let progress = self.runs.cancel(run)?;
+        // Said now rather than after a wait for a worker.
+        self.ledger
+            .ready()
+            .map_err(MediationError::CancellationNotRecorded)?;
         let state = self.clone();
         let run = run.clone();
         own_operation(async move {
@@ -1608,6 +1612,10 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
             // A target that has already gone away is not a failure to close.
             let _ = connection.lock().await.close().await;
         }
+        // Said now rather than after a wait for a worker.
+        self.ledger
+            .ready()
+            .map_err(MediationError::SessionEndNotRecorded)?;
         self.blocking_wait(move |state| record(&state.ledger, &held))
             .await?
             .map_err(MediationError::SessionEndNotRecorded)?;
@@ -2696,6 +2704,49 @@ mod tests {
         until_term_is_sent(&bastion, &session.id, outcome.run()).await;
         release.send(()).unwrap();
         cancelling.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_known_stall_is_reported_without_waiting_for_a_worker() {
+        let boundary = Arc::new(Stalls {
+            on: |_| false,
+            entered: Mutex::new(None),
+            release: Mutex::new(std::sync::mpsc::channel().1),
+            stalled: AtomicBool::new(false),
+        });
+        let mut bastion = bastion_recording(
+            Arc::new(SystemClock::new().unwrap()),
+            Limits {
+                wait: Duration::from_millis(10),
+                ..Limits::default()
+            },
+            Some(boundary.clone()),
+        )
+        .await;
+        let session = session_for(&bastion, AccessClass::ReadOnly).await;
+        let Executed::Ran { outcome, .. } = bastion
+            .exec(&alice(), &session.id, argv(&["sleep", "2"]))
+            .await
+            .unwrap()
+        else {
+            panic!("run starts");
+        };
+        bastion.blocking_capacity = Arc::new(tokio::sync::Semaphore::new(0));
+        boundary.stalled.store(true, Ordering::SeqCst);
+
+        let (who, soon) = (alice(), Duration::from_secs(1));
+        let cancelled = bastion.cancel(&who, &session.id, outcome.run());
+        assert!(matches!(
+            tokio::time::timeout(soon, cancelled).await.unwrap(),
+            Err(MediationError::CancellationNotRecorded(_))
+        ));
+        until_term_is_sent(&bastion, &session.id, outcome.run()).await;
+        let closed = bastion.close_session(&who, &session.id);
+        assert!(matches!(
+            tokio::time::timeout(soon, closed).await.unwrap(),
+            Err(MediationError::SessionEndNotRecorded(_))
+        ));
+        assert_eq!(bastion.held_connections(), 0);
     }
 
     #[tokio::test]
