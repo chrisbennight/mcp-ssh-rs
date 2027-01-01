@@ -66,6 +66,9 @@ impl Execution {
             Self::Observed(state) => match state {
                 RunState::Running => "Running".to_owned(),
                 RunState::Exited { code } => format!("Completed · exit {code}"),
+                RunState::Signaled { signal } => {
+                    format!("Killed · signal {}", super::visible(&signal))
+                }
                 RunState::Ended => "Ended · exit status unavailable".to_owned(),
                 RunState::Refused => "Refused to start".to_owned(),
                 RunState::Indeterminate => "Outcome unknown".to_owned(),
@@ -99,6 +102,7 @@ impl Execution {
             self,
             Self::Observed(
                 RunState::Exited { code: 1.. }
+                    | RunState::Signaled { .. }
                     | RunState::Refused
                     | RunState::TransferFailed { .. }
             )
@@ -204,6 +208,15 @@ mod tests {
         );
         assert!(!Execution::EvidenceMissing.unknown());
         assert!(Execution::Observed(RunState::Indeterminate).unknown());
+    }
+
+    #[test]
+    fn a_signal_name_cannot_hide_or_reorder_the_label() {
+        let state = serde_json::json!({"outcome": {"state": "signaled", "signal": "a\u{202e}b"}});
+        assert_eq!(
+            Execution::from_completion(&state).label(),
+            "Killed · signal a\\u{202e}b"
+        );
     }
 
     #[test]

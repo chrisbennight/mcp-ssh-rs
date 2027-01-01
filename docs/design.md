@@ -78,7 +78,14 @@ Connections verify the configured host key and use the configured credential.
 A lost connection may be established again for the same session between
 commands. Reconnecting never changes accounts or replays a command whose
 outcome is unknown. Results distinguish confirmed completion, refusal to start,
-still-running work, and an unknown outcome.
+still-running work, and an unknown outcome. A signal is reported by name. A
+connection lost before the target reports an ending leaves the outcome unknown.
+
+Output is visible while a command runs. A delivered result can be read again
+until its session ends or a shared memory budget drops it, so a lost response is
+never a reason to run a command again. Unread results are not dropped to make
+room, and reading a dropped one says what happened to it. The session's owner
+can list its runs. Reading a result never executes or records it again.
 
 Commands are argument vectors quoted for the target's POSIX shell. Quoting
 preserves argument boundaries; it does not make a program or a shell payload

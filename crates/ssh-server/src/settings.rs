@@ -53,6 +53,8 @@ pub struct Settings {
     pub checksum_bytes: u64,
     /// Bytes captured from each command output stream.
     pub output_bytes: usize,
+    /// Bytes of delivered results kept for reading again.
+    pub delivered_bytes: usize,
     pub operator_header: axum::http::HeaderName,
     pub(crate) s3: Option<Arc<crate::transfer::s3::Storage>>,
     pub file_origin: Option<Url>,
@@ -122,6 +124,7 @@ impl std::fmt::Debug for Settings {
             .field("download_window", &self.download_window)
             .field("checksum_bytes", &self.checksum_bytes)
             .field("output_bytes", &self.output_bytes)
+            .field("delivered_bytes", &self.delivered_bytes)
             .field("registry", &self.registry)
             .field("bearers", &self.bearers)
             .field("proxy_bearers", &self.proxy_bearers)
@@ -147,6 +150,7 @@ impl Settings {
     pub const DEFAULT_SESSIONS_PER_PRINCIPAL: usize = 32;
     pub const CHECKSUM_BYTES_VAR: &'static str = "MCP_SSH_CHECKSUM_MAX_BYTES";
     pub const OUTPUT_BYTES_VAR: &'static str = "MCP_SSH_OUTPUT_MAX_BYTES";
+    pub const DELIVERED_BYTES_VAR: &'static str = "MCP_SSH_DELIVERED_RESULTS_MAX_BYTES";
     pub const SFTP_READ_AHEAD_VAR: &'static str = "MCP_SSH_SFTP_READ_AHEAD";
     pub const AUTH_MODE_VAR: &'static str = "MCP_SSH_AUTH_MODE";
     pub const STANDALONE_BEARER_VAR: &'static str = "MCP_SSH_BEARER";
@@ -537,9 +541,18 @@ impl Settings {
         .map_err(|_| SettingsError::Unusable {
             var: Self::OUTPUT_BYTES_VAR,
         })?;
+        let delivered_bytes = usize::try_from(positive(
+            &lookup,
+            Self::DELIVERED_BYTES_VAR,
+            Limits::default().delivered_bytes as u64,
+        )?)
+        .map_err(|_| SettingsError::Unusable {
+            var: Self::DELIVERED_BYTES_VAR,
+        })?;
         Ok(Self {
             checksum_bytes,
             output_bytes,
+            delivered_bytes,
             metrics_bearers,
             download_window,
             sessions_per_principal: usize::try_from(positive(
@@ -580,6 +593,7 @@ impl Settings {
         bounds.run.download_window = self.download_window;
         bounds.run.checksum_bytes = self.checksum_bytes;
         bounds.run.output_bytes = self.output_bytes;
+        bounds.run.delivered_bytes = self.delivered_bytes;
         bounds
     }
 }
@@ -899,6 +913,14 @@ mod tests {
             vars.insert(Settings::OUTPUT_BYTES_VAR, invalid.to_owned());
             assert!(Settings::from_lookup(read(&vars)).is_err());
         }
+    }
+
+    #[test]
+    fn the_delivered_result_budget_reaches_the_run_store() {
+        let mut vars = standalone();
+        vars.insert(Settings::DELIVERED_BYTES_VAR, "4096".to_owned());
+        let settings = Settings::from_lookup(read(&vars)).unwrap();
+        assert_eq!(settings.bounds().run.delivered_bytes, 4096);
     }
 
     #[test]

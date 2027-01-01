@@ -249,6 +249,41 @@ async fn populated() -> (Arc<DemoBastion>, SessionId) {
     (bastion, session.id)
 }
 
+/// How an agent finds a run whose `ssh_exec` response it never received.
+#[tokio::test]
+async fn progress_without_a_run_lists_the_runs_of_the_session() {
+    let (bastion, session) = populated().await;
+    let arguments = serde_json::json!({
+        "host": "demo-dns", "role": "operator", "access_class": "privileged",
+        "session": session.as_str(),
+    });
+    let listed = crate::tools::dispatch(
+        &bastion,
+        &crate::notify::Silence,
+        None,
+        &crate::mcp::AuthenticatedPrincipal::new(PrincipalId::parse("demo-agent").unwrap()),
+        rmcp::model::CallToolRequestParams::new(crate::tools::PROGRESS)
+            .with_arguments(arguments.as_object().unwrap().clone()),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(
+        listed.pointer("/runs").unwrap().as_array().unwrap().len(),
+        26
+    );
+    let newest = |field| {
+        listed
+            .pointer(&format!("/runs/0/{field}"))
+            .unwrap()
+            .as_str()
+            .unwrap()
+    };
+    assert!(newest("command").contains("check-25.example.test"));
+    assert!(ssh_core::run::RunId::parse(newest("run")).is_ok());
+}
+
 #[tokio::test]
 async fn commands_after_session_approval_are_present_in_history() {
     let (bastion, session) = populated().await;
