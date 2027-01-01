@@ -1,9 +1,9 @@
 //! Transport and output configuration validated before serving requests.
 
 use std::env::VarError;
-use std::fs::{Metadata, OpenOptions};
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -66,6 +66,37 @@ impl Sink {
     }
 }
 
+/// Ends the line an audit file was left on before writing anything after it.
+///
+/// Part of the first write rather than of opening, so that an output which
+/// cannot take it yet refuses that write and is tried again on the next.
+struct OnItsOwnLine<W> {
+    to: W,
+    unended: bool,
+}
+
+impl<W: Write> Write for OnItsOwnLine<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.unended {
+            self.to.write_all(b"\n")?;
+            self.unended = false;
+        }
+        self.to.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
+    }
+}
+
+fn last_byte(path: &Path) -> io::Result<u8> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok(last[0])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessOptions {
     pub transport: Transport,
@@ -126,6 +157,7 @@ impl ProcessOptions {
     /// Open both required outputs before any request can be admitted.
     pub fn open_outputs(&self) -> Result<Outputs, ProcessError> {
         let (audit, audit_metadata) = self.audit.open().map_err(ProcessError::Output)?;
+        let audit_bytes = audit_metadata.as_ref().map_or(0, Metadata::len);
         let (diagnostics, diagnostic_metadata) =
             self.diagnostics.open().map_err(ProcessError::Output)?;
         #[cfg(unix)]
@@ -146,6 +178,10 @@ impl ProcessOptions {
                 }
             }
         }
+        // A file that cannot be read may get a blank line, which is harmless.
+        let unended = matches!(&self.audit, Sink::File(path)
+            if audit_bytes > 0 && !matches!(last_byte(path), Ok(b'\n')));
+        let audit = Box::new(OnItsOwnLine { to: audit, unended });
         Ok(Outputs { audit, diagnostics })
     }
 }
@@ -272,5 +308,33 @@ mod tests {
             Err(ProcessError::Output(_))
         ));
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Neither a fragment nor a complete record left without its line end can
+    /// take the next record down with it.
+    #[test]
+    fn a_reopened_audit_file_starts_its_first_record_on_a_new_line() {
+        let path =
+            std::env::temp_dir().join(format!("mcp-ssh-reopened-{:x}", rand::random::<u128>()));
+        for (left, then) in [
+            (r#"{"old":"#, "{\"old\":\n{\"new\":1}\n{\"new\":2}\n"),
+            (r#"{"old":1}"#, "{\"old\":1}\n{\"new\":1}\n{\"new\":2}\n"),
+            ("{\"old\":1}\n", "{\"old\":1}\n{\"new\":1}\n{\"new\":2}\n"),
+            ("", "{\"new\":1}\n{\"new\":2}\n"),
+        ] {
+            std::fs::write(&path, left).unwrap();
+            let mut outputs = ProcessOptions {
+                transport: Transport::Stdio,
+                audit: Sink::File(path.clone()),
+                diagnostics: Sink::Stderr,
+            }
+            .open_outputs()
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
+            outputs.audit.write_all(b"{\"new\":1}\n").unwrap();
+            outputs.audit.write_all(b"{\"new\":2}\n").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), then);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }

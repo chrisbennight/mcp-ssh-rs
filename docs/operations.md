@@ -135,8 +135,10 @@ seconds the service logs a warning and refuses new work, saying why, until that
 write finishes. When a write fails, the request is refused with the system's
 reason and the error is logged; the next request tries again, so no restart is
 needed. A record cut off by a failure ends with `<incomplete audit record>` on
-its own line, which is not valid JSON. Output of a command that finishes
-meanwhile is kept and recorded when records can be written again.
+its own line, which is not valid JSON. If the service stops first, an audit file
+keeps the cut-off text as it is, and the next start puts its first record on a
+new line. Output of a command that finishes meanwhile is kept and recorded when
+records can be written again.
 
 ## Process-local audit retention
 
