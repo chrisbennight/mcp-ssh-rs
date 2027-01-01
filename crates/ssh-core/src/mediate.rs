@@ -763,9 +763,10 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
         let (session, admission) = self
             .blocking(move |state| {
                 state.authorize_action(&principal, &session, agent_intent, || {
-                    if staging_path.as_ref().is_some_and(|stage| {
-                        !overwrite || stage == &path || stage.parent() != path.parent()
-                    }) {
+                    if staging_path
+                        .as_ref()
+                        .is_some_and(|stage| !overwrite || stage == &path)
+                    {
                         return Err(MediationError::InvalidStagingPath);
                     }
                     crate::action::Action::upload_with_staging(
@@ -1737,7 +1738,7 @@ pub enum MediationError {
     #[error("the request approval was recorded, but the session approval was not activated: {0}")]
     SessionApprovalNotActivated(Box<MediationError>),
     #[error(
-        "staged replacement needs overwrite and a distinct temporary path in the destination directory"
+        "staged replacement needs overwrite and a temporary path that differs from the destination"
     )]
     InvalidStagingPath,
     #[error("the requested account access class does not match configuration")]
@@ -2654,7 +2655,7 @@ mod tests {
         for stage in [
             Some("/tmp/stage-a"),
             Some("/tmp/stage-a"),
-            Some("/tmp/stage-b"),
+            Some("/tmp/../other//stage-b"),
             None,
         ] {
             let Executed::AwaitingApproval { asked, .. } = bastion
@@ -2672,16 +2673,15 @@ mod tests {
             else {
                 panic!("review required");
             };
+            if let Some(stage) = stage {
+                assert_eq!(asked.asked().command.last().unwrap(), stage);
+            }
             ids.push(asked.asked().id.clone());
         }
         assert_eq!(ids.first(), ids.get(1));
         assert_ne!(ids.first(), ids.get(2));
         assert_ne!(ids.first(), ids.get(3));
-        for (stage, overwrite) in [
-            ("/another/stage", true),
-            ("/tmp/destination", true),
-            ("/tmp/stage-c", false),
-        ] {
+        for (stage, overwrite) in [("/tmp/destination", true), ("/tmp/stage-c", false)] {
             assert!(matches!(
                 bastion
                     .upload_with_staging_intended(

@@ -631,7 +631,7 @@ pub struct UploadArgs<T = String> {
     pub source: T,
     /// Explicitly permit replacement of an existing file. Interrupted writes may be partial.
     pub overwrite: bool,
-    /// Optional distinct temporary path in the destination directory. It is renamed over the destination, or over the file a destination link points to, which must be on the same filesystem. The new file has mode 0600. Requires overwrite and POSIX rename support. Cancellation may leave this temporary file behind.
+    /// Optional distinct temporary path on the same filesystem as the destination. It is renamed over the destination, or over the file a destination link points to. The new file has mode 0600. Requires overwrite and POSIX rename support. Cancellation may leave this temporary file behind.
     #[serde(default)]
     pub staging_path: Option<String>,
 }
@@ -651,7 +651,7 @@ pub fn catalog_with_files(files: Option<&crate::transfer::Transfers>) -> ListToo
             ToolAnnotations::new().read_only(false).destructive(false).idempotent(false).open_world(true),
         ));
         catalog.tools.push(tool::<UploadArgs, ExecResult>(
-            "ssh_upload", "Place an uploaded file reference on the SSH target. No inline or base64 content. Set overwrite explicitly. Writes through symbolic links; stdout names the file written when links led to a different path. With staging_path, the new file has mode 0600 whatever the old mode was. Success releases an uploaded reference. Unknown outcomes require investigation before retrying.",
+            "ssh_upload", "Place an uploaded file reference on the SSH target. No inline or base64 content. Set overwrite explicitly. Writes through symbolic links; stdout names the file written when its path differs from the one requested. With staging_path, the new file has mode 0600 whatever the old mode was. Success releases an uploaded reference. Unknown outcomes require investigation before retrying.",
             ToolAnnotations::new().read_only(false).destructive(true).idempotent(false).open_world(true),
         ));
     }
