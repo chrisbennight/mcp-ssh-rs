@@ -170,8 +170,10 @@ and run tracking with commands. Typed operation identity separates command and
 file approvals. Upload review binds content digest and size, remote destination,
 replacement choice, and stated intent; temporary gateway URI remapping does
 not change that identity. Target account permissions remain the containment
-boundary. SFTP path checks do not prevent a malicious target from racing its
-own filesystem. Interrupted remote writes may be partial and are not replayed.
+boundary. File operations follow symbolic links as ordinary commands do, so
+review covers the requested path, not where the target's links lead. An upload
+reports the path it wrote when that differs. Interrupted remote writes may be
+partial and are not replayed.
 
 Storage is a transfer buffer, not an archive. It reserves bounded capacity
 before transfers, validates complete uploads before use, releases an upload

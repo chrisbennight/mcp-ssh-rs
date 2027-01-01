@@ -221,7 +221,7 @@ async fn staged_writes_fill_the_window_and_wait_for_a_late_failure() {
     })
     .await
     .unwrap();
-    assert!(matches!(result, Err(crate::transfer::Failure::RemoteIo)));
+    assert!(matches!(result, Err(error) if error.cause == crate::transfer::Failure::RemoteIo));
     assert_eq!(
         input.len(),
         source.len().saturating_sub(WRITE_WINDOW.saturating_mul(3))

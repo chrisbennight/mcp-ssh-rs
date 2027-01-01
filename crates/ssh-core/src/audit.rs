@@ -1116,7 +1116,7 @@ impl<C: Clock> Ledger<C> {
                 // An upload's source is kept here even though callers are not
                 // offered it: this is the only record of which input was placed.
                 file: outcome.moved_file().cloned(),
-                info: outcome.info().cloned(),
+                info: outcome.info().map(crate::files::FileInfo::recorded),
             },
         )?;
         authorized.proof.completed.store(true, Ordering::Relaxed);

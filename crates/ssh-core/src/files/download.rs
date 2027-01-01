@@ -33,6 +33,8 @@ pub(super) struct Reader {
     requests: VecDeque<Request>,
     current: std::io::Cursor<Vec<u8>>,
     eof: bool,
+    /// Why a read failed, for the caller that handed this to a sink.
+    pub(super) failure: Option<String>,
 }
 
 impl Reader {
@@ -61,6 +63,7 @@ impl Reader {
             requests: VecDeque::new(),
             current: std::io::Cursor::new(Vec::new()),
             eof: false,
+            failure: None,
         })
     }
 
@@ -141,6 +144,7 @@ impl AsyncRead for Reader {
             Err(error) => {
                 self.eof = true;
                 self.requests.clear();
+                self.failure = Some(error.to_string());
                 Poll::Ready(Err(error))
             }
         }
@@ -176,7 +180,7 @@ async fn read_chunk(
                 bytes.extend_from_slice(&data.data);
             }
             Err(error) if super::said(&error, StatusCode::Eof) => break,
-            Err(_) => return Err(io::Error::other("SFTP read failed")),
+            Err(error) => return Err(io::Error::other(super::reason(&error))),
         }
     }
     Ok(bytes)
