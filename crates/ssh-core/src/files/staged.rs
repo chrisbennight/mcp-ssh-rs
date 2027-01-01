@@ -1,6 +1,6 @@
 //! Explicit upload replacement using the OpenSSH POSIX rename extension.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use russh_sftp::{
@@ -9,7 +9,10 @@ use russh_sftp::{
 };
 use tokio::io::AsyncReadExt as _;
 
-use super::{RemotePath, binary_stream, elsewhere, failed, said};
+use super::{
+    FileError, Progress, RemotePath, SftpError, binary_stream, failed, said, unavailable,
+    written_elsewhere,
+};
 use crate::{
     connect::Connection,
     transfer::{Failure, PreparedUpload},
@@ -25,7 +28,7 @@ pub(super) async fn write_chunks<const WINDOW: usize>(
     handle: &str,
     input: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
     chunk_bytes: usize,
-) -> Result<(), Failure> {
+) -> Result<(), FileError> {
     const {
         assert!(WINDOW > 0 && WINDOW <= WRITE_WINDOW);
     }
@@ -38,8 +41,8 @@ pub(super) async fn write_chunks<const WINDOW: usize>(
         tokio::select! {
             biased;
             reply = writes.next(), if !writes.is_empty() => {
-                if let Some(Err(_)) = reply {
-                    result = Err(Failure::RemoteIo);
+                if let Some(Err(source)) = reply {
+                    result = Err(failed("Writing the temporary file", &source));
                 }
             }
             read = input.read(&mut buffer), if !eof && result.is_ok() && writes.len() < WINDOW => {
@@ -50,7 +53,10 @@ pub(super) async fn write_chunks<const WINDOW: usize>(
                         writes.push(raw.write(handle, offset, chunk.to_vec()));
                         offset = offset.checked_add(count as u64).ok_or(Failure::TooLarge)?;
                     }
-                    Err(_) => result = Err(Failure::RemoteIo),
+                    Err(_) => result = Err(FileError {
+                        cause: Failure::RemoteIo,
+                        detail: "This service could not read the uploaded file.".to_owned(),
+                    }),
                 }
             }
         }
@@ -58,22 +64,71 @@ pub(super) async fn write_chunks<const WINDOW: usize>(
     result
 }
 
+/// Linux stops after this many links, so a longer chain is a loop.
+const MAX_LINKS: usize = 40;
+
+/// The file a path names once every link is followed.
+///
+/// A rename replaces a link rather than the file it points to, so the links
+/// have to be followed here. They are followed one at a time because targets
+/// differ in how they resolve a path whose last part does not exist yet.
+async fn end_of_links(raw: &RawSftpSession, path: &RemotePath) -> Result<String, FileError> {
+    let resolving = format!("Resolving {:?}", path.as_str());
+    let mut at = path.as_str().to_owned();
+    for _ in 0..=MAX_LINKS {
+        let (directory, name) = at.rsplit_once('/').unwrap_or_default();
+        let is_link = match raw.lstat(at.as_str()).await {
+            Ok(found) => found.attrs.is_symlink(),
+            Err(source) if said(&source, StatusCode::NoSuchFile) => false,
+            Err(source) => return Err(failed(&resolving, &source)),
+        };
+        let answer = if is_link {
+            raw.readlink(at.as_str()).await
+        } else {
+            raw.realpath(if directory.is_empty() { "/" } else { directory })
+                .await
+        };
+        let answer = answer
+            .map_err(|source| failed(&resolving, &source))?
+            .files
+            .into_iter()
+            .next()
+            .ok_or_else(|| failed(&resolving, &SftpError::UnexpectedPacket))?
+            .filename;
+        if !is_link {
+            return Ok(format!("{}/{name}", answer.trim_end_matches('/')));
+        }
+        at = if answer.starts_with('/') {
+            answer
+        } else {
+            format!("{directory}/{answer}")
+        };
+    }
+    Err(FileError {
+        cause: Failure::RemoteIo,
+        detail: format!("{resolving} failed; there are too many levels of symbolic links."),
+    })
+}
+
 pub(super) async fn upload(
     connection: &Connection,
     path: &RemotePath,
     stage: &RemotePath,
     input: &mut PreparedUpload,
-    replacement: &AtomicBool,
-) -> Result<(), Failure> {
+    progress: &Progress,
+) -> Result<Option<String>, FileError> {
     let mut raw = RawSftpSession::new(binary_stream(connection).await?);
-    let version = raw.init().await.map_err(|_| Failure::SftpUnavailable)?;
+    let version = raw.init().await.map_err(|source| unavailable(&source))?;
     if !version
         .extensions
         .get("posix-rename@openssh.com")
         .is_some_and(|version| version == "1")
     {
         let _ = raw.close_session();
-        return Err(Failure::UnsupportedOperation);
+        return Err(FileError {
+            cause: Failure::UnsupportedOperation,
+            detail: "Staged replacement needs the posix-rename@openssh.com extension.".to_owned(),
+        });
     }
     let mut chunk_bytes = 64_u64 << 10;
     let mut packet_bytes = None;
@@ -83,7 +138,9 @@ pub(super) async fn upload(
         .is_some_and(|version| version == "1")
     {
         let limits = russh_sftp::client::rawsession::Limits::from(
-            raw.limits().await.map_err(|_| Failure::RemoteIo)?,
+            raw.limits()
+                .await
+                .map_err(|source| failed("Reading the SFTP limits", &source))?,
         );
         if let Some(write_len) = limits.write_len {
             chunk_bytes = chunk_bytes.min(write_len);
@@ -92,28 +149,9 @@ pub(super) async fn upload(
         raw.set_limits(limits);
     }
     let result = async {
-        let resolved = raw
-            .realpath(path.parent())
-            .await
-            .map_err(|source| failed(path, &source))?;
-        if resolved
-            .files
-            .first()
-            .is_none_or(|file| file.filename != path.parent())
-        {
-            return Err(elsewhere(path).into());
-        }
-        for checked in [path, stage] {
-            match raw.lstat(checked.as_str()).await {
-                Ok(attributes) if attributes.attrs.is_symlink() => {
-                    return Err(elsewhere(checked).into());
-                }
-                Ok(_) => {}
-                Err(source) if said(&source, StatusCode::NoSuchFile) => {}
-                Err(source) => return Err(failed(checked, &source).into()),
-            }
-        }
-        let handle = raw
+        let destination = end_of_links(&raw, path).await?;
+        progress.writing.store(true, Ordering::Release);
+        let opened = raw
             .open(
                 stage.as_str(),
                 OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
@@ -122,9 +160,23 @@ pub(super) async fn upload(
                     ..FileAttributes::empty()
                 },
             )
-            .await
-            .map_err(|source| failed(stage, &source))?
-            .handle;
+            .await;
+        let handle = match opened {
+            Ok(opened) => opened.handle,
+            Err(source) => {
+                let mut error = failed(
+                    &format!("Creating the temporary file {:?}", stage.as_str()),
+                    &source,
+                );
+                if matches!(source, SftpError::Status(_)) {
+                    progress.writing.store(false, Ordering::Release);
+                    if error.cause == Failure::RemoteIo && raw.lstat(stage.as_str()).await.is_ok() {
+                        error.cause = Failure::AlreadyExists;
+                    }
+                }
+                return Err(error);
+            }
+        };
         let written = async {
             if let Some(packet_bytes) = packet_bytes {
                 chunk_bytes = chunk_bytes.min(
@@ -134,11 +186,13 @@ pub(super) async fn upload(
                 );
             }
             if chunk_bytes == 0 {
-                return Err(Failure::UnsupportedOperation);
+                return Err(Failure::UnsupportedOperation.into());
             }
             write_chunks::<WRITE_WINDOW>(&raw, &handle, input.reader(), chunk_bytes as usize)
                 .await?;
-            raw.close(handle).await.map_err(|_| Failure::RemoteIo)?;
+            raw.close(handle)
+                .await
+                .map_err(|source| failed("Closing the temporary file", &source))?;
             #[derive(serde::Serialize)]
             struct Rename<'a> {
                 oldpath: &'a str,
@@ -146,39 +200,53 @@ pub(super) async fn upload(
             }
             let request = russh_sftp::ser::to_bytes(&Rename {
                 oldpath: stage.as_str(),
-                newpath: path.as_str(),
+                newpath: &destination,
             })
             .map_err(|_| Failure::RemoteIo)?;
             // Retained by the supervisor even if this future is interrupted
             // after the request crosses the wire but before its reply arrives.
-            replacement.store(true, Ordering::Release);
-            match raw
+            progress.replacing.store(true, Ordering::Release);
+            let replacing = format!("Renaming {:?} to {destination:?}", stage.as_str());
+            let source = match raw
                 .extended("posix-rename@openssh.com", request.to_vec())
                 .await
             {
-                Ok(Packet::Status(status)) if status.status_code == StatusCode::Ok => Ok(()),
-                Ok(Packet::Status(_)) => {
-                    replacement.store(false, Ordering::Release);
-                    Err(Failure::RemoteIo)
+                Ok(Packet::Status(status)) if status.status_code == StatusCode::Ok => {
+                    return Ok(());
                 }
-                Ok(_) | Err(_) => Err(Failure::ReplacementUnknown),
-            }
+                Ok(Packet::Status(status)) => {
+                    progress.replacing.store(false, Ordering::Release);
+                    return Err(failed(&replacing, &SftpError::Status(status)));
+                }
+                Ok(_) => SftpError::UnexpectedPacket,
+                Err(source) => source,
+            };
+            Err(FileError {
+                cause: Failure::ReplacementUnknown,
+                ..failed(&replacing, &source)
+            })
         }
         .await;
-        if let Err(cause) = written {
-            if cause == Failure::ReplacementUnknown {
-                return Err(cause);
+        if let Err(error) = written {
+            if error.cause == Failure::ReplacementUnknown {
+                return Err(error);
             }
-            if raw.remove(stage.as_str()).await.is_err() {
+            if let Err(source) = raw.remove(stage.as_str()).await {
                 tracing::warn!(
-                    cause = cause.code(),
+                    cause = error.cause.code(),
                     "staged upload failed and temporary file cleanup was not confirmed"
                 );
-                return Err(Failure::StagingCleanupFailed);
+                let removing = format!("Removing {:?}", stage.as_str());
+                return Err(FileError {
+                    cause: Failure::StagingCleanupFailed,
+                    detail: format!("{error} {}", failed(&removing, &source).detail),
+                });
             }
-            return Err(cause);
+            // The destination was not replaced and the temporary file is gone.
+            progress.writing.store(false, Ordering::Release);
+            return Err(error);
         }
-        Ok(())
+        Ok(written_elsewhere(path, &destination))
     }
     .await;
     let _ = raw.close_session();

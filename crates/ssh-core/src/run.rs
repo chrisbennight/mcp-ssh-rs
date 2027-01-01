@@ -717,10 +717,11 @@ impl Runs {
         let download_window = self.limits.download_window;
         let transfer_bytes = Arc::clone(&live.transfer_bytes);
         let checksum_bytes = self.limits.checksum_bytes;
+        let listing_bytes = self.limits.output_bytes;
         let metrics = Arc::clone(&self.metrics);
         tokio::spawn(async move {
-            let replacement = Arc::new(AtomicBool::new(false));
-            let attempted = Arc::clone(&replacement);
+            let progress = Arc::new(crate::files::Progress::default());
+            let uploading = Arc::clone(&progress);
             let work = async move {
                 match (operation, payload) {
                     (Operation::Download { path }, Payload::Download(sink)) => {
@@ -746,16 +747,16 @@ impl Runs {
                         Payload::Upload(input),
                     ) => {
                         let mut input = input.counted(transfer_bytes);
-                        crate::files::upload_with_staging(
+                        let note = crate::files::upload_with_staging(
                             &connection,
                             &path,
                             &mut input,
                             overwrite,
                             staging_path.as_ref(),
-                            &attempted,
+                            &uploading,
                         )
                         .await?;
-                        Ok(Moved::Uploaded(input))
+                        Ok(Moved::Uploaded(input, note))
                     }
                     (Operation::FileInfo { path, operation }, Payload::FileInfo) => {
                         crate::files::inspect(
@@ -763,6 +764,7 @@ impl Runs {
                             &path,
                             operation,
                             checksum_bytes,
+                            listing_bytes,
                             download_window,
                             transfer_bytes,
                         )
@@ -780,28 +782,29 @@ impl Runs {
                 async move {
                     tokio::select! {
                         biased;
-                        () = cancellation_requested(&cancelling) => Err(Failure::Cancelled),
+                        () = cancellation_requested(&cancelling) => Err(Failure::Cancelled.into()),
                         result = work => result,
                     }
                 },
                 transfer_timeout,
             )
             .await;
-            let cancelled = matches!(&result, Err(Failure::Cancelled));
+            let cancelled = matches!(&result, Err(error) if error.cause == Failure::Cancelled);
             let result = result
-                .map_err(|cause| {
-                    if replacement.load(Ordering::Acquire) {
-                        Failure::ReplacementUnknown
-                    } else {
-                        cause
+                .map_err(|mut error| {
+                    if progress.replacing.load(Ordering::Acquire) {
+                        error.cause = Failure::ReplacementUnknown;
                     }
+                    error
                 })
                 .map(|moved| match moved {
-                    Moved::Downloaded(file) => (Some(Transferred::Output(file)), None),
-                    Moved::Uploaded(input) => (Some(Transferred::Source(input.succeeded())), None),
-                    Moved::Inspected(info) => (None, Some(info)),
+                    Moved::Downloaded(file) => (Some(Transferred::Output(file)), None, None),
+                    Moved::Uploaded(input, note) => {
+                        (Some(Transferred::Source(input.succeeded())), None, note)
+                    }
+                    Moved::Inspected(info) => (None, Some(info), None),
                 });
-            if let Ok((Some(Transferred::Output(file) | Transferred::Source(file)), _)) = &result {
+            if let Ok((Some(Transferred::Output(file) | Transferred::Source(file)), ..)) = &result {
                 metrics.transfer_completed(is_upload, file.bytes);
             }
             {
@@ -810,22 +813,23 @@ impl Runs {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 match result {
-                    Ok((file, info)) => {
+                    Ok((file, info, note)) => {
+                        record.stdout.push(note.unwrap_or_default().as_bytes());
                         record.file = file;
                         record.info = info;
                         record.state = RunState::Exited { code: 0 };
                     }
-                    Err(cause) => {
+                    Err(error) => {
                         if cancelled {
                             live.cancellation.store(4, Ordering::Release);
                         }
+                        let partial = progress.writing.load(Ordering::Acquire);
                         record.state = RunState::TransferFailed {
-                            cause,
-                            remote_write_may_be_partial: is_upload
-                                && cause != Failure::UnsupportedOperation,
+                            cause: error.cause,
+                            remote_write_may_be_partial: partial,
                         };
-                        record.stderr.push(cause.message().as_bytes());
-                        if is_upload && cause != Failure::UnsupportedOperation {
+                        record.stderr.push(error.to_string().as_bytes());
+                        if partial {
                             record.stderr.push(
                                 b" A remote write may be partial; do not automatically retry.",
                             );
@@ -1426,15 +1430,16 @@ async fn announce(
 enum Moved {
     Downloaded(crate::action::FileIdentity),
     Inspected(crate::files::FileInfo),
-    Uploaded(crate::transfer::PreparedUpload),
+    /// With what to tell the caller about where the bytes went, if anything.
+    Uploaded(crate::transfer::PreparedUpload, Option<String>),
 }
 
 /// Own the worker until it has stopped, including timeout and task failure.
 /// Dropping a join handle alone would leave timed-out remote work running.
 async fn supervise_transfer<T: Send + 'static>(
-    work: impl std::future::Future<Output = Result<T, crate::transfer::Failure>> + Send + 'static,
+    work: impl std::future::Future<Output = Result<T, crate::files::FileError>> + Send + 'static,
     timeout: Duration,
-) -> Result<T, crate::transfer::Failure> {
+) -> Result<T, crate::files::FileError> {
     use crate::transfer::Failure;
     let mut workers = tokio::task::JoinSet::new();
     workers.spawn(work);
@@ -1444,11 +1449,11 @@ async fn supervise_transfer<T: Send + 'static>(
             // A panic payload can contain target or storage data. Only the
             // bounded failure category belongs in logs and caller responses.
             tracing::error!("transfer worker ended unexpectedly");
-            Err(Failure::WorkerStopped)
+            Err(Failure::WorkerStopped.into())
         }
         Err(_) => {
             workers.shutdown().await;
-            Err(Failure::TimedOut)
+            Err(Failure::TimedOut.into())
         }
     }
 }
@@ -1681,14 +1686,14 @@ mod tests {
         let result = supervise_transfer::<()>(
             async move {
                 tokio::select! {
-                    () = cancellation_requested(&live) => Err(crate::transfer::Failure::Cancelled),
+                    () = cancellation_requested(&live) => Err(crate::transfer::Failure::Cancelled.into()),
                     result = std::future::pending() => result,
                 }
             },
             Duration::from_secs(1),
         )
         .await;
-        assert_eq!(result, Err(crate::transfer::Failure::Cancelled));
+        assert_eq!(result, Err(crate::transfer::Failure::Cancelled.into()));
     }
 
     #[tokio::test]
@@ -1700,7 +1705,7 @@ mod tests {
                 Duration::from_secs(1)
             )
             .await,
-            Err(Failure::WorkerStopped)
+            Err(Failure::WorkerStopped.into())
         );
         let (dropped, observed) = tokio::sync::oneshot::channel();
         struct Guard(Option<tokio::sync::oneshot::Sender<()>>);
@@ -1720,7 +1725,7 @@ mod tests {
             Duration::from_millis(10),
         )
         .await;
-        assert_eq!(result, Err(Failure::TimedOut));
+        assert_eq!(result, Err(Failure::TimedOut.into()));
         assert!(
             observed.await.is_ok(),
             "timeout returned before worker resources were released"

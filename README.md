@@ -49,7 +49,7 @@ references, streaming through disk storage with a configurable 2 GB default file
 limit. Clients can also use temporary S3 links for ordinary files.
 [Set up file transfers](docs/file-transfers.md).
 
-**Inspect remote files.** Read metadata, list a bounded directory, or calculate a
+**Inspect remote files.** Read metadata, list a directory, or calculate a
 checksum without returning file contents. Uploads can request staged replacement
 when the SFTP peer supports it. [File operations](docs/file-transfers.md#metadata-listings-and-checksums).
 

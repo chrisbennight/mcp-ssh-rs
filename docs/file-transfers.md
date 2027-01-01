@@ -12,6 +12,14 @@ Uploads also require `source` and an explicit `overwrite` boolean. With
 existing file is truncated and replaced. Target account permissions still
 control access; the service does not change ownership, modes, or confinement.
 
+File tools follow symbolic links, in any part of the path, as ordinary commands
+do. An upload with `overwrite=true` writes to the file a link points to and
+leaves the link in place. If that file is missing, it is created, as shell
+redirection would. With `overwrite=false`, a link counts as an existing file
+even if it points to nothing. When links lead an upload to a different path, the
+result's `stdout` names the file written. A loop of links fails. Review and the
+audit record's request show the path as requested, not where links lead.
+
 Optional human review applies by account, exactly as for commands. An upload
 approval binds the destination, byte count, SHA-256 content digest, replacement
 choice, and stated intent. A gateway may remap an unchanged upload to a new
@@ -126,9 +134,11 @@ intent, and absolute remote path. It uses the same review and run workflow as
 other file work and does not require a file byte channel. Results appear under
 `info` when the run completes; poll a still-running operation.
 
-A listing returns at most 128 entries within a 64 KiB result allowance and marks
-an incomplete listing as `truncated`. It has no continuation cursor; inspect a
-narrower directory when truncated.
+`stat` and `checksum` describe the file a link points to. A listing describes
+each link in the directory as a `symlink` rather than following it. A listing
+has no limit on the number of entries. If its encoded entries exceed
+`MCP_SSH_OUTPUT_MAX_BYTES`, it stops there and sets `truncated`. The audit
+record keeps at most 64 KiB of a listing and marks a shorter copy as truncated.
 Metadata includes the file type, optional byte size, permission bits, and
 modification timestamp reported by the peer.
 
@@ -152,9 +162,12 @@ Staged uploads allow up to eight outstanding writes of at most 64 KiB each
 (512 KiB of scheduled data). Peer limits can reduce the chunk size. The service
 waits for every write and the close acknowledgement before requesting replacement.
 The new file requests mode 0600 and does not preserve the previous file's mode
-or ownership. This provides the peer's POSIX rename visibility semantics, not
-an fsync or crash-durability guarantee. Uploads without `staging_path` keep the
-ordinary direct-write behavior.
+or ownership. If the destination is a link, the file it points to is replaced
+and the link stays. The temporary file is still created at `staging_path`, and a
+rename cannot cross filesystems, so if the link leads to another filesystem, use
+the real destination path instead. This provides the peer's POSIX rename
+visibility semantics, not an fsync or crash-durability guarantee. Uploads
+without `staging_path` keep the ordinary direct-write behavior.
 
 Cancellation, a deadline, or connection loss can leave the named temporary
 file. A lost rename acknowledgement, including cancellation or a deadline during
@@ -275,8 +288,11 @@ target and fetch it with `ssh_download`.
 ## Transfer failures
 
 Transfer failures return `transfer_failed` with a bounded cause such as
-`not_found`, `too_large`, `publication_unavailable`, or `worker_stopped` for an
-unexpectedly terminated transfer worker. The same cause remains
-available when polling. `remote_write_may_be_partial` distinguishes a failed
-download from an upload whose target may already have changed; investigate
-such writes before retrying. Raw storage and SFTP error text is not returned.
+`not_found`, `already_exists`, `too_large`, `publication_unavailable`, or
+`worker_stopped` for an unexpectedly terminated transfer worker. The same cause
+remains available when polling. `remote_write_may_be_partial` is true only when
+an upload may have started writing and may have left something behind;
+investigate such writes before retrying. `why` names the step that failed and
+quotes the target's own reason, shortened to 4096 bytes. Many SFTP servers,
+including OpenSSH, report conditions such as a full disk only as `Failure`. Raw
+errors from this service's own storage are not returned.
