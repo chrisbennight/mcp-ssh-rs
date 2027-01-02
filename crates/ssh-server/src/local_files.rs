@@ -121,7 +121,7 @@ impl LocalFiles {
         let disk = crate::disk::allocate(staging, Some(permit), false).await?;
         let snapshot = crate::disk::receive(disk, &mut source, limit)
             .await
-            .map_err(|error| std::io::Error::other(error.message()))?;
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
         Ok(PreparedUpload::from_reader(
             snapshot.identity(uri.to_owned()),
             snapshot.reader(),
@@ -129,16 +129,21 @@ impl LocalFiles {
     }
 
     fn open_input(&self, uri: &str) -> std::io::Result<File> {
-        let uri = url::Url::parse(uri).map_err(|_| std::io::Error::other("invalid file URI"))?;
+        let uri = url::Url::parse(uri)
+            .map_err(|error| std::io::Error::other(format!("invalid file URI: {error}")))?;
         if uri.scheme() != "file" || uri.query().is_some() || uri.fragment().is_some() {
             return Err(std::io::Error::other("a local file URI is required"));
         }
         let path = uri
             .to_file_path()
             .map_err(|()| std::io::Error::other("invalid local file URI"))?;
-        let relative = path
-            .strip_prefix(&self.root)
-            .map_err(|_| std::io::Error::other("file is outside the shared directory"))?;
+        let relative = path.strip_prefix(&self.root).map_err(|_| {
+            std::io::Error::other(format!(
+                "{} is outside the shared directory {}",
+                path.display(),
+                self.root.display()
+            ))
+        })?;
         let mut components = relative.components().peekable();
         let mut file = self.root_fd.try_clone()?;
         while let Some(component) = components.next() {

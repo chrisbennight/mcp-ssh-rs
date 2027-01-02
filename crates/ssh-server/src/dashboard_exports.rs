@@ -137,7 +137,7 @@ pub(crate) async fn export_view(Query(request): Query<ViewRequest>) -> Response 
         ),
         Err(error) => {
             tracing::error!(%error,"view definition could not be rendered");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
         }
     }
 }
@@ -232,6 +232,7 @@ where
     let mut operations = Vec::new();
     let mut seen = HashSet::new();
     let mut coverage = Vec::new();
+    let mut last_notice = String::new();
     let mut charge = 65_536usize;
     let mut limited = false;
     let mut incomplete = false;
@@ -251,12 +252,14 @@ where
         .await;
         let page = match result {
             Ok(Ok(page)) => page,
-            _ => {
+            failed => {
+                let why = match failed {
+                    Ok(Err(why)) => why.to_string(),
+                    _ => "the 15-second deadline was reached".to_owned(),
+                };
                 incomplete = true;
-                coverage.push(
-                    "Preparation stopped because a source read failed or the deadline was reached."
-                        .to_owned(),
-                );
+                last_notice = format!("Preparation stopped: {why}.");
+                coverage.push(last_notice.clone());
                 break;
             }
         };
@@ -276,7 +279,12 @@ where
             }
         }
         incomplete |= !page.available || page.limited;
-        coverage.push(page.notice.clone());
+        let file_notice = page
+            .notice_without_output
+            .filter(|_| !request.output)
+            .unwrap_or_else(|| page.notice.clone());
+        coverage.push(file_notice);
+        last_notice = page.notice;
         continuation = page.next_url;
         for mut row in page.operations {
             if !seen.insert(row.id.clone()) {
@@ -293,7 +301,7 @@ where
                 Ok(bytes) => bytes,
                 Err(error) => {
                     tracing::error!(%error,"operation evidence could not be rendered");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
                 }
             };
             if operations.len() >= MAX_OPERATIONS || charge.saturating_add(bytes.len()) > MAX_BYTES
@@ -320,7 +328,12 @@ where
         query = next;
     }
     if source.is_empty() || operations.is_empty() && incomplete {
-        return (StatusCode::SERVICE_UNAVAILABLE,"Export failed because the evidence source could not complete the query. Narrow the range or retry.").into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "Export failed because the evidence source could not complete the query. {last_notice} Narrow the range or retry."
+            ),
+        ).into_response();
     }
     let exported = operations
         .iter()
@@ -382,7 +395,7 @@ where
             .into_response(),
         Err(error) => {
             tracing::error!(%error,"evidence export could not be rendered");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
         }
     }
 }

@@ -295,6 +295,6 @@ Transfer failures return `transfer_failed` with a bounded cause such as
 remains available when polling. `remote_write_may_be_partial` is true only when
 an upload may have started writing and may have left something behind;
 investigate such writes before retrying. `why` names the step that failed and
-quotes the target's own reason, shortened to 4096 bytes. Many SFTP servers,
-including OpenSSH, report conditions such as a full disk only as `Failure`. Raw
-errors from this service's own storage are not returned.
+gives the reason from the target or from this service's own storage. Many SFTP
+servers, including OpenSSH, report conditions such as a full disk only as
+`Failure`.

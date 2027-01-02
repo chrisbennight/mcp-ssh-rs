@@ -180,8 +180,9 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> ServerHandler for SshMcp
         let params = request.params.unwrap_or_else(|| serde_json::json!({}));
         let value = match request.method.as_str() {
             crate::transfer::AUTHORIZE_UPLOAD => {
-                let params = serde_json::from_value(params)
-                    .map_err(|_| McpError::invalid_params("invalid upload options", None))?;
+                let params = serde_json::from_value(params).map_err(|error| {
+                    McpError::invalid_params(format!("invalid upload options: {error}"), None)
+                })?;
                 serde_json::to_value(
                     store
                         .authorize_upload(principal, params)
@@ -197,8 +198,9 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> ServerHandler for SshMcp
                     #[serde(rename = "_meta")]
                     _meta: Option<serde_json::Value>,
                 }
-                let params: DownloadParams = serde_json::from_value(params)
-                    .map_err(|_| McpError::invalid_params("invalid download options", None))?;
+                let params: DownloadParams = serde_json::from_value(params).map_err(|error| {
+                    McpError::invalid_params(format!("invalid download options: {error}"), None)
+                })?;
                 serde_json::to_value(
                     store
                         .authorize_download(principal, &params.uri)
@@ -208,12 +210,17 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> ServerHandler for SshMcp
             _ => {
                 return Err(McpError::new(
                     rmcp::model::ErrorCode::METHOD_NOT_FOUND,
-                    "unknown method",
+                    format!("unknown method {}", request.method),
                     None,
                 ));
             }
         }
-        .map_err(|_| McpError::internal_error("could not encode file authorization", None))?;
+        .map_err(|error| {
+            McpError::internal_error(
+                format!("could not encode file authorization: {error}"),
+                None,
+            )
+        })?;
         Ok(CustomResult::new(value))
     }
 

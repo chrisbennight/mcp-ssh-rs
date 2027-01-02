@@ -7,6 +7,7 @@ use nix::unistd::{UnlinkatFlags, unlinkat};
 use sha2::{Digest as _, Sha256};
 use ssh_core::{
     action::FileIdentity,
+    files::FileError,
     transfer::{Failure, Reader},
 };
 use std::{fs::File, io, os::unix::fs::FileExt as _, path::Path, sync::Arc};
@@ -74,7 +75,13 @@ pub async fn receive(
     disk: Arc<DiskFile>,
     reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
     limit: u64,
-) -> Result<Arc<Snapshot>, Failure> {
+) -> Result<Arc<Snapshot>, FileError> {
+    let not_stored = |error: &dyn std::fmt::Display| {
+        FileError::new(
+            Failure::PublicationUnavailable,
+            format!("Writing to staging storage failed: {error}."),
+        )
+    };
     let mut size = 0_u64;
     let mut digest = Sha256::new();
     let mut buffer = vec![0; CHUNK];
@@ -84,14 +91,21 @@ pub async fn receive(
             let count = reader
                 .read(buffer.get_mut(filled..).ok_or(Failure::RemoteIo)?)
                 .await
-                .map_err(|_| Failure::RemoteIo)?;
+                .map_err(|error| {
+                    FileError::new(
+                        Failure::RemoteIo,
+                        format!("Reading the source failed: {error}."),
+                    )
+                })?;
             if count == 0 {
                 break;
             }
             filled = filled.checked_add(count).ok_or(Failure::TooLarge)?;
             size.checked_add(filled as u64)
                 .filter(|size| *size <= limit)
-                .ok_or(Failure::TooLarge)?;
+                .ok_or_else(|| {
+                    FileError::new(Failure::TooLarge, format!("The limit is {limit} bytes."))
+                })?;
         }
         if filled == 0 {
             break;
@@ -110,8 +124,8 @@ pub async fn receive(
             Ok::<_, io::Error>(buffer)
         })
         .await
-        .map_err(|_| Failure::PublicationUnavailable)?
-        .map_err(|_| Failure::PublicationUnavailable)?;
+        .map_err(|error| not_stored(&error))?
+        .map_err(|error| not_stored(&error))?;
         size = next;
         if filled < CHUNK {
             break;
@@ -229,7 +243,7 @@ mod tests {
         let disk = allocate(directory, None, false).await.unwrap();
         assert!(matches!(
             receive(disk, &mut std::io::Cursor::new(b"too large"), 8).await,
-            Err(Failure::TooLarge)
+            Err(error) if error.to_string().contains("The limit is 8 bytes")
         ));
     }
 
@@ -328,7 +342,7 @@ mod tests {
         });
         assert!(matches!(
             receive(disk, &mut std::io::Cursor::new(b"data"), 100).await,
-            Err(Failure::PublicationUnavailable)
+            Err(error) if error.to_string().contains("No space left on device")
         ));
     }
 }

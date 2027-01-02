@@ -280,10 +280,10 @@ where
             Ok(html) => ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response(),
             Err(error) => {
                 tracing::error!(%error, "review could not be rendered");
-                state_unavailable()
+                state_unavailable(&error)
             }
         },
-        Err(_) => state_unavailable(),
+        Err(why) => state_unavailable(&why),
     }
 }
 

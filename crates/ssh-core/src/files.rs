@@ -330,13 +330,22 @@ pub(crate) async fn download(
             .handle;
         let mut reader =
             download::Reader::new(Arc::clone(&sftp), handle, chunk_bytes, window.requests())
-                .map_err(|_| Failure::RemoteIo)?;
+                .map_err(|source| {
+                    FileError::new(
+                        Failure::RemoteIo,
+                        format!(
+                            "Reading {:?} could not start: {source}; {chunk_bytes} bytes per read, {} reads at once.",
+                            path.as_str(),
+                            window.requests()
+                        ),
+                    )
+                })?;
         let received = sink.receive(&mut reader).await;
         // The sink only learns that its stream broke. The reader knows why.
         let received = received.map_err(|error| match reader.failure.take() {
             Some(reason) => FileError {
-                cause: error.cause,
                 detail: format!("Reading {:?} failed; {reason}.", path.as_str()),
+                cause: error.cause,
             },
             None => error,
         });
@@ -439,7 +448,7 @@ async fn upload(
                 .reader()
                 .read(&mut buffer)
                 .await
-                .map_err(|_| unreadable_source())?;
+                .map_err(|source| unreadable_source(&source))?;
             if count == 0 {
                 break;
             }
@@ -450,15 +459,17 @@ async fn upload(
         Ok(note)
     }
     .await;
-    let _ = sftp.close().await;
+    if let Err(error) = sftp.close().await {
+        tracing::debug!(%error, "an SFTP session could not be closed");
+    }
     result
 }
 
 /// The upload's own bytes could not be read, which the target had no part in.
-fn unreadable_source() -> FileError {
+fn unreadable_source(source: &io::Error) -> FileError {
     FileError {
         cause: Failure::RemoteIo,
-        detail: "This service could not read the uploaded file.".to_owned(),
+        detail: format!("This service could not read the uploaded file: {source}."),
     }
 }
 
@@ -1260,7 +1271,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error, unreadable_source());
+        assert!(
+            error.to_string().contains("private storage"),
+            "the reason is missing: {error}"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1584,7 +1598,6 @@ mod tests {
                 assert_eq!(progress.transfer_bytes_read, 5);
             }
             assert!(outcome.file().is_none());
-            assert!(!outcome.stderr().text.contains("private storage"));
             let later = runs.wait(outcome.run(), Duration::ZERO).await.unwrap();
             assert_eq!(later.state(), outcome.state());
             tokio::time::timeout(Duration::from_secs(1), async {

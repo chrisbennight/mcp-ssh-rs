@@ -705,7 +705,12 @@ fn wire_event_name(event: &serde_json::Value) -> &str {
 
 fn wire_summary(event: &serde_json::Value) -> String {
     if event.is_string() {
-        return "This saved record does not match the audit format, so its contents could not be interpreted. Its saved text is shown.".to_owned();
+        return format!(
+            "This saved record does not match the audit format, so its contents could not be interpreted: {}. Its saved text is shown.",
+            visible(&audit_history::unreadable_because(
+                event.as_str().unwrap_or_default()
+            ))
+        );
     }
     match wire_event_name(event) {
         "session_approval_granted" => format!(
@@ -1335,7 +1340,9 @@ fn render_operations(page: OperationsPage) -> Response {
             tracing::error!(%why, "an operations page could not be rendered");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                message_html("The operations page could not be rendered."),
+                message_html(&format!(
+                    "The operations page could not be rendered: {why}."
+                )),
             )
                 .into_response()
         }
@@ -1353,10 +1360,11 @@ fn message_html(message: &str) -> Html<String> {
         Ok(html) => Html(html),
         Err(why) => {
             tracing::error!(%why, "a dashboard message could not be rendered");
-            Html(
-                "<p>The dashboard could not be rendered. Return to the review queue.</p>"
-                    .to_owned(),
-            )
+            Html(format!(
+                "<p>The dashboard could not be rendered: {}. Return to the review queue.</p>",
+                askama::filters::escape(&why.to_string(), askama::filters::Html)
+                    .map_or_else(|error| error.to_string(), |text| text.to_string())
+            ))
         }
     }
 }
@@ -1470,10 +1478,10 @@ async fn brand_asset(Path(name): Path<String>) -> Response {
         .into_response()
 }
 
-fn state_unavailable() -> Response {
+fn state_unavailable(why: &dyn std::fmt::Display) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        message_html("Service state is busy. Try again shortly."),
+        message_html(&format!("Service state could not be read: {why}.")),
     )
         .into_response()
 }
@@ -1540,7 +1548,7 @@ where
         .await
     {
         Ok(inventory) => inventory,
-        Err(_) => return state_unavailable(),
+        Err(why) => return state_unavailable(&why),
     };
     let mut page = OperationsPage::new(operator.0, "Hosts");
     page.inventory_active = true;
@@ -1616,7 +1624,7 @@ where
         .await
     {
         Ok(sessions) => sessions,
-        Err(_) => return state_unavailable(),
+        Err(why) => return state_unavailable(&why),
     };
     let mut page = OperationsPage::new(operator.0, "Sessions");
     page.sessions_active = true;
@@ -1845,7 +1853,7 @@ where
             .await
         {
             Ok(output) => output,
-            Err(_) => return state_unavailable(),
+            Err(why) => return state_unavailable(&why),
         };
         match output.as_deref().map(current_entry).transpose() {
             Ok(Some(entry)) => {
@@ -1858,10 +1866,11 @@ where
                 page.verification_ok = false;
                 page.source_notice = "This output is no longer held by the service. Check Saved history for a collected copy.".to_owned();
             }
-            Err(_) => {
+            Err(why) => {
+                tracing::error!(%why, "held command output could not be read");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    message_html("Could not read the command output."),
+                    message_html(&format!("Could not read the command output: {why}.")),
                 )
                     .into_response();
             }
@@ -1920,7 +1929,8 @@ where
             page.verification_ok = false;
             page.verification = "History unavailable".to_owned();
             page.source_notice = format!(
-                "This output could not be read: {why}. Try Current service for a copy still held by this service."
+                "This output could not be read: {}. Try Current service for a copy still held by this service.",
+                visible(&why.to_string())
             );
         }
     }
@@ -2016,7 +2026,10 @@ where
                 (
                     Vec::new(),
                     String::new(),
-                    format!("Saved events could not be read: {why}."),
+                    format!(
+                        "Saved events could not be read: {}.",
+                        visible(&why.to_string())
+                    ),
                     false,
                     "History unavailable".to_owned(),
                     false,
@@ -2179,7 +2192,10 @@ where
             tracing::warn!(%why, "the durable evaluation page is unavailable");
             (
                 Vec::new(),
-                format!("Saved assessments could not be read: {why}."),
+                format!(
+                    "Saved assessments could not be read: {}.",
+                    visible(&why.to_string())
+                ),
                 false,
                 String::new(),
             )
@@ -2362,7 +2378,7 @@ where
             tracing::error!(%error, "session approval revoked but its outcome could not be recorded");
             return (StatusCode::INTERNAL_SERVER_ERROR, message_html(&format!("Session approval revoked, and it remains revoked. Its history could not be recorded, because {error}."))).into_response();
         }
-        Err(_) => return state_unavailable(),
+        Err(why) => return state_unavailable(&why),
     };
     if revoked {
         tracing::info!(
@@ -2412,7 +2428,7 @@ fn decision_failure(
         MediationError::Approval(late @ ssh_core::approval::ApprovalError::Undecided { .. }) => {
             format!("That request is no longer waiting: {late}.")
         }
-        _ => "That request is no longer waiting.".to_owned(),
+        _ => format!("That request could not be answered: {why}."),
     };
     (StatusCode::CONFLICT, message_html(&told)).into_response()
 }
@@ -3898,6 +3914,143 @@ mod tests {
         assert!(!body.contains("ready"));
     }
 
+    /// One readable page of history, then the given answer to every later read.
+    struct FailsAfterOnePage {
+        pages: std::sync::atomic::AtomicUsize,
+        then: audit_history::ReadError,
+    }
+
+    impl ReadsAudit for FailsAfterOnePage {
+        fn operations<'a>(
+            &'a self,
+            query: &'a audit_history::OperationQuery,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<audit_history::TranscriptPage, audit_history::ReadError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let left = self.pages.fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                );
+                if left.is_err() {
+                    return Err(self.then.clone());
+                }
+                SessionJourneyPage.operations(query).await
+            })
+        }
+
+        fn page<'a>(
+            &'a self,
+            _query: &'a audit_history::Query,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<audit_history::Page, audit_history::ReadError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Err(self.then.clone()) })
+        }
+
+        fn transcript<'a>(
+            &'a self,
+            _query: &'a audit_history::TranscriptQuery,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<audit_history::TranscriptPage, audit_history::ReadError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Err(self.then.clone()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_export_without_output_gives_the_cause_without_the_saved_text() {
+        use audit_history::ReadError;
+        let saved = "stdout of the run";
+        for (then, cause) in [
+            (
+                ReadError::MalformedResponse(saved.to_owned()),
+                "returned an unexpected response",
+            ),
+            (
+                ReadError::MalformedEntry(saved.to_owned()),
+                "does not match the audit format",
+            ),
+            (
+                ReadError::Rejected {
+                    status: 502,
+                    answer: saved.to_owned(),
+                },
+                "answered with HTTP status 502",
+            ),
+        ] {
+            for (pages, output, format) in [
+                (1, false, "json"),
+                (1, false, "csv"),
+                (1, false, "text"),
+                (1, true, "json"),
+                (0, false, "json"),
+            ] {
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair(
+                        "investigation",
+                        "/dashboard/activity?source=history&session=0123456789abcdef0123456789abcdef",
+                    )
+                    .append_pair("scope", "range")
+                    .append_pair("format", format)
+                    .append_pair("output", if output { "true" } else { "false" })
+                    .finish();
+                let reader = FailsAfterOnePage {
+                    pages: std::sync::atomic::AtomicUsize::new(pages),
+                    then: then.clone(),
+                };
+                let response = routes_with_audit(operations_bastion(), Arc::new(reader))
+                    .layer(axum::Extension(Operator("chris".into())))
+                    .oneshot(
+                        HttpRequest::builder()
+                            .uri(format!("/activity/export?{query}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let file = pages == 1;
+                assert_eq!(
+                    response.status(),
+                    if file {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                );
+                let body = axum::body::to_bytes(response.into_body(), 3 << 20)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                assert!(body.contains(cause), "{format}: {body}");
+                // Only the file follows the operator's choice. A refused
+                // export is a message on the page and keeps the whole text.
+                assert_eq!(body.contains(saved), output || !file, "{format}: {body}");
+                assert_eq!(
+                    body.contains("in the service log"),
+                    file && !output,
+                    "{format}: {body}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn evidence_exports_freeze_identities_and_make_output_an_explicit_choice() {
         let app = routes_with_audit(operations_bastion(), Arc::new(SessionJourneyPage))
@@ -4073,6 +4226,42 @@ mod tests {
         assert_eq!(withheld.preview, "[withheld]");
         assert!(withheld.note.contains("42 bytes produced"));
         assert!(withheld.note.contains("content not retained"));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_from_the_log_service_is_shown_with_its_hidden_characters() {
+        let app = Router::new().route(
+            "/loki/api/v1/query_range",
+            get(|| async { (StatusCode::BAD_GATEWAY, "up\u{202e}stream") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let reader: Arc<dyn ReadsAudit> = Arc::new(
+            audit_history::Loki::new(
+                url::Url::parse(&base).unwrap(),
+                audit_history::Labels::parse(r#"{"service":"ssh"}"#).unwrap(),
+            )
+            .unwrap(),
+        );
+        for path in ["/audit", "/evaluations", "/activity?source=history"] {
+            let response = routes_with_audit(operations_bastion(), Arc::clone(&reader))
+                .layer(axum::Extension(Operator("chris".to_owned())))
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains("502: up\\u{202e}stream"), "{path}: {body}");
+            assert!(!body.contains('\u{202e}'), "{path}");
+        }
     }
 
     #[tokio::test]
