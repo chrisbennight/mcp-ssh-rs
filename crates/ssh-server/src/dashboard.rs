@@ -3918,6 +3918,7 @@ mod tests {
     struct FailsAfterOnePage {
         pages: std::sync::atomic::AtomicUsize,
         then: audit_history::ReadError,
+        damaged: bool,
     }
 
     impl ReadsAudit for FailsAfterOnePage {
@@ -3941,7 +3942,13 @@ mod tests {
                 if left.is_err() {
                     return Err(self.then.clone());
                 }
-                SessionJourneyPage.operations(query).await
+                let mut page = SessionJourneyPage.operations(query).await?;
+                if self.damaged {
+                    page.entries.first_mut().unwrap().event =
+                        serde_json::Value::String("damaged".to_owned());
+                    page.next_before = Some(1);
+                }
+                Ok(page)
             })
         }
 
@@ -3971,6 +3978,49 @@ mod tests {
             >,
         > {
             Box::pin(async { Err(self.then.clone()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_export_without_output_keeps_the_warnings_about_missing_evidence() {
+        for output in ["false", "true"] {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair(
+                    "investigation",
+                    "/dashboard/activity?source=history&time_basis=completed&session=0123456789abcdef0123456789abcdef",
+                )
+                .append_pair("scope", "range")
+                .append_pair("format", "json")
+                .append_pair("output", output)
+                .finish();
+            let reader = FailsAfterOnePage {
+                pages: std::sync::atomic::AtomicUsize::new(1),
+                then: audit_history::ReadError::TimedOut,
+                damaged: true,
+            };
+            let response = routes_with_audit(operations_bastion(), Arc::new(reader))
+                .layer(axum::Extension(Operator("chris".into())))
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(format!("/activity/export?{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 3 << 20)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let coverage = body.pointer("/manifest/coverage").unwrap().to_string();
+            for warning in [
+                "Incomplete saved results",
+                "Some saved records could not be read",
+                "Matching examines at most 100 source records",
+            ] {
+                assert!(coverage.contains(warning), "{output}: {warning}: {body}");
+            }
         }
     }
 
@@ -4014,6 +4064,7 @@ mod tests {
                 let reader = FailsAfterOnePage {
                     pages: std::sync::atomic::AtomicUsize::new(pages),
                     then: then.clone(),
+                    damaged: false,
                 };
                 let response = routes_with_audit(operations_bastion(), Arc::new(reader))
                     .layer(axum::Extension(Operator("chris".into())))
