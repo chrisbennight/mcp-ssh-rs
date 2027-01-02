@@ -704,11 +704,11 @@ impl Loki {
             .map_err(transport_error)?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            let answer = bounded_body(response).await?;
-            return Err(ReadError::Rejected {
-                status,
-                answer: String::from_utf8_lossy(&answer).into_owned(),
-            });
+            let answer = match bounded_body(response).await {
+                Ok(answer) => String::from_utf8_lossy(&answer).into_owned(),
+                Err(why) => format!("the answer could not be read: {why}"),
+            };
+            return Err(ReadError::Rejected { status, answer });
         }
         let bytes = bounded_body(response).await?;
         let response: LokiResponse = serde_json::from_slice(&bytes).map_err(|error| {
@@ -723,10 +723,20 @@ impl Loki {
         let mut lines = Vec::new();
         for stream in response.data.result {
             for (timestamp, line) in stream.values {
-                let source_nanos = timestamp
-                    .parse::<u64>()
-                    .map_err(|error| ReadError::MalformedResponse(error.to_string()))?;
+                let source_nanos = timestamp.parse::<u64>().map_err(|error| {
+                    ReadError::MalformedResponse(format!(
+                        "timestamp {timestamp:?}: {error}, on the saved record {line}"
+                    ))
+                })?;
                 let mut entry = read_entry(line);
+                if let Value::String(line) = &entry.event {
+                    tracing::warn!(
+                        source_nanos,
+                        why = unreadable_because(line),
+                        line,
+                        "a saved record does not match the audit format"
+                    );
+                }
                 entry.source_nanos = source_nanos;
                 lines.push(entry);
                 if lines.len() > limit {
@@ -2238,6 +2248,64 @@ mod tests {
                 status: 503,
                 answer: String::new()
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_whose_answer_breaks_off_keeps_its_status() {
+        let app = Router::new().route(
+            "/loki/api/v1/query_range",
+            get(|| async {
+                // The status is sent before the answer breaks off.
+                let broken = futures_util::stream::unfold(0, |step| async move {
+                    if step == 0 {
+                        return Some((Ok("overloaded"), 1));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    (step == 1).then(|| (Err(std::io::Error::other("cut off")), 2))
+                });
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::body::Body::from_stream(broken),
+                )
+            }),
+        );
+        let reader = Loki::new(
+            server(app).await,
+            Labels::parse(r#"{"service":"ssh"}"#).unwrap(),
+        )
+        .unwrap();
+        let told = reader.read(&Query::default()).await.unwrap_err();
+        assert!(
+            matches!(&told, ReadError::Rejected { status: 503, answer } if answer.contains("could not be read")),
+            "{told}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timestamp_that_is_not_a_number_is_named_with_its_record() {
+        let app = Router::new().route(
+            "/loki/api/v1/query_range",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "status": "success",
+                    "data": {"resultType": "streams", "result": [{"values": [["soon", "the record"]]}]}
+                }))
+            }),
+        );
+        let reader = Loki::new(
+            server(app).await,
+            Labels::parse(r#"{"service":"ssh"}"#).unwrap(),
+        )
+        .unwrap();
+        let told = reader
+            .read(&Query::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            told.contains("\"soon\"") && told.contains("the record"),
+            "{told}"
         );
     }
 

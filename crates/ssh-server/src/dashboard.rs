@@ -707,7 +707,9 @@ fn wire_summary(event: &serde_json::Value) -> String {
     if event.is_string() {
         return format!(
             "This saved record does not match the audit format, so its contents could not be interpreted: {}. Its saved text is shown.",
-            audit_history::unreadable_because(event.as_str().unwrap_or_default())
+            visible(&audit_history::unreadable_because(
+                event.as_str().unwrap_or_default()
+            ))
         );
     }
     match wire_event_name(event) {
@@ -1927,7 +1929,8 @@ where
             page.verification_ok = false;
             page.verification = "History unavailable".to_owned();
             page.source_notice = format!(
-                "This output could not be read: {why}. Try Current service for a copy still held by this service."
+                "This output could not be read: {}. Try Current service for a copy still held by this service.",
+                visible(&why.to_string())
             );
         }
     }
@@ -2023,7 +2026,10 @@ where
                 (
                     Vec::new(),
                     String::new(),
-                    format!("Saved events could not be read: {why}."),
+                    format!(
+                        "Saved events could not be read: {}.",
+                        visible(&why.to_string())
+                    ),
                     false,
                     "History unavailable".to_owned(),
                     false,
@@ -2186,7 +2192,10 @@ where
             tracing::warn!(%why, "the durable evaluation page is unavailable");
             (
                 Vec::new(),
-                format!("Saved assessments could not be read: {why}."),
+                format!(
+                    "Saved assessments could not be read: {}.",
+                    visible(&why.to_string())
+                ),
                 false,
                 String::new(),
             )
@@ -4080,6 +4089,42 @@ mod tests {
         assert_eq!(withheld.preview, "[withheld]");
         assert!(withheld.note.contains("42 bytes produced"));
         assert!(withheld.note.contains("content not retained"));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_from_the_log_service_is_shown_with_its_hidden_characters() {
+        let app = Router::new().route(
+            "/loki/api/v1/query_range",
+            get(|| async { (StatusCode::BAD_GATEWAY, "up\u{202e}stream") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let reader: Arc<dyn ReadsAudit> = Arc::new(
+            audit_history::Loki::new(
+                url::Url::parse(&base).unwrap(),
+                audit_history::Labels::parse(r#"{"service":"ssh"}"#).unwrap(),
+            )
+            .unwrap(),
+        );
+        for path in ["/audit", "/evaluations", "/activity?source=history"] {
+            let response = routes_with_audit(operations_bastion(), Arc::clone(&reader))
+                .layer(axum::Extension(Operator("chris".to_owned())))
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains("502: up\\u{202e}stream"), "{path}: {body}");
+            assert!(!body.contains('\u{202e}'), "{path}");
+        }
     }
 
     #[tokio::test]

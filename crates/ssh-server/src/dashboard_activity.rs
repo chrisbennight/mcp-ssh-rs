@@ -1231,6 +1231,7 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
                     tracing::warn!(%why, "saved operations could not be read");
                     available = false;
                     limited = true;
+                    let why = visible(&why.to_string());
                     notice = if rows.is_empty() {
                         format!(
                             "Saved history could not be read: {why}. Narrow the range, retry, or inspect Current service; session controls remain available."
