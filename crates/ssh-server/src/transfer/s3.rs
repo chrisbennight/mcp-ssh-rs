@@ -8,6 +8,7 @@ use std::time::Duration;
 pub(crate) const PREFIX: &str = "ssh-s3:";
 const GRANT: Duration = Duration::from_secs(120);
 
+#[derive(Debug)]
 pub struct Storage {
     bucket: Bucket,
     signer: Bucket,
