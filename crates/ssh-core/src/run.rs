@@ -973,6 +973,8 @@ impl Runs {
             // produced output as one that never started. Anything only a
             // running command can produce counts as well.
             let mut began = false;
+            let mut noted_other_data = false;
+            let mut noted_signal = false;
             loop {
                 let message = tokio::select! {
                     message = channel.wait() => message,
@@ -1019,11 +1021,12 @@ impl Runs {
                             run = settled_id.as_str(),
                             "the target sent data that is neither stdout nor stderr"
                         );
-                        let note = format!(
-                            "the target sent data of type {ext}, neither stdout nor stderr; it is in the service log"
-                        );
-                        if !record.notes.contains(&note) {
-                            record.notes.push(note);
+                        // One note however often this happens, so a target
+                        // cannot grow the record; the log has all of it.
+                        if !std::mem::replace(&mut noted_other_data, true) {
+                            record.notes.push(format!(
+                                "the target sent data of type {ext}, neither stdout nor stderr; all such data is in the service log"
+                            ));
                         }
                     }
                     ChannelMsg::ExitSignal {
@@ -1032,20 +1035,31 @@ impl Runs {
                         error_message,
                         ..
                     } => {
-                        if core_dumped {
-                            record
-                                .notes
-                                .push("the target reported a core dump".to_owned());
-                        }
-                        if let russh::Sig::Custom(name) = &signal_name
-                            && signal_name_of(&signal_name).as_str() != name.as_str()
-                        {
-                            record.notes.push(format!("the signal was {name:?}"));
-                        }
-                        if !error_message.is_empty() {
-                            record
-                                .notes
-                                .push(format!("the target said {error_message:?}"));
+                        tracing::info!(
+                            signal = ?signal_name,
+                            core_dumped,
+                            text = error_message,
+                            run = settled_id.as_str(),
+                            "the target reported an exit signal"
+                        );
+                        // A command ends once. Further reports are only logged,
+                        // so a target cannot grow the record.
+                        if !std::mem::replace(&mut noted_signal, true) {
+                            if core_dumped {
+                                record
+                                    .notes
+                                    .push("the target reported a core dump".to_owned());
+                            }
+                            if let russh::Sig::Custom(name) = &signal_name
+                                && signal_name_of(&signal_name).as_str() != name.as_str()
+                            {
+                                record.notes.push(format!("the signal was {name:?}"));
+                            }
+                            if !error_message.is_empty() {
+                                record
+                                    .notes
+                                    .push(format!("the target said {error_message:?}"));
+                            }
                         }
                         ending = Some(RunState::Signaled {
                             signal: signal_name_of(&signal_name),
@@ -1854,6 +1868,8 @@ mod tests {
         RecantsMidOutput,
         /// Produces output, then reports that a signal killed the command.
         Killed(&'static str),
+        /// Reports data of unassigned types and exit signals over and over.
+        Repeats,
         /// Takes the command, produces output, then drops the connection.
         Disconnect,
     }
@@ -1956,6 +1972,20 @@ mod tests {
                         other => russh::Sig::Custom(other.to_owned()),
                     };
                     session.exit_signal_request(channel, signal, false, "", "")?;
+                    return session.close(channel);
+                }
+                Exec::Repeats => {
+                    session.channel_success(channel)?;
+                    for round in 2..52 {
+                        session.extended_data(channel, round, Bytes::from_static(b"odd"))?;
+                        session.exit_signal_request(
+                            channel,
+                            russh::Sig::TERM,
+                            true,
+                            &format!("report {round}"),
+                            "",
+                        )?;
+                    }
                     return session.close(channel);
                 }
                 Exec::Disconnect => {
@@ -2216,6 +2246,23 @@ mod tests {
             assert_eq!(signal.as_str(), told);
             assert_eq!(outcome.stdout.text, "hello");
         }
+    }
+
+    #[tokio::test]
+    async fn a_target_that_repeats_itself_does_not_grow_the_record() {
+        let harness = harness_answering(Exec::Repeats).await;
+        let outcome = runs(Limits::default())
+            .run(&harness.connection, recorded(&["echo", "hello"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.notes(),
+            [
+                "the target sent data of type 2, neither stdout nor stderr; all such data is in the service log",
+                "the target reported a core dump",
+                "the target said \"report 2\"",
+            ]
+        );
     }
 
     /// The command may still be running on the target, so this is not an

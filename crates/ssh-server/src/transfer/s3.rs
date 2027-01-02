@@ -71,6 +71,9 @@ impl Storage {
     {
         use crate::settings::{optional_base_url, required, unusable};
         const ENDPOINT: &str = "MCP_SSH_S3_ENDPOINT";
+        const BUCKET: &str = "MCP_SSH_S3_BUCKET";
+        const REGION: &str = "MCP_SSH_S3_REGION";
+        const PREFIX: &str = "MCP_SSH_S3_PREFIX";
         let Some(endpoint) = optional_base_url(lookup, ENDPOINT)? else {
             return Ok(None);
         };
@@ -79,14 +82,22 @@ impl Storage {
                 && s.bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
         };
-        let bucket = required(lookup, "MCP_SSH_S3_BUCKET")?;
-        let region = required(lookup, "MCP_SSH_S3_REGION")?;
-        let prefix = required(lookup, "MCP_SSH_S3_PREFIX")?;
-        if !component(&bucket) || !component(&region) || !prefix.split('/').all(component) {
-            return Err(unusable(
-                ENDPOINT,
-                &"the bucket, region and prefix may hold only letters, digits, '.', '_' and '-'",
-            ));
+        let bucket = required(lookup, BUCKET)?;
+        let region = required(lookup, REGION)?;
+        let prefix = required(lookup, PREFIX)?;
+        for (var, value, usable) in [
+            (BUCKET, &bucket, component(&bucket)),
+            (REGION, &region, component(&region)),
+            (PREFIX, &prefix, prefix.split('/').all(component)),
+        ] {
+            if !usable {
+                return Err(unusable(
+                    var,
+                    &format!(
+                        "{value:?} may hold only letters, digits, '.', '_' and '-', and '/' between parts of the prefix"
+                    ),
+                ));
+            }
         }
         let build = |url: url::Url| {
             Bucket::new(url, UrlStyle::Path, bucket.clone(), region.clone())
