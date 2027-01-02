@@ -150,12 +150,16 @@ impl Storage {
     }
 }
 
-/// What storage answered, whole.
+/// What storage answered, whole, and at which address.
 async fn refused(response: reqwest::Response) -> TransferError {
     let status = response.status();
+    let url = response.url().clone();
     TransferError::Storage(match response.text().await {
-        Ok(answer) => format!("HTTP {status}: {answer}"),
-        Err(error) => format!("HTTP {status}, then {:#}", anyhow::Error::from(error)),
+        Ok(answer) => format!("{url} answered HTTP {status}: {answer}"),
+        Err(error) => format!(
+            "{url} answered HTTP {status}, then {:#}",
+            anyhow::Error::from(error)
+        ),
     })
 }
 
@@ -472,6 +476,17 @@ mod tests {
                     .is_ok_and(|r| r.status().is_success())
             );
         };
+        let missing = store.prepare_upload(&owner, params()).await.unwrap();
+        let object = missing.upload.url.split('?').next().unwrap().to_owned();
+        let told = store
+            .s3_input(&owner, missing.file)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(told.contains(&object), "{told}");
+        assert!(told.contains("HTTP 404"), "{told}");
+
         let invalid = store.prepare_upload(&owner, params()).await.unwrap();
         put(&invalid.upload, vec![1; bytes.len()]).await;
         assert!(store.s3_input(&owner, invalid.file).await.is_err());

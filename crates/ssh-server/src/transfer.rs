@@ -912,10 +912,10 @@ pub fn routes(store: Arc<Transfers>) -> Router {
 }
 
 /// The answer for a link that cannot be used, and which check it failed.
-fn unavailable(why: &TransferError) -> axum::response::Response {
+fn unavailable(id: &str, why: &TransferError) -> axum::response::Response {
     (
         StatusCode::NOT_FOUND,
-        format!("This link cannot be used: {why}. Request a new link.\n"),
+        format!("The link {id} cannot be used: {why}. Request a new link.\n"),
     )
         .into_response()
 }
@@ -960,8 +960,8 @@ async fn download(
             }),
         )
             .into_response(),
-        Ok(Ticketed { bytes: None, .. }) => unavailable(&Content::Pending.not_ready()),
-        Err(why) => unavailable(&why),
+        Ok(Ticketed { bytes: None, .. }) => unavailable(&id, &Content::Pending.not_ready()),
+        Err(why) => unavailable(&id, &why),
     }
 }
 
@@ -1007,7 +1007,7 @@ async fn upload(
         credential(&headers).and_then(|credential| store.take_ticket(&id, credential, true));
     let id = match ticket {
         Ok(Ticketed { id, .. }) => id,
-        Err(why) => return unavailable(&why),
+        Err(why) => return unavailable(&id, &why),
     };
     let receiving = Receiving {
         store: Arc::clone(&store),
