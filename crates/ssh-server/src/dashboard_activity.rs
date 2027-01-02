@@ -1290,6 +1290,7 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
             }
             request.filters.before = next;
         }
+        let cause_ends = notice.len();
         if limited && available {
             notice.push_str(" Related cancellation evidence reached its retrieval limit; some requests may be absent.");
         }
@@ -1307,6 +1308,9 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
         }
         if filtered_history && next.is_some() {
             notice.push_str(" Matching examines at most 100 source records per page. Continue to older operations for remaining evidence.");
+        }
+        if let Some(without_output) = &mut notice_without_output {
+            without_output.push_str(&notice[cause_ends..]);
         }
         (rows, next, notice)
     } else {
