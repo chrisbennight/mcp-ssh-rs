@@ -1664,6 +1664,25 @@ pub enum ReadError {
     InvalidWindow(String),
 }
 
+impl ReadError {
+    /// The cause without the log service's own text, which can hold saved
+    /// command output. Used where the operator left output out of a file.
+    pub(crate) fn without_saved_text(&self) -> String {
+        match self {
+            Self::Rejected { status, .. } => {
+                format!("the log service answered with HTTP status {status}")
+            }
+            Self::MalformedResponse(_) => {
+                "the log service returned an unexpected response".to_owned()
+            }
+            Self::MalformedEntry(_) => {
+                "the saved record does not match the audit format".to_owned()
+            }
+            other => other.to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

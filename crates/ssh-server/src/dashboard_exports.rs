@@ -232,6 +232,7 @@ where
     let mut operations = Vec::new();
     let mut seen = HashSet::new();
     let mut coverage = Vec::new();
+    let mut last_notice = String::new();
     let mut charge = 65_536usize;
     let mut limited = false;
     let mut incomplete = false;
@@ -257,7 +258,8 @@ where
                     _ => "the 15-second deadline was reached".to_owned(),
                 };
                 incomplete = true;
-                coverage.push(format!("Preparation stopped: {why}."));
+                last_notice = format!("Preparation stopped: {why}.");
+                coverage.push(last_notice.clone());
                 break;
             }
         };
@@ -277,7 +279,12 @@ where
             }
         }
         incomplete |= !page.available || page.limited;
-        coverage.push(page.notice.clone());
+        let file_notice = page
+            .notice_without_output
+            .filter(|_| !request.output)
+            .unwrap_or_else(|| page.notice.clone());
+        coverage.push(file_notice);
+        last_notice = page.notice;
         continuation = page.next_url;
         for mut row in page.operations {
             if !seen.insert(row.id.clone()) {
@@ -324,8 +331,7 @@ where
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
-                "Export failed because the evidence source could not complete the query. {} Narrow the range or retry.",
-                coverage.join(" ")
+                "Export failed because the evidence source could not complete the query. {last_notice} Narrow the range or retry."
             ),
         ).into_response();
     }

@@ -80,10 +80,10 @@
       assert(state.doc.querySelector("#first select").value === "30", "Apply reset the chosen duration");
     }],
     ["Failed reads retain the observation and recover", request("first"), async state => {
-      state.fetch = async () => new state.win.Response("unavailable", { status: 503 });
+      state.fetch = async () => new state.win.Response('<h1>Request status</h1><div class="notice"><p>The state is busy.</p></div>', { status: 503 });
       await state.poll();
       assert(state.doc.getElementById("first"), "A failure erased the last observation");
-      assert(state.doc.getElementById("freshness").textContent.includes("unavailable"), "Failure was silent");
+      assert(state.doc.getElementById("freshness").textContent.includes("unavailable: The state is busy."), "The failure's reason was not shown");
       state.fetch = state.respond;
       state.html = page(request("recovered"));
       await state.poll();

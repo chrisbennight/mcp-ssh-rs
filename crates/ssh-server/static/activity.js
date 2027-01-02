@@ -69,8 +69,13 @@
     const request = new AbortController();
     activeRequest = request;
     const deadline = setTimeout(() => request.abort(), 10000);
+    let reason = "";
     try {
       const response = await fetch(location.href, { credentials: "same-origin", cache: "no-store", signal: request.signal });
+      if (!response.ok && !response.redirected) {
+        const answer = new DOMParser().parseFromString(await response.text(), "text/html");
+        reason = answer.querySelector(".notice")?.textContent.trim() || `HTTP status ${response.status}`;
+      }
       if (!response.ok || response.redirected) throw new Error("Activity unavailable");
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       if (activeRequest !== request || paused) return;
@@ -94,7 +99,7 @@
       const notice = page.getElementById("activity-notice");
       if (notice) document.getElementById("activity-notice").textContent = notice.textContent;
     } catch {
-      if (activeRequest === request) freshness.textContent = "Updates unavailable · last observation remains visible";
+      if (activeRequest === request) freshness.textContent = `Updates unavailable${reason && `: ${reason}`} · last observation remains visible`;
     } finally {
       clearTimeout(deadline);
       if (activeRequest === request) activeRequest = null;

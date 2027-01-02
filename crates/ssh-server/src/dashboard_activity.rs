@@ -456,6 +456,8 @@ struct ActivityPage {
     query: ActivityQuery,
     operations: Vec<OperationShown>,
     notice: String,
+    /// The notice for a file that leaves output out, where it differs.
+    notice_without_output: Option<String>,
     current: Option<SessionShown>,
     standing: Vec<StandingShown>,
     next_url: String,
@@ -1169,6 +1171,7 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
     let unsupported = source == "history"
         && (matches!(query.view.as_str(), "waiting" | "waiting_agent" | "running")
             || matches!(query.approval.as_str(), "waiting" | "expired"));
+    let mut notice_without_output = None;
     let (mut operations, next, notice) = if unsupported {
         available = false;
         limited = true;
@@ -1231,16 +1234,22 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
                     tracing::warn!(%why, "saved operations could not be read");
                     available = false;
                     limited = true;
-                    let why = visible(&why.to_string());
-                    notice = if rows.is_empty() {
-                        format!(
-                            "Saved history could not be read: {why}. Narrow the range, retry, or inspect Current service; session controls remain available."
-                        )
-                    } else {
-                        format!(
-                            "Incomplete saved results: {why}. Previously read evidence is shown."
-                        )
+                    let told = |why: &str| {
+                        if rows.is_empty() {
+                            format!(
+                                "Saved history could not be read: {why}. Narrow the range, retry, or inspect Current service; session controls remain available."
+                            )
+                        } else {
+                            format!(
+                                "Incomplete saved results: {why}. Previously read evidence is shown."
+                            )
+                        }
                     };
+                    notice_without_output = Some(format!(
+                        "{} The whole text is on the Activity page and in the service log.",
+                        told(&why.without_saved_text())
+                    ));
+                    notice = told(&visible(&why.to_string()));
                     break;
                 }
             };
@@ -1432,6 +1441,7 @@ async fn load_activity<C: Clock + 'static, S: CredentialSource + 'static>(
         standing,
         operations,
         notice,
+        notice_without_output,
         next_url: next.map_or_else(String::new, |before| snapshot.url(source, Some(before))),
         current_url: live_query.url("current", None),
         history_url: query.url("history", None),

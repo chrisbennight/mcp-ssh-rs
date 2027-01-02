@@ -3914,6 +3914,143 @@ mod tests {
         assert!(!body.contains("ready"));
     }
 
+    /// One readable page of history, then the given answer to every later read.
+    struct FailsAfterOnePage {
+        pages: std::sync::atomic::AtomicUsize,
+        then: audit_history::ReadError,
+    }
+
+    impl ReadsAudit for FailsAfterOnePage {
+        fn operations<'a>(
+            &'a self,
+            query: &'a audit_history::OperationQuery,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<audit_history::TranscriptPage, audit_history::ReadError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let left = self.pages.fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                );
+                if left.is_err() {
+                    return Err(self.then.clone());
+                }
+                SessionJourneyPage.operations(query).await
+            })
+        }
+
+        fn page<'a>(
+            &'a self,
+            _query: &'a audit_history::Query,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<audit_history::Page, audit_history::ReadError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Err(self.then.clone()) })
+        }
+
+        fn transcript<'a>(
+            &'a self,
+            _query: &'a audit_history::TranscriptQuery,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<audit_history::TranscriptPage, audit_history::ReadError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Err(self.then.clone()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_export_without_output_gives_the_cause_without_the_saved_text() {
+        use audit_history::ReadError;
+        let saved = "stdout of the run";
+        for (then, cause) in [
+            (
+                ReadError::MalformedResponse(saved.to_owned()),
+                "returned an unexpected response",
+            ),
+            (
+                ReadError::MalformedEntry(saved.to_owned()),
+                "does not match the audit format",
+            ),
+            (
+                ReadError::Rejected {
+                    status: 502,
+                    answer: saved.to_owned(),
+                },
+                "answered with HTTP status 502",
+            ),
+        ] {
+            for (pages, output, format) in [
+                (1, false, "json"),
+                (1, false, "csv"),
+                (1, false, "text"),
+                (1, true, "json"),
+                (0, false, "json"),
+            ] {
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair(
+                        "investigation",
+                        "/dashboard/activity?source=history&session=0123456789abcdef0123456789abcdef",
+                    )
+                    .append_pair("scope", "range")
+                    .append_pair("format", format)
+                    .append_pair("output", if output { "true" } else { "false" })
+                    .finish();
+                let reader = FailsAfterOnePage {
+                    pages: std::sync::atomic::AtomicUsize::new(pages),
+                    then: then.clone(),
+                };
+                let response = routes_with_audit(operations_bastion(), Arc::new(reader))
+                    .layer(axum::Extension(Operator("chris".into())))
+                    .oneshot(
+                        HttpRequest::builder()
+                            .uri(format!("/activity/export?{query}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let file = pages == 1;
+                assert_eq!(
+                    response.status(),
+                    if file {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                );
+                let body = axum::body::to_bytes(response.into_body(), 3 << 20)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                assert!(body.contains(cause), "{format}: {body}");
+                // Only the file follows the operator's choice. A refused
+                // export is a message on the page and keeps the whole text.
+                assert_eq!(body.contains(saved), output || !file, "{format}: {body}");
+                assert_eq!(
+                    body.contains("in the service log"),
+                    file && !output,
+                    "{format}: {body}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn evidence_exports_freeze_identities_and_make_output_an_explicit_choice() {
         let app = routes_with_audit(operations_bastion(), Arc::new(SessionJourneyPage))
