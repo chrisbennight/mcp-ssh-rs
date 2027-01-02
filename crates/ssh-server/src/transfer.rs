@@ -259,8 +259,8 @@ impl Transfers {
         let staging = crate::disk::directory(&settings.staging).map_err(|error| {
             TransferError::Storage(format!("{}: {error}", settings.staging.display()))
         })?;
-        let url =
-            url::Url::parse(origin).map_err(|error| TransferError::Origin(error.to_string()))?;
+        let url = url::Url::parse(origin)
+            .map_err(|error| TransferError::Origin(format!("{origin}: {error}")))?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
             || !url.username().is_empty()
@@ -269,10 +269,9 @@ impl Transfers {
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            // Not repeated, because the address may hold a password.
-            return Err(TransferError::Origin(
-                "the address has one of those parts, no host, or another scheme".to_owned(),
-            ));
+            return Err(TransferError::Origin(format!(
+                "{origin} has one of those parts, no host, or another scheme"
+            )));
         }
         Ok(Self {
             clock,
