@@ -71,6 +71,9 @@ impl Storage {
     {
         use crate::settings::{optional_base_url, required, unusable};
         const ENDPOINT: &str = "MCP_SSH_S3_ENDPOINT";
+        const BUCKET: &str = "MCP_SSH_S3_BUCKET";
+        const REGION: &str = "MCP_SSH_S3_REGION";
+        const PREFIX: &str = "MCP_SSH_S3_PREFIX";
         let Some(endpoint) = optional_base_url(lookup, ENDPOINT)? else {
             return Ok(None);
         };
@@ -79,14 +82,22 @@ impl Storage {
                 && s.bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
         };
-        let bucket = required(lookup, "MCP_SSH_S3_BUCKET")?;
-        let region = required(lookup, "MCP_SSH_S3_REGION")?;
-        let prefix = required(lookup, "MCP_SSH_S3_PREFIX")?;
-        if !component(&bucket) || !component(&region) || !prefix.split('/').all(component) {
-            return Err(unusable(
-                ENDPOINT,
-                &"the bucket, region and prefix may hold only letters, digits, '.', '_' and '-'",
-            ));
+        let bucket = required(lookup, BUCKET)?;
+        let region = required(lookup, REGION)?;
+        let prefix = required(lookup, PREFIX)?;
+        for (var, value, usable) in [
+            (BUCKET, &bucket, component(&bucket)),
+            (REGION, &region, component(&region)),
+            (PREFIX, &prefix, prefix.split('/').all(component)),
+        ] {
+            if !usable {
+                return Err(unusable(
+                    var,
+                    &format!(
+                        "{value:?} may hold only letters, digits, '.', '_' and '-', and '/' between parts of the prefix"
+                    ),
+                ));
+            }
         }
         let build = |url: url::Url| {
             Bucket::new(url, UrlStyle::Path, bucket.clone(), region.clone())
@@ -139,12 +150,16 @@ impl Storage {
     }
 }
 
-/// What storage answered, whole.
+/// What storage answered, whole, and at which address.
 async fn refused(response: reqwest::Response) -> TransferError {
     let status = response.status();
+    let url = response.url().clone();
     TransferError::Storage(match response.text().await {
-        Ok(answer) => format!("HTTP {status}: {answer}"),
-        Err(error) => format!("HTTP {status}, then {:#}", anyhow::Error::from(error)),
+        Ok(answer) => format!("{url} answered HTTP {status}: {answer}"),
+        Err(error) => format!(
+            "{url} answered HTTP {status}, then {:#}",
+            anyhow::Error::from(error)
+        ),
     })
 }
 
@@ -461,6 +476,17 @@ mod tests {
                     .is_ok_and(|r| r.status().is_success())
             );
         };
+        let missing = store.prepare_upload(&owner, params()).await.unwrap();
+        let object = missing.upload.url.split('?').next().unwrap().to_owned();
+        let told = store
+            .s3_input(&owner, missing.file)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(told.contains(&object), "{told}");
+        assert!(told.contains("HTTP 404"), "{told}");
+
         let invalid = store.prepare_upload(&owner, params()).await.unwrap();
         put(&invalid.upload, vec![1; bytes.len()]).await;
         assert!(store.s3_input(&owner, invalid.file).await.is_err());

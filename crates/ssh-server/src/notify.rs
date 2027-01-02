@@ -162,7 +162,7 @@ impl Notifier for Webhook {
         // told it the command is held. A notifier that made that response slow
         // would be making the thing it exists to help worse.
         tokio::spawn(async move {
-            match client.post(endpoint).json(&note).send().await {
+            match client.post(endpoint.clone()).json(&note).send().await {
                 Ok(response) if response.status().is_success() => {}
                 Ok(response) => {
                     let status = response.status();
@@ -171,6 +171,7 @@ impl Notifier for Webhook {
                         Err(error) => format!("the answer could not be read: {error:?}"),
                     };
                     tracing::warn!(
+                        %endpoint,
                         %status,
                         answer,
                         request = note.request,
