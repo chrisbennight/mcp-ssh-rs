@@ -187,10 +187,12 @@ impl Settings {
         let gateway = match optional(&lookup, Self::AUTH_MODE_VAR)?.as_deref() {
             None | Some("standalone") => false,
             Some("gateway") if !stdio => true,
-            _ => {
+            Some(mode) => {
                 return Err(unusable(
                     Self::AUTH_MODE_VAR,
-                    &"it takes standalone, or gateway over HTTP",
+                    &format!(
+                        "{mode:?} is not possible here; it takes standalone, or gateway over HTTP"
+                    ),
                 ));
             }
         };
@@ -568,9 +570,14 @@ where
     if !configured {
         return Ok(None);
     }
+    let jwks_url = required(lookup, Settings::AUTHENTIK_JWKS_VAR)?;
     let keys = IssuerSettings {
-        jwks_url: Url::parse(&required(lookup, Settings::AUTHENTIK_JWKS_VAR)?)
-            .map_err(|error| unusable(Settings::AUTHENTIK_JWKS_VAR, &error))?,
+        jwks_url: Url::parse(&jwks_url).map_err(|error| {
+            unusable(
+                Settings::AUTHENTIK_JWKS_VAR,
+                &format!("{jwks_url}: {error}"),
+            )
+        })?,
         issuer: required(lookup, Settings::AUTHENTIK_ISSUER_VAR)?,
     };
     keys.validate().map_err(|source| SettingsError::Invalid {
