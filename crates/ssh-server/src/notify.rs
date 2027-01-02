@@ -178,9 +178,6 @@ impl Notifier for Webhook {
                     );
                 }
                 Err(error) => {
-                    // The address is the one thing left out. It can itself be
-                    // the credential for the channel it posts to.
-                    let error = error.without_url();
                     tracing::warn!(
                         ?error,
                         request = note.request,

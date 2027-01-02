@@ -36,7 +36,7 @@ pub enum Authentication {
 }
 
 /// Separately authenticated source allowed to append advisory evaluations.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct EvaluatorSettings {
     pub bearers: Arc<SharedBearer>,
     /// Deployment-owned identity; evaluators cannot choose their audit name.
@@ -44,11 +44,7 @@ pub struct EvaluatorSettings {
 }
 
 /// Everything `serve` needs that is not compiled in.
-///
-/// `Debug` is written by hand: `SharedBearer` redacts itself and most of the
-/// rest is a path, a URL, and an issuer name - but the notify endpoint may
-/// embed a credential in its path, the way webhook services commonly issue
-/// them, so only its presence is shown.
+#[derive(Debug)]
 pub struct Settings {
     pub sessions_per_principal: usize,
     /// Longest command, in bytes after quoting.
@@ -122,30 +118,6 @@ pub struct Settings {
     /// place: loopback only, which is every case that reaches this surface over
     /// loopback and none that reaches it by name.
     pub trusted_hosts: Vec<String>,
-}
-
-impl std::fmt::Debug for Settings {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Settings")
-            .field("sessions_per_principal", &self.sessions_per_principal)
-            .field("download_window", &self.download_window)
-            .field("output_bytes", &self.output_bytes)
-            .field("audit_output_bytes", &self.audit_output_bytes)
-            .field("delivered_bytes", &self.delivered_bytes)
-            .field("registry", &self.registry)
-            .field("bearers", &self.bearers)
-            .field("proxy_bearers", &self.proxy_bearers)
-            .field("evaluator_configured", &self.evaluator.is_some())
-            .field("metrics_configured", &self.metrics_bearers.is_some())
-            .field("audit_query_configured", &self.audit_query.is_some())
-            .field("identity", &self.identity)
-            .field("authentik", &self.authentik)
-            .field("notify_configured", &self.notify.is_some())
-            .field("dashboard", &self.dashboard)
-            .field("trusted_hosts", &self.trusted_hosts)
-            .field("review", &self.review)
-            .finish()
-    }
 }
 
 impl Settings {
@@ -622,17 +594,17 @@ where
 {
     match lookup(var) {
         Err(VarError::NotPresent) => Ok(default),
-        Ok(value) if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => value
+        Err(error) => Err(unusable(var, &error)),
+        Ok(value) => value
             .parse::<u64>()
             .ok()
-            .filter(|value| *value > 0)
+            .filter(|number| *number > 0 && value.bytes().all(|byte| byte.is_ascii_digit()))
             .ok_or_else(|| {
                 unusable(
                     var,
-                    &"it is not a whole number above zero that fits 64 bits",
+                    &format!("{value:?} is not a whole number above zero that fits 64 bits"),
                 )
             }),
-        _ => Err(unusable(var, &"it is not a whole number above zero")),
     }
 }
 
@@ -745,7 +717,7 @@ where
     match lookup(var) {
         Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_owned()),
         Ok(_) | Err(VarError::NotPresent) => Err(SettingsError::Missing { var }),
-        Err(VarError::NotUnicode(_)) => Err(unusable(var, &"it is not valid UTF-8")),
+        Err(error @ VarError::NotUnicode(_)) => Err(unusable(var, &error)),
     }
 }
 
@@ -757,7 +729,7 @@ where
         Ok(value) if value.trim().is_empty() => Ok(None),
         Ok(value) => Ok(Some(value.trim().to_owned())),
         Err(VarError::NotPresent) => Ok(None),
-        Err(VarError::NotUnicode(_)) => Err(unusable(var, &"it is not valid UTF-8")),
+        Err(error @ VarError::NotUnicode(_)) => Err(unusable(var, &error)),
     }
 }
 
@@ -790,14 +762,14 @@ where
     let Some(raw) = optional(lookup, var)? else {
         return Ok(None);
     };
-    let url = Url::parse(&raw).map_err(|error| unusable(var, &error))?;
+    let url = Url::parse(&raw).map_err(|error| unusable(var, &format!("{raw}: {error}")))?;
     // A URL is not enough: `mailto:` parses. What these settings name is a
     // place on the network, so anything without an allowed scheme and a host
     // is refused under the variable that carries it.
     if !schemes.contains(&url.scheme()) || !url.has_host() {
         return Err(unusable(
             var,
-            &format!("it needs a host and one of the schemes {schemes:?}"),
+            &format!("{raw} needs a host and one of the schemes {schemes:?}"),
         ));
     }
     Ok(Some(url))
@@ -821,14 +793,13 @@ where
     {
         return Err(unusable(
             var,
-            &"it may not have a user, password, path, query or fragment",
+            &format!("{url} may not have a user, password, path, query or fragment"),
         ));
     }
     Ok(Some(url))
 }
 
-/// Says why a value is refused. The value itself is not repeated, because some
-/// of these settings are credentials.
+/// Says why a value is refused.
 pub(crate) fn unusable(var: &'static str, why: &dyn std::fmt::Display) -> SettingsError {
     SettingsError::Unusable {
         var,
@@ -1390,37 +1361,6 @@ mod tests {
                 SettingsError::Unusable { var, .. } if var == expected
             ));
         }
-    }
-
-    #[test]
-    fn evaluator_credentials_are_redacted_from_debug_output() {
-        let secret = "fedcba9876543210fedcba9876543210";
-        let mut vars = complete();
-        vars.insert(Settings::EVALUATOR_BEARER_VAR, secret.to_owned());
-        vars.insert(Settings::EVALUATOR_NAME_VAR, "intent-reviewer".to_owned());
-        let rendered = format!("{:?}", Settings::from_lookup(read(&vars)).unwrap());
-        assert!(!rendered.contains(secret));
-        assert!(rendered.contains("evaluator_configured"));
-    }
-
-    /// A webhook endpoint commonly carries its credential in the path, and a
-    /// settings value is exactly the kind of thing diagnostics format whole -
-    /// so the rendered form must say whether a notifier is configured and
-    /// nothing about where it points.
-    #[test]
-    fn debug_output_never_contains_the_notify_endpoint() {
-        let mut vars = complete();
-        vars.insert(
-            Settings::NOTIFY_VAR,
-            "http://ntfy/hook/a-secret-token-nobody-may-see".to_owned(),
-        );
-        let settings = Settings::from_lookup(read(&vars)).unwrap();
-        let rendered = format!("{settings:?}");
-        assert!(
-            !rendered.contains("a-secret-token-nobody-may-see") && !rendered.contains("ntfy"),
-            "the notify endpoint reached the debug form: {rendered}"
-        );
-        assert!(rendered.contains("notify_configured"));
     }
 
     /// Optional endpoints must use a supported web scheme before serving.

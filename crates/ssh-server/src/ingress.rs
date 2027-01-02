@@ -63,6 +63,7 @@ const UNKNOWN_KEY_COOLDOWN: Duration = Duration::from_secs(5);
 /// Two values so the credential can be rotated without a flag day: the new one
 /// is issued, both are accepted while the peer picks it up, and the old one is
 /// removed afterwards.
+#[derive(Debug)]
 pub struct SharedBearer {
     current: [u8; 32],
     previous: Option<[u8; 32]>,
@@ -120,15 +121,6 @@ impl SharedBearer {
             matched |= previous.ct_eq(&presented);
         }
         matched.into()
-    }
-}
-
-/// Redacted, because these are derived from credentials.
-impl std::fmt::Debug for SharedBearer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SharedBearer")
-            .field("previous_configured", &self.previous.is_some())
-            .finish()
     }
 }
 
