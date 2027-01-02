@@ -37,25 +37,20 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         .open_outputs()
         .context("opening output sinks")?;
     use tracing_subscriber::prelude::*;
-    // Even verbose diagnostics must leave signed transfer links out of logs.
-    let transport = settings.s3_enabled().then(|| {
-        tracing_subscriber::filter::Targets::new()
-            .with_default(tracing::Level::TRACE)
-            .with_targets(
-                ["rmcp", "reqwest", "hyper", "h2"].map(|target| (target, tracing::Level::INFO)),
-            )
-    });
+    let levels = match std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV) {
+        Ok(levels) => levels,
+        Err(std::env::VarError::NotPresent) => "info".to_owned(),
+        Err(error) => return Err(error).context("reading RUST_LOG"),
+    };
+    let levels = tracing_subscriber::EnvFilter::try_new(&levels)
+        .with_context(|| format!("RUST_LOG is not a valid log setting: {levels:?}"))?;
     tracing_subscriber::registry()
-        .with(transport)
         .with(
             tracing_subscriber::fmt::layer()
                 .json()
                 .with_writer(std::sync::Mutex::new(outputs.diagnostics)),
         )
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with(levels)
         .init();
 
     let result = runtime.block_on(ssh_server::serve(&config, settings, outputs.audit));
@@ -64,7 +59,10 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     match result {
         Ok(()) => Ok(std::process::ExitCode::SUCCESS),
         Err(error) => {
-            tracing::error!(%error, "service stopped with an error");
+            tracing::error!(
+                error = format!("{error:#}"),
+                "service stopped with an error"
+            );
             Ok(std::process::ExitCode::FAILURE)
         }
     }

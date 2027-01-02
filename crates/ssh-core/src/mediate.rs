@@ -1565,7 +1565,10 @@ impl<C: Clock + 'static, S: CredentialSource + 'static> Bastion<C, S> {
     fn record_completion(&self, outcome: Outcome) -> bool {
         match self.ledger.record_outcome(outcome) {
             Ok(_) | Err(AuditError::AlreadyCompleted { .. }) => true,
-            Err(_) => false,
+            Err(why) => {
+                tracing::warn!(%why, "a finished command could not be recorded; trying again later");
+                false
+            }
         }
     }
 

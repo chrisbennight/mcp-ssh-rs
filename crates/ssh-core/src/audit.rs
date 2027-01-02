@@ -1631,8 +1631,10 @@ impl<C: Clock> Ledger<C> {
             }
             match held {
                 Held::Intact(entry) => {
-                    let recomputed =
-                        digest_of(entry).map_err(|_| Broken::Unreadable { at: entry.sequence })?;
+                    let recomputed = digest_of(entry).map_err(|error| Broken::Unreadable {
+                        at: entry.sequence,
+                        why: error.to_string(),
+                    })?;
                     if recomputed != entry.digest {
                         return Err(Broken::ContentAltered { at: entry.sequence });
                     }
@@ -1867,7 +1869,7 @@ pub enum AuditError {
     DecisionAlreadyEvaluated { digest: String },
 }
 
-#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Broken {
     #[error("entry {at} does not commit to the one before it")]
     LinkMismatch { at: u64 },
@@ -1875,8 +1877,8 @@ pub enum Broken {
     ContentAltered { at: u64 },
     #[error("expected entry {at} but found {found}")]
     OutOfOrder { at: u64, found: u64 },
-    #[error("entry {at} could not be read")]
-    Unreadable { at: u64 },
+    #[error("entry {at} could not be read: {why}")]
+    Unreadable { at: u64, why: String },
     #[error("{issued} entries were written and {present} are present")]
     EntriesMissing { issued: u64, present: u64 },
     #[error("the last entry is not the one this record ended on")]

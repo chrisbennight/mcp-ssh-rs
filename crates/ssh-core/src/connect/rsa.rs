@@ -77,25 +77,28 @@ impl RsaSigner {
     pub(super) fn new(key: &RsaKeypair, public: PublicKey) -> Result<Self, SignError> {
         // RustCrypto is used only to convert the operator's key format, before
         // connecting. Private signing operations are performed by AWS-LC.
-        let imported = ::rsa::PrivateKey::try_from(key).map_err(|_| SignError::InvalidKey)?;
-        let der = imported.to_pkcs1_der().map_err(|_| SignError::InvalidKey)?;
-        let key =
-            signature::RsaKeyPair::from_der(der.as_bytes()).map_err(|_| SignError::InvalidKey)?;
+        let imported = ::rsa::PrivateKey::try_from(key)
+            .map_err(|source| SignError::InvalidKey(source.to_string()))?;
+        let der = imported
+            .to_pkcs1_der()
+            .map_err(|source| SignError::InvalidKey(source.to_string()))?;
+        let key = signature::RsaKeyPair::from_der(der.as_bytes())
+            .map_err(|source| SignError::InvalidKey(source.to_string()))?;
         Ok(Self { key, public })
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum SignError {
-    #[error("RSA credential cannot be imported")]
-    InvalidKey,
+    #[error("RSA credential cannot be imported: {0}")]
+    InvalidKey(String),
     #[error("RSA signing requires SHA-256 or SHA-512")]
     UnsupportedHash,
     #[error("unexpected signing identity")]
     UnexpectedIdentity,
-    #[error("RSA signing failed")]
-    SigningFailed,
-    #[error("SSH authentication transport closed")]
+    #[error("RSA signing failed: {0}")]
+    SigningFailed(String),
+    #[error("SSH authentication transport closed: {0}")]
     Send(#[from] russh::SendError),
 }
 
@@ -120,16 +123,16 @@ impl Signer for RsaSigner {
         let mut bytes = vec![0; self.key.public_modulus_len()];
         self.key
             .sign(encoding, &SystemRandom::new(), &to_sign, &mut bytes)
-            .map_err(|_| SignError::SigningFailed)?;
+            .map_err(|source| SignError::SigningFailed(source.to_string()))?;
         let signature = Signature::new(Algorithm::Rsa { hash: hash_alg }, bytes)
-            .map_err(|_| SignError::SigningFailed)?;
+            .map_err(|source| SignError::SigningFailed(source.to_string()))?;
         let mut encoded = Vec::new();
         signature
             .encode(&mut encoded)
-            .map_err(|_| SignError::SigningFailed)?;
+            .map_err(|source| SignError::SigningFailed(source.to_string()))?;
         encoded
             .encode(&mut to_sign)
-            .map_err(|_| SignError::SigningFailed)?;
+            .map_err(|source| SignError::SigningFailed(source.to_string()))?;
         Ok(to_sign)
     }
 }

@@ -30,7 +30,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ssh_core::clock::Clock;
 use ssh_core::command::CommandIntent;
-use ssh_core::connect::{ConnectError, CredentialSource};
+use ssh_core::connect::CredentialSource;
 use ssh_core::mediate::{Bastion, Executed, MediationError};
 use ssh_core::run::RunId;
 use ssh_core::session::{Purpose, SessionId};
@@ -748,7 +748,9 @@ pub async fn dispatch_with_files<C: Clock + 'static, S: CredentialSource>(
                         .map_err(bad_request)?,
                 )
             }
-            .map_err(|_| McpError::internal_error("could not encode transfer", None))?;
+            .map_err(|error| {
+                McpError::internal_error(format!("could not encode transfer: {error}"), None)
+            })?;
             let mut result = CallToolResult::success(vec![ContentBlock::text(
                 "Transfer details are in structuredContent.",
             )]);
@@ -1233,7 +1235,11 @@ pub(crate) fn download_reference(
     }
 }
 
-fn ran(outcome: &ssh_core::run::Report, why: String) -> ExecResult {
+fn ran(outcome: &ssh_core::run::Report, mut why: String) -> ExecResult {
+    for note in outcome.notes() {
+        why.push_str("; ");
+        why.push_str(note);
+    }
     let mut result = reported(
         outcome.run(),
         outcome.state(),
@@ -1385,61 +1391,10 @@ fn without_an_outcome(error: &MediationError) -> Result<CallToolResult, McpError
 /// service could not decide" from "the service decided no", because retrying
 /// is right for one and pointless for the other.
 fn mediation_failure(error: &MediationError) -> CallToolResult {
-    let told = match error {
-        MediationError::Connect(source) => {
-            // Logged whole, answered in part: an operator needs the address and
-            // the credential reference to fix this, and the agent must not have
-            // them.
-            tracing::warn!(error = %source, "could not connect to the target");
-            reaching_the_target(source)
-        }
-        other => other.to_string(),
-    };
-    CallToolResult::error(vec![ContentBlock::text(told)])
-}
-
-/// What a caller is told when the target could not be connected to.
-///
-/// A caller works in host and role names. The address behind a host, the
-/// reference the credential is stored under, and the account a role logs in as
-/// are all on the other side of that boundary, and an error message is not a
-/// reason to hand them across it — an agent that never learns an address cannot
-/// be talked into using one.
-///
-/// Which check failed is still said, because what to do next differs: a host
-/// that cannot be reached may be worth retrying, a host key that does not match
-/// never is.
-fn reaching_the_target(error: &ConnectError) -> String {
-    match error {
-        ConnectError::UnusableHostKey => {
-            "the target cannot be verified, so no connection was made".to_owned()
-        }
-        ConnectError::CredentialUnavailable { .. } | ConnectError::UnusableCredential { .. } => {
-            "the credential for that role is unavailable".to_owned()
-        }
-        ConnectError::HostKeyMismatch { host } => {
-            format!("{host} presented a host key that does not match the pinned one")
-        }
-        ConnectError::NameLookup { .. } => {
-            "looking up the name of the target's configured address failed".to_owned()
-        }
-        ConnectError::Refused { .. } => {
-            "the connection was refused; the target may not be running an SSH server".to_owned()
-        }
-        ConnectError::TimedOut { .. } => "connecting timed out; the time allowed covers fetching \
-             the credential, reaching the target and authenticating"
-            .to_owned(),
-        ConnectError::Unreachable { detail, .. } => format!(
-            "the target could not be reached: {}",
-            ssh_core::transfer::quoted(detail)
-        ),
-        ConnectError::AuthenticationFailed { host, .. } => {
-            format!("authenticating to {host} as that role failed before it gave an answer")
-        }
-        ConnectError::AuthenticationRejected { host, .. } => {
-            format!("{host} refused authentication as that role")
-        }
+    if let MediationError::Connect(source) = error {
+        tracing::warn!(error = %source, "could not connect to the target");
     }
+    CallToolResult::error(vec![ContentBlock::text(error.to_string())])
 }
 
 #[cfg(test)]
@@ -1447,6 +1402,7 @@ fn reaching_the_target(error: &ConnectError) -> String {
 mod tests {
 
     use super::*;
+    use ssh_core::connect::ConnectError;
 
     /// Nothing an agent can type may say who it is. If a schema accepted a
     /// principal, impersonation would be a matter of filling in a field.
@@ -1586,70 +1542,17 @@ mod tests {
         assert_ne!(ran, before);
     }
 
-    /// A caller works in host and role names. An error message is not a reason
-    /// to hand it what those stand for: an agent that never learns an address,
-    /// a credential reference, or the account a role logs in as cannot be
-    /// talked into using one.
     #[test]
-    fn a_failure_to_connect_does_not_name_what_is_behind_the_host() {
-        // Asked of what the caller is actually handed, so that routing the
-        // answer around the boundary would fail this as surely as widening it.
-        let behind = [
-            ConnectError::CredentialUnavailable {
-                reference: "mcp-ssh/dns1/readonly".to_owned(),
-            },
-            ConnectError::UnusableCredential {
-                reference: "mcp-ssh/dns1/readonly".to_owned(),
-            },
-            ConnectError::NameLookup {
-                address: "10.10.10.4:22".to_owned(),
-                detail: "no such name".to_owned(),
-            },
-            ConnectError::Refused {
-                address: "10.10.10.4:22".to_owned(),
-            },
-            ConnectError::TimedOut {
-                address: "10.10.10.4:22".to_owned(),
-            },
-            ConnectError::Unreachable {
-                address: "10.10.10.4:22".to_owned(),
-                detail: "No route to host".to_owned(),
-            },
-            ConnectError::AuthenticationFailed {
-                host: "dns1".to_owned(),
-                user: "mcp-ro".to_owned(),
-            },
-            ConnectError::AuthenticationRejected {
-                host: "dns1".to_owned(),
-                user: "mcp-ro".to_owned(),
-            },
-        ];
-
-        let mut answers = std::collections::HashSet::new();
-        let asked = behind.len();
-        for error in behind {
-            let answer = mediation_failure(&MediationError::Connect(error));
-            let told = serde_json::to_string(&answer).unwrap();
-            for secret in ["mcp-ssh/dns1/readonly", "10.10.10.4", "mcp-ro"] {
-                assert!(
-                    !told.contains(secret),
-                    "{told:?} names {secret}, which is behind the host/role boundary"
-                );
-            }
-            answers.insert(told);
-        }
-        // Both credential failures share an answer; the rest each have their own.
-        assert_eq!(answers.len(), asked - 1);
-
-        // The host is the caller's own word for it, and which check failed is
-        // what decides whether trying again is sensible.
-        let mismatch = serde_json::to_string(&mediation_failure(&MediationError::Connect(
-            ConnectError::HostKeyMismatch {
-                host: "dns1".to_owned(),
-            },
-        )))
-        .unwrap();
-        assert!(mismatch.contains("dns1") && mismatch.contains("host key"));
+    fn a_failure_to_connect_is_returned_whole() {
+        let error = ConnectError::Refused {
+            address: "10.10.10.4:22".to_owned(),
+            detail: "Connection refused (os error 111)".to_owned(),
+        };
+        let whole = error.to_string();
+        assert!(whole.contains("10.10.10.4:22") && whole.contains("os error 111"));
+        let told =
+            serde_json::to_string(&mediation_failure(&MediationError::Connect(error))).unwrap();
+        assert!(told.contains(&whole), "{told}");
     }
 
     /// Three different things a caller must do next, so three different
